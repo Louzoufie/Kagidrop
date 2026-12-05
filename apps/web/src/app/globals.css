@@ -1,1 +1,125 @@
 @import "tailwindcss";
+
+@theme {
+  --color-bg-deep: #0f0f10;
+  --color-bg-canvas: #141415;
+  --color-bg-surface: #19191b;
+  --color-bg-raised: #232325;
+  --color-border-hairline: #29292c;
+  --color-border-strong: #656569;
+  --color-text-primary: #ededed;
+  --color-text-secondary: #a1a1a6;
+  --color-text-muted: #8e8e95;
+  --color-cta-primary: #ededed;
+  --color-cta-primary-ink: #141415;
+  --color-accent-brass: #e2a83b;
+  --color-accent-brass-ink: #141415;
+  --color-accent-brass-subtle: #2b2416;
+  --color-status-positive: #4cc38a;
+  --color-status-positive-subtle: #14261e;
+  --color-status-warning: #e2a83b;
+  --color-status-warning-border: #c8922e;
+  --color-status-destructive: #e5484d;
+  --color-status-destructive-ink: #f28b8e;
+  --color-status-destructive-subtle: #2a1617;
+  --color-focus-ring: #e2a83b;
+}
+
+@theme inline {
+  --font-sans: var(--font-ibm-plex-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    scroll-padding-top: 72px;
+    color-scheme: dark;
+  }
+
+  html:has([data-route-scroll-padding="buyer"]) {
+    scroll-padding-top: 136px;
+  }
+
+  html:has(dialog[open]) {
+    overscroll-behavior: contain;
+  }
+
+  body {
+    background-color: #141415;
+    color: #ededed;
+    font-family: var(--font-sans);
+    font-weight: 400;
+  }
+
+  :focus-visible {
+    outline: 2px solid #e2a83b;
+    outline-offset: 2px;
+  }
+
+  .font-mono,
+  code,
+  pre,
+  kbd,
+  samp {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: fixed;
+  left: -9999px;
+  top: 8px;
+  z-index: 60;
+  border-radius: 6px;
+  border: 1px solid #e2a83b;
+  background-color: #0f0f10;
+  color: #ededed;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-decoration: none;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  left: 16px;
+}
+
+dialog.vault-dialog {
+  margin: auto;
+  width: min(580px, calc(100vw - 32px));
+  max-width: min(580px, calc(100vw - 32px));
+  border-radius: 12px;
+  border: 1px solid #656569;
+  background-color: #141415;
+  color: #ededed;
+  padding: 0;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+dialog.vault-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: min(85dvh, 680px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+dialog.vault-dialog::backdrop {
+  background-color: rgba(10, 10, 11, 0.78);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
