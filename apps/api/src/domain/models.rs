@@ -159,14 +159,24 @@ pub struct StoredBlobRef {
     pub content_type: String,
 }
 
-/// Parameters for creating a Fiber Hold Invoice (`AD-3`).
+/// CKB UDT type script passed to `nervos/fiber:0.10.1` `new_invoice` (`AD-2`, `AD-3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdtTypeScript {
+    pub code_hash: String,
+    pub hash_type: String,
+    pub args: String,
+}
+
+/// Parameters for creating a Fiber `v0.10.1` Hold Invoice (`AD-3`, Decision 2A).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldInvoiceParams {
     pub amount_udt_base: u64,
     pub payment_hash_hex: String,
     pub description: String,
     pub expiry_secs: u64,
-    pub final_cltv: u64,
+    /// Minimum expiry delta before final TLC expiry in milliseconds (`>= 57_600_000`, i.e. `0x36ee800`).
+    pub final_expiry_delta_ms: u64,
+    pub udt_type_script: UdtTypeScript,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

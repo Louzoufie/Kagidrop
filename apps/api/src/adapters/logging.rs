@@ -8,9 +8,12 @@ use tracing_subscriber::{EnvFilter, fmt};
 /// HTTP header names that must never be logged in clear text.
 pub const SENSITIVE_HEADER_NAMES: [&str; 2] = ["x-seller-token", "authorization"];
 
-const KV_MARKERS: [&str; 9] = [
+const MAX_SCRUB_BUFFER_BYTES: usize = 16_384;
+
+const KV_MARKERS: [&str; 15] = [
     "#s=",
     "%23s=",
+    "%23s%3d",
     "salt=",
     "salt_b64url=",
     "preimage_hex=",
@@ -18,9 +21,14 @@ const KV_MARKERS: [&str; 9] = [
     "seller_token=",
     "x-seller-token=",
     "authorization=",
+    "worker_ed25519_privkey=",
+    "r2_access_key_id=",
+    "r2_secret_access_key=",
+    "aws_access_key_id=",
+    "aws_secret_access_key=",
 ];
 
-const JSON_SECRET_KEYS: [&str; 8] = [
+const JSON_SECRET_KEYS: [&str; 12] = [
     "seller_token",
     "x-seller-token",
     "authorization",
@@ -29,15 +37,25 @@ const JSON_SECRET_KEYS: [&str; 8] = [
     "salt_b64url",
     "salt",
     "worker_ed25519_privkey",
+    "r2_access_key_id",
+    "r2_secret_access_key",
+    "aws_access_key_id",
+    "aws_secret_access_key",
 ];
 
-const HEADER_COLON_MARKERS: [&str; 6] = [
+const HEADER_COLON_MARKERS: [&str; 12] = [
     "x-seller-token:",
     "authorization:",
     "seller_token:",
     "preimage_hex:",
     "payment_preimage:",
     "salt_b64url:",
+    "salt:",
+    "worker_ed25519_privkey:",
+    "r2_access_key_id:",
+    "r2_secret_access_key:",
+    "aws_access_key_id:",
+    "aws_secret_access_key:",
 ];
 
 /// `tracing_subscriber` writer factory that scrubs sensitive fields before writing to stdout.
@@ -66,21 +84,29 @@ impl<W: Write> ScrubbingWriter<W> {
         }
     }
 
+    fn flush_range(&mut self, end_inclusive: usize) -> io::Result<()> {
+        let text = String::from_utf8_lossy(&self.buf[..=end_inclusive]);
+        let scrubbed = redact_sensitive_text(&text);
+        self.inner.write_all(scrubbed.as_bytes())?;
+        self.buf.drain(..=end_inclusive);
+        Ok(())
+    }
+
     fn flush_scrubbed(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let text = String::from_utf8_lossy(&self.buf);
-        let scrubbed = redact_sensitive_text(&text);
-        self.buf.clear();
-        self.inner.write_all(scrubbed.as_bytes())
+        let last = self.buf.len() - 1;
+        self.flush_range(last)
     }
 }
 
 impl<W: Write> Write for ScrubbingWriter<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.buf.extend_from_slice(data);
-        if self.buf.ends_with(b"\n") {
+        if let Some(last_nl) = self.buf.iter().rposition(|&b| b == b'\n') {
+            self.flush_range(last_nl)?;
+        } else if self.buf.len() >= MAX_SCRUB_BUFFER_BYTES {
             self.flush_scrubbed()?;
         }
         Ok(data.len())
@@ -109,14 +135,15 @@ pub fn init_json_tracing() {
         .try_init();
 }
 
-/// Scrubs `#s=...`, `%23s=...`, `salt=...`, `salt_b64url=...`, `preimage_hex=...`,
-/// `payment_preimage=...`, `seller_token=...`, `X-Seller-Token`, `Authorization`,
-/// and JSON-serialized secret fields case-insensitively from log text.
+/// Scrubs `#s=...`, `%23s=...`, `%23s%3d...`, `salt=...`, `salt_b64url=...`, `preimage_hex=...`,
+/// `payment_preimage=...`, `seller_token=...`, `worker_ed25519_privkey=...`, `X-Seller-Token`,
+/// `Authorization`, and JSON/escaped-JSON secret fields case-insensitively from log text.
 #[must_use]
 pub fn redact_sensitive_text(input: &str) -> String {
     let mut out = input.to_string();
     for key in JSON_SECRET_KEYS {
         out = redact_json_field(&out, key);
+        out = redact_escaped_json_field(&out, key);
     }
     for marker in KV_MARKERS {
         out = redact_kv_marker(&out, marker);
@@ -138,7 +165,44 @@ fn ascii_find_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
 }
 
 fn is_kv_stop(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | '}' | ']' | ';' | ')')
+    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | '}' | ']' | ';' | ')' | '\\')
+}
+
+fn find_closing_quote(s: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn find_closing_escaped_json_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+            if bytes[idx + 1] == b'"' {
+                return Some(idx);
+            }
+            idx += 2;
+            continue;
+        }
+        if bytes[idx] == b'"' {
+            return None;
+        }
+        idx += 1;
+    }
+    None
 }
 
 fn redact_kv_marker(input: &str, marker_lower: &str) -> String {
@@ -147,10 +211,30 @@ fn redact_kv_marker(input: &str, marker_lower: &str) -> String {
     while let Some(idx) = ascii_find_ci(rest, marker_lower) {
         let end_of_marker = idx + marker_lower.len();
         result.push_str(&rest[..end_of_marker]);
-        result.push_str("[REDACTED]");
         let after = &rest[end_of_marker..];
-        let skip = after.find(is_kv_stop).unwrap_or(after.len());
-        rest = &after[skip..];
+        if after.starts_with(r#"\""#) {
+            result.push_str(r#"\""#);
+            let inner = &after[2..];
+            result.push_str("[REDACTED]");
+            if let Some(close_idx) = find_closing_escaped_json_quote(inner) {
+                rest = &inner[close_idx..];
+            } else {
+                rest = "";
+            }
+        } else if let Some(q @ ('"' | '\'')) = after.chars().next() {
+            result.push(q);
+            let inner = &after[q.len_utf8()..];
+            result.push_str("[REDACTED]");
+            if let Some(close_idx) = find_closing_quote(inner, q) {
+                rest = &inner[close_idx..];
+            } else {
+                rest = "";
+            }
+        } else {
+            result.push_str("[REDACTED]");
+            let skip = after.find(is_kv_stop).unwrap_or(after.len());
+            rest = &after[skip..];
+        }
     }
     result.push_str(rest);
     result
@@ -161,8 +245,10 @@ fn redact_header_marker(input: &str, marker_lower: &str) -> String {
     let mut rest = input;
     let is_auth = marker_lower == "authorization:";
     while let Some(idx) = ascii_find_ci(rest, marker_lower) {
-        // Skip JSON-quoted keys already handled by redact_json_field (`"key":`)
-        if idx > 0 && rest.as_bytes()[idx - 1] == b'"' {
+        // Skip JSON-quoted or escaped-JSON-quoted keys (`"key":` or `\"key\":`)
+        if (idx > 0 && rest.as_bytes()[idx - 1] == b'"')
+            || (idx >= 2 && &rest.as_bytes()[idx - 2..idx] == b"\\\"")
+        {
             let step = idx + marker_lower.len();
             result.push_str(&rest[..step]);
             rest = &rest[step..];
@@ -176,17 +262,37 @@ fn redact_header_marker(input: &str, marker_lower: &str) -> String {
             .unwrap_or(after.len());
         result.push_str(&after[..ws_len]);
         let value_part = &after[ws_len..];
-        let stop = value_part
-            .find(|c: char| {
-                if is_auth {
-                    matches!(c, '\r' | '\n' | ',' | '"' | '\'' | '}' | ']' | ';' | ')')
-                } else {
-                    is_kv_stop(c)
-                }
-            })
-            .unwrap_or(value_part.len());
-        result.push_str("[REDACTED]");
-        rest = &value_part[stop..];
+        if value_part.starts_with(r#"\""#) {
+            result.push_str(r#"\""#);
+            let inner = &value_part[2..];
+            result.push_str("[REDACTED]");
+            if let Some(close_idx) = find_closing_escaped_json_quote(inner) {
+                rest = &inner[close_idx..];
+            } else {
+                rest = "";
+            }
+        } else if let Some(q @ ('"' | '\'')) = value_part.chars().next() {
+            result.push(q);
+            let inner = &value_part[q.len_utf8()..];
+            result.push_str("[REDACTED]");
+            if let Some(close_idx) = find_closing_quote(inner, q) {
+                rest = &inner[close_idx..];
+            } else {
+                rest = "";
+            }
+        } else {
+            let stop = value_part
+                .find(|c: char| {
+                    if is_auth {
+                        matches!(c, '\r' | '\n' | ',' | '"' | '\'' | '}' | ']' | ';' | ')' | '\\')
+                    } else {
+                        is_kv_stop(c)
+                    }
+                })
+                .unwrap_or(value_part.len());
+            result.push_str("[REDACTED]");
+            rest = &value_part[stop..];
+        }
     }
     result.push_str(rest);
     result
@@ -197,6 +303,12 @@ fn redact_json_field(input: &str, key_lower: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(idx) = ascii_find_ci(rest, &quoted_key) {
+        if idx > 0 && rest.as_bytes()[idx - 1] == b'\\' {
+            let step = idx + quoted_key.len();
+            result.push_str(&rest[..step]);
+            rest = &rest[step..];
+            continue;
+        }
         let after_key_idx = idx + quoted_key.len();
         let after_key = &rest[after_key_idx..];
         let ws1 = after_key
@@ -211,42 +323,71 @@ fn redact_json_field(input: &str, key_lower: &str) -> String {
         let ws2 = after_colon
             .find(|c: char| !c.is_ascii_whitespace())
             .unwrap_or(after_colon.len());
-        if !after_colon[ws2..].starts_with('"') {
-            result.push_str(&rest[..after_key_idx]);
-            rest = after_key;
-            continue;
-        }
-
-        // Preserve `"key" : "` verbatim and replace up to the closing unescaped `"`
-        let prefix_len = after_key_idx + ws1 + 1 + ws2 + 1;
-        result.push_str(&rest[..prefix_len]);
-        let val_and_rest = &rest[prefix_len..];
-        if let Some(close_idx) = find_closing_json_quote(val_and_rest) {
+        if after_colon[ws2..].starts_with('"') {
+            // Preserve `"key" : "` verbatim and replace up to the closing unescaped `"`
+            let prefix_len = after_key_idx + ws1 + 1 + ws2 + 1;
+            result.push_str(&rest[..prefix_len]);
+            let val_and_rest = &rest[prefix_len..];
             result.push_str("[REDACTED]");
-            rest = &val_and_rest[close_idx..];
+            if let Some(close_idx) = find_closing_quote(val_and_rest, '"') {
+                rest = &val_and_rest[close_idx..];
+            } else {
+                rest = "";
+            }
         } else {
-            result.push_str("[REDACTED]");
-            rest = "";
+            // Scrub unquoted scalar JSON values (numbers/booleans) as quoted "[REDACTED]"
+            let prefix_len = after_key_idx + ws1 + 1 + ws2;
+            result.push_str(&rest[..prefix_len]);
+            let val_and_rest = &rest[prefix_len..];
+            let stop = val_and_rest
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '}' | ']'))
+                .unwrap_or(val_and_rest.len());
+            if stop > 0 {
+                result.push_str("\"[REDACTED]\"");
+                rest = &val_and_rest[stop..];
+            } else {
+                rest = val_and_rest;
+            }
         }
     }
     result.push_str(rest);
     result
 }
 
-fn find_closing_json_quote(s: &str) -> Option<usize> {
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
+fn redact_escaped_json_field(input: &str, key_lower: &str) -> String {
+    let escaped_key = format!(r#"\"{key_lower}\""#);
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = ascii_find_ci(rest, &escaped_key) {
+        let after_key_idx = idx + escaped_key.len();
+        let after_key = &rest[after_key_idx..];
+        let ws1 = after_key
+            .find(|c: char| !c.is_ascii_whitespace())
+            .unwrap_or(after_key.len());
+        if !after_key[ws1..].starts_with(':') {
+            result.push_str(&rest[..after_key_idx]);
+            rest = after_key;
             continue;
         }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            return Some(idx);
+        let after_colon = &after_key[ws1 + 1..];
+        let ws2 = after_colon
+            .find(|c: char| !c.is_ascii_whitespace())
+            .unwrap_or(after_colon.len());
+        if after_colon[ws2..].starts_with(r#"\""#) {
+            let prefix_len = after_key_idx + ws1 + 1 + ws2 + 2;
+            result.push_str(&rest[..prefix_len]);
+            let val_and_rest = &rest[prefix_len..];
+            result.push_str("[REDACTED]");
+            if let Some(close_idx) = find_closing_escaped_json_quote(val_and_rest) {
+                rest = &val_and_rest[close_idx..];
+            } else {
+                rest = "";
+            }
+        } else {
+            result.push_str(&rest[..after_key_idx]);
+            rest = after_key;
         }
     }
-    None
+    result.push_str(rest);
+    result
 }

@@ -1,10 +1,22 @@
-//! `kagidrop-api` binary entrypoint enforcing startup invariants prior to HTTP bind (`AD-2`, `AD-5`).
+//! `kagidrop-api` binary entrypoint enforcing startup invariants prior to HTTP bind (`AD-1`, `AD-2`, `AD-5`).
 
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use kagidrop_api::adapters::{http::build_router, logging::init_json_tracing};
+use kagidrop_api::adapters::{
+    fnn_rpc::FnnRpcClient,
+    http::build_router_with_services,
+    local_store::LocalBlobStore,
+    logging::{init_json_tracing, redact_sensitive_text},
+    r2_store::R2BlobStore,
+    ram_vault::RamPreimageVault,
+    sqlite::SqliteDropRepository,
+};
 use kagidrop_api::application::config::AppConfig;
+use kagidrop_api::domain::models::StorageBackend;
+use kagidrop_api::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
+use kagidrop_api::workers::ttl_sweeper::TtlSweeper;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -13,19 +25,83 @@ async fn main() -> ExitCode {
     let config = match AppConfig::from_env() {
         Ok(cfg) => Arc::new(cfg),
         Err(err) => {
-            tracing::error!(error = %err, "startup configuration validation failed; aborting before bind");
-            eprintln!("kagidrop-api startup aborted: {err}");
+            let safe_err = redact_sensitive_text(&err.to_string());
+            tracing::error!(error = %safe_err, "startup configuration validation failed; aborting before bind");
+            eprintln!("kagidrop-api startup aborted: {safe_err}");
             return ExitCode::FAILURE;
         }
     };
 
+    let drop_repo_concrete = match SqliteDropRepository::connect(&config.database_url).await {
+        Ok(repo) => Arc::new(repo),
+        Err(err) => {
+            let safe_err = redact_sensitive_text(&err.to_string());
+            tracing::error!(error = %safe_err, "SQLite initialization failed; aborting before bind");
+            eprintln!("kagidrop-api startup aborted: {safe_err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let drop_repo: Arc<dyn DropRepository> = drop_repo_concrete;
+
+    let blob_store: Arc<dyn BlobStore> = match config.storage_backend {
+        StorageBackend::Local => {
+            let local = LocalBlobStore::new(&config.local_storage_dir);
+            if let Err(err) = local.ensure_root_dir().await {
+                let safe_err = redact_sensitive_text(&err.to_string());
+                tracing::error!(error = %safe_err, "local storage initialization failed; aborting before bind");
+                eprintln!("kagidrop-api startup aborted: {safe_err}");
+                return ExitCode::FAILURE;
+            }
+            Arc::new(local)
+        }
+        StorageBackend::R2 => match R2BlobStore::from_app_config(&config) {
+            Ok(r2) => Arc::new(r2),
+            Err(err) => {
+                let safe_err = redact_sensitive_text(&err.to_string());
+                tracing::error!(error = %safe_err, "R2 BlobStore initialization failed; aborting before bind");
+                eprintln!("kagidrop-api startup aborted: {safe_err}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    let fiber_gateway: Arc<dyn FiberGateway> = match FnnRpcClient::from_app_config(&config) {
+        Ok(client) => Arc::new(client),
+        Err(err) => {
+            let safe_err = redact_sensitive_text(&err.to_string());
+            tracing::error!(error = %safe_err, "Fiber RPC client initialization failed; aborting before bind");
+            eprintln!("kagidrop-api startup aborted: {safe_err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let preimage_vault: Arc<dyn PreimageVault> = Arc::new(RamPreimageVault::new());
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sweeper_handle = TtlSweeper::new(
+        Arc::clone(&drop_repo),
+        Arc::clone(&blob_store),
+        config.storage_backend,
+        config.blob_ttl_secs,
+    )
+    .with_vault(Arc::clone(&preimage_vault))
+    .spawn(shutdown_rx);
+
     let bind_addr = config.bind_addr.clone();
-    let app = build_router(Arc::clone(&config));
+    let app = build_router_with_services(
+        Arc::clone(&config),
+        blob_store,
+        drop_repo,
+        fiber_gateway,
+        preimage_vault,
+    );
 
     let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
         Ok(listener) => listener,
         Err(err) => {
             tracing::error!(bind_addr = %bind_addr, error = %err, "failed to bind TCP listener");
+            let _ = shutdown_tx.send(true);
+            let _ = sweeper_handle.await;
             return ExitCode::FAILURE;
         }
     };
@@ -38,14 +114,22 @@ async fn main() -> ExitCode {
         "kagidrop-api listening"
     );
 
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    if let Err(err) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+    .await
     {
         tracing::error!(error = %err, "HTTP server terminated with error");
+        let _ = sweeper_handle.await;
         return ExitCode::FAILURE;
     }
 
+    let _ = sweeper_handle.await;
     tracing::info!("kagidrop-api shutdown complete");
     ExitCode::SUCCESS
 }

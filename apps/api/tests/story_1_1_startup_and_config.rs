@@ -8,25 +8,39 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::IntoResponse;
 use ed25519_dalek::SigningKey;
 use tower::ServiceExt;
+use tracing_subscriber::fmt::MakeWriter;
 
 use kagidrop_api::adapters::http::build_router;
 use kagidrop_api::adapters::http::error::ApiError;
 use kagidrop_api::adapters::logging::{ScrubbingWriter, redact_sensitive_text};
-use kagidrop_api::application::config::{AppConfig, ConfigError};
+use kagidrop_api::application::config::{
+    AppConfig, ConfigError, DEFAULT_FINAL_EXPIRY_DELTA_MS, DEFAULT_MAX_FEE_RATE_PPM,
+};
 use kagidrop_api::domain::error::DomainError;
-use kagidrop_api::domain::models::{DropId, RebalancerMode, StorageBackend};
+use kagidrop_api::domain::models::{
+    DropId, HoldInvoiceParams, RebalancerMode, StorageBackend, UdtTypeScript,
+};
 
 const TEST_SEED_HEX: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+const NON_EXAMPLE_SEED_HEX: &str =
+    "0202020202020202020202020202020202020202020202020202020202020202";
+
+fn pubkey_hex_for_seed(seed_byte: u8) -> String {
+    let key = SigningKey::from_bytes(&[seed_byte; 32]);
+    hex::encode(key.verifying_key().to_bytes())
+}
 
 fn expected_pubkey_hex() -> String {
-    let key = SigningKey::from_bytes(&[0x01u8; 32]);
-    hex::encode(key.verifying_key().to_bytes())
+    pubkey_hex_for_seed(0x01)
 }
 
 fn base_valid_env() -> HashMap<String, String> {
     HashMap::from([
         ("FIBER_NETWORK_CURRENCY".to_string(), "Fibt".to_string()),
-        ("WORKER_ED25519_PRIVKEY".to_string(), TEST_SEED_HEX.to_string()),
+        (
+            "WORKER_ED25519_PRIVKEY".to_string(),
+            TEST_SEED_HEX.to_string(),
+        ),
         (
             "EXPECTED_WORKER_PUBKEY_ED25519".to_string(),
             expected_pubkey_hex(),
@@ -34,9 +48,34 @@ fn base_valid_env() -> HashMap<String, String> {
     ])
 }
 
+#[derive(Clone, Default)]
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct SharedScrubbingMakeWriter(SharedBuf);
+
+impl<'a> MakeWriter<'a> for SharedScrubbingMakeWriter {
+    type Writer = ScrubbingWriter<SharedBuf>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ScrubbingWriter::new(self.0.clone())
+    }
+}
+
 #[test]
 fn config_loads_fibt_and_blk2_blk3_defaults_and_overrides() {
     let cfg = AppConfig::from_map(&base_valid_env()).expect("valid Fibt config should load");
+    assert_eq!(cfg.kagidrop_env, "development");
     assert_eq!(cfg.bind_addr, "0.0.0.0:8080");
     assert_eq!(cfg.network_currency, "Fibt");
     assert_eq!(cfg.storage_backend, StorageBackend::Local);
@@ -50,10 +89,48 @@ fn config_loads_fibt_and_blk2_blk3_defaults_and_overrides() {
     assert_eq!(cfg.rate_limit_drops_burst, 5);
     assert_eq!(cfg.rate_limit_demo_pay_per_min, 30);
     assert_eq!(cfg.rate_limit_demo_pay_burst, 10);
+    assert_eq!(cfg.fnn_buyer_rpc_url, "http://fnn-buyer:8227");
+    assert_eq!(cfg.fnn_lsp_rpc_url, "http://fnn-lsp:8227");
+    assert_eq!(cfg.fnn_seller_rpc_url, "http://fnn-seller:8227");
+    assert_eq!(cfg.ckb_devnet_rpc_url, "http://ckb-devnet:8114");
+    assert_eq!(cfg.udt_type_script.hash_type, "type");
+    assert_eq!(cfg.r2_bucket, None);
 
     let mut overrides = base_valid_env();
     overrides.insert("BIND_ADDR".to_string(), "127.0.0.1:9090".to_string());
     overrides.insert("STORAGE_BACKEND".to_string(), "r2".to_string());
+    overrides.insert("R2_BUCKET".to_string(), "kagidrop-dev".to_string());
+    overrides.insert(
+        "R2_ENDPOINT".to_string(),
+        "https://example.r2.cloudflarestorage.com".to_string(),
+    );
+    overrides.insert(
+        "R2_PUBLIC_ORIGIN".to_string(),
+        "https://blobs.demo.kagidrop.app/".to_string(),
+    );
+    overrides.insert(
+        "FNN_BUYER_RPC_URL".to_string(),
+        "http://127.0.0.1:18227/".to_string(),
+    );
+    overrides.insert(
+        "FNN_LSP_RPC_URL".to_string(),
+        "http://127.0.0.1:18228".to_string(),
+    );
+    overrides.insert(
+        "FNN_SELLER_RPC_URL".to_string(),
+        "http://127.0.0.1:18229".to_string(),
+    );
+    overrides.insert(
+        "CKB_DEVNET_RPC_URL".to_string(),
+        "http://127.0.0.1:18114".to_string(),
+    );
+    overrides.insert(
+        "UDT_TYPE_SCRIPT_JSON".to_string(),
+        format!(
+            r#"{{"code_hash":"0x{}","hash_type":"data1","args":"0xabcd"}}"#,
+            "55".repeat(32)
+        ),
+    );
     overrides.insert("REBALANCER_MODE".to_string(), "manual".to_string());
     overrides.insert("MAX_UPLOAD_BYTES".to_string(), "52428800".to_string());
     overrides.insert("ENABLE_HOLD_INVOICE_REISSUE".to_string(), "true".to_string());
@@ -68,6 +145,21 @@ fn config_loads_fibt_and_blk2_blk3_defaults_and_overrides() {
     let cfg2 = AppConfig::from_map(&overrides).expect("overrides should parse cleanly");
     assert_eq!(cfg2.bind_addr, "127.0.0.1:9090");
     assert_eq!(cfg2.storage_backend, StorageBackend::R2);
+    assert_eq!(cfg2.r2_bucket.as_deref(), Some("kagidrop-dev"));
+    assert_eq!(
+        cfg2.r2_endpoint.as_deref(),
+        Some("https://example.r2.cloudflarestorage.com")
+    );
+    assert_eq!(
+        cfg2.r2_public_origin.as_deref(),
+        Some("https://blobs.demo.kagidrop.app")
+    );
+    assert_eq!(cfg2.fnn_buyer_rpc_url, "http://127.0.0.1:18227");
+    assert_eq!(cfg2.fnn_lsp_rpc_url, "http://127.0.0.1:18228");
+    assert_eq!(cfg2.fnn_seller_rpc_url, "http://127.0.0.1:18229");
+    assert_eq!(cfg2.ckb_devnet_rpc_url, "http://127.0.0.1:18114");
+    assert_eq!(cfg2.udt_type_script.hash_type, "data1");
+    assert_eq!(cfg2.udt_type_script.args, "0xabcd");
     assert_eq!(cfg2.rebalancer_mode, RebalancerMode::Manual);
     assert_eq!(cfg2.max_upload_bytes, 52_428_800);
     assert!(cfg2.can_reissue_enabled);
@@ -149,6 +241,37 @@ fn config_rejects_missing_and_invalid_values() {
         ("RATE_LIMIT_DROPS_BURST", "0".to_string()),
         ("RATE_LIMIT_DEMO_PAY_PER_MIN", "0".to_string()),
         ("RATE_LIMIT_DEMO_PAY_BURST", "0".to_string()),
+        ("FNN_BUYER_RPC_URL", "ftp://fnn-buyer:8227".to_string()),
+        (
+            "FNN_LSP_RPC_URL",
+            "http://user:pass@fnn-lsp:8227".to_string(),
+        ),
+        ("FNN_SELLER_RPC_URL", "not-a-url".to_string()),
+        ("CKB_DEVNET_RPC_URL", "https://*.ckb.local".to_string()),
+        ("UDT_TYPE_SCRIPT_JSON", "{not-json".to_string()),
+        (
+            "UDT_TYPE_SCRIPT_JSON",
+            r#"{"code_hash":"0x1234","hash_type":"type","args":"0x"}"#.to_string(),
+        ),
+        (
+            "UDT_TYPE_SCRIPT_JSON",
+            format!(
+                r#"{{"code_hash":"0x{}","hash_type":"","args":"0x"}}"#,
+                "11".repeat(32)
+            ),
+        ),
+        (
+            "UDT_TYPE_SCRIPT_JSON",
+            format!(
+                r#"{{"code_hash":"0x{}","hash_type":"type","args":"abcd"}}"#,
+                "11".repeat(32)
+            ),
+        ),
+        ("R2_PUBLIC_ORIGIN", "javascript:alert(1)".to_string()),
+        (
+            "R2_ENDPOINT",
+            "https://key:secret@example.r2.cloudflarestorage.com".to_string(),
+        ),
     ];
 
     for (key, value) in invalid_cases {
@@ -161,6 +284,95 @@ fn config_rejects_missing_and_invalid_values() {
             "expected ConfigError::Invalid for {key}={value}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn config_validates_r2_requirements_and_production_hardening() {
+    for missing_key in ["R2_BUCKET", "R2_ENDPOINT", "R2_PUBLIC_ORIGIN"] {
+        let mut vars = base_valid_env();
+        vars.insert("STORAGE_BACKEND".to_string(), "r2".to_string());
+        vars.insert("R2_BUCKET".to_string(), "kagidrop-prod".to_string());
+        vars.insert(
+            "R2_ENDPOINT".to_string(),
+            "https://example.r2.cloudflarestorage.com".to_string(),
+        );
+        vars.insert(
+            "R2_PUBLIC_ORIGIN".to_string(),
+            "https://blobs.demo.kagidrop.app".to_string(),
+        );
+        vars.remove(missing_key);
+        assert_eq!(
+            AppConfig::from_map(&vars).unwrap_err(),
+            ConfigError::Missing(missing_key)
+        );
+    }
+
+    // Production mode rejects the public example worker keypair
+    let mut prod_example_key = base_valid_env();
+    prod_example_key.insert("KAGIDROP_ENV".to_string(), "production".to_string());
+    assert!(matches!(
+        AppConfig::from_map(&prod_example_key),
+        Err(ConfigError::Invalid {
+            key: "WORKER_ED25519_PRIVKEY",
+            ..
+        })
+    ));
+
+    // Production mode rejects cleartext http:// R2 URLs
+    let mut prod_http_r2 = HashMap::from([
+        ("KAGIDROP_ENV".to_string(), "production".to_string()),
+        ("FIBER_NETWORK_CURRENCY".to_string(), "Fibt".to_string()),
+        (
+            "WORKER_ED25519_PRIVKEY".to_string(),
+            NON_EXAMPLE_SEED_HEX.to_string(),
+        ),
+        (
+            "EXPECTED_WORKER_PUBKEY_ED25519".to_string(),
+            pubkey_hex_for_seed(0x02),
+        ),
+        ("STORAGE_BACKEND".to_string(), "r2".to_string()),
+        ("R2_BUCKET".to_string(), "kagidrop-prod".to_string()),
+        (
+            "R2_ENDPOINT".to_string(),
+            "https://example.r2.cloudflarestorage.com".to_string(),
+        ),
+        (
+            "R2_PUBLIC_ORIGIN".to_string(),
+            "http://blobs.demo.kagidrop.app".to_string(),
+        ),
+    ]);
+    assert!(matches!(
+        AppConfig::from_map(&prod_http_r2),
+        Err(ConfigError::Invalid {
+            key: "R2_PUBLIC_ORIGIN",
+            ..
+        })
+    ));
+
+    prod_http_r2.insert(
+        "R2_PUBLIC_ORIGIN".to_string(),
+        "https://blobs.demo.kagidrop.app".to_string(),
+    );
+    let prod_cfg = AppConfig::from_map(&prod_http_r2).expect("valid production config should load");
+    assert_eq!(prod_cfg.kagidrop_env, "production");
+}
+
+#[test]
+fn hold_invoice_params_align_with_fiber_v0_10_1_wire_contract() {
+    let params = HoldInvoiceParams {
+        amount_udt_base: 10_000_000,
+        payment_hash_hex: format!("0x{}", "aa".repeat(32)),
+        description: "KagiDrop #kd_01".to_string(),
+        expiry_secs: 86_400,
+        final_expiry_delta_ms: DEFAULT_FINAL_EXPIRY_DELTA_MS,
+        udt_type_script: UdtTypeScript {
+            code_hash: format!("0x{}", "00".repeat(32)),
+            hash_type: "type".to_string(),
+            args: "0x".to_string(),
+        },
+    };
+    assert_eq!(params.final_expiry_delta_ms, 57_600_000);
+    assert_eq!(DEFAULT_MAX_FEE_RATE_PPM, 16);
 }
 
 #[test]
@@ -469,7 +681,9 @@ async fn canonical_error_envelope_formats_404_405_and_all_domain_errors() {
         let msg = json["error"]["message"].as_str().unwrap();
         assert!(!msg.is_empty());
         assert_eq!(
-            json["error"].get("retry_after_secs").and_then(|v| v.as_u64()),
+            json["error"]
+                .get("retry_after_secs")
+                .and_then(|v| v.as_u64()),
             expected_retry
         );
         if let Some(secret_detail) = must_not_leak {
@@ -525,16 +739,24 @@ fn debug_format_and_log_scrubber_never_expose_secrets() {
     assert!(!dbg.contains(TEST_SEED_HEX));
     assert!(dbg.contains("[REDACTED]"));
 
-    let raw_log = "GET /d/kd_01J#s=AbCdEfGhIjKlMnOpQrStUv&salt=xyz&%23s=encsalt seller_token=secret123 seller_token=secondsecret preimage_hex=deadbeef X-Seller-Token: hdrtok Authorization: Bearer jwt_tok_123, ok=1";
+    let raw_log = concat!(
+        r#"GET /d/kd_01J#s=AbCdEfGhIjKlMnOpQrStUv&salt=xyz&%23s=encsalt&%23s%3Durlenc "#,
+        r#"seller_token=secret123 seller_token="quotedtok" preimage_hex=deadbeef "#,
+        r#"worker_ed25519_privkey=privhex123 X-Seller-Token: "hdrquoted" "#,
+        r#"salt: colonsecret Authorization: Bearer jwt_tok_123, ok=1"#,
+    );
     let scrubbed = redact_sensitive_text(raw_log);
     for secret in [
         "AbCdEfGhIjKlMnOpQrStUv",
         "xyz",
         "encsalt",
+        "urlenc",
         "secret123",
-        "secondsecret",
+        "quotedtok",
         "deadbeef",
-        "hdrtok",
+        "privhex123",
+        "hdrquoted",
+        "colonsecret",
         "jwt_tok_123",
     ] {
         assert!(
@@ -542,45 +764,86 @@ fn debug_format_and_log_scrubber_never_expose_secrets() {
             "scrubbed log still contained '{secret}': {scrubbed}"
         );
     }
-    assert!(scrubbed.contains("#s=[REDACTED]&salt=[REDACTED]&%23s=[REDACTED]"));
-    assert!(scrubbed.contains("X-Seller-Token: [REDACTED]"));
+    assert!(scrubbed.contains("#s=[REDACTED]&salt=[REDACTED]&%23s=[REDACTED]&%23s%3D[REDACTED]"));
+    assert!(scrubbed.contains(r#"seller_token="[REDACTED]""#));
+    assert!(scrubbed.contains("worker_ed25519_privkey=[REDACTED]"));
+    assert!(scrubbed.contains(r#"X-Seller-Token: "[REDACTED]""#));
+    assert!(scrubbed.contains("salt: [REDACTED]"));
     assert!(scrubbed.contains("Authorization: [REDACTED], ok=1"));
 
-    let json_log = r#"{"msg":"salt_b64url=abc&ok=1","seller_token":"tok_abc","preimage_hex":"cafebabe","X-Seller-Token":"hdr_secret","level":"info"}"#;
+    // Escaped quotes inside JSON strings must remain valid JSON and redact escaped JSON fields
+    let json_log = r#"{"msg":"seller_token=foo\"bar","seller_token":"tok_abc","preimage_hex":"cafebabe","X-Seller-Token":"hdr_secret","nested":"{\"seller_token\":\"escapedtok\",\"payment_preimage\":\"escapedk\"}","level":"info"}"#;
     let scrubbed_json_str = redact_sensitive_text(json_log);
     let parsed: serde_json::Value =
         serde_json::from_str(&scrubbed_json_str).expect("scrubbed JSON log must remain valid JSON");
-    assert_eq!(parsed["msg"], "salt_b64url=[REDACTED]&ok=1");
     assert_eq!(parsed["seller_token"], "[REDACTED]");
     assert_eq!(parsed["preimage_hex"], "[REDACTED]");
     assert_eq!(parsed["X-Seller-Token"], "[REDACTED]");
-    assert_eq!(parsed["level"], "info");
+    assert!(!scrubbed_json_str.contains("foo"));
+    assert!(!scrubbed_json_str.contains("escapedtok"));
+    assert!(!scrubbed_json_str.contains("escapedk"));
 
-    // Verify ScrubbingWriter redacts streamed tracing bytes on flush
-    #[derive(Clone, Default)]
-    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-    impl Write for SharedBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
+    // Verify ScrubbingWriter flushes >16 KiB non-newline writes without unbounded growth
     let sink = SharedBuf::default();
     {
         let mut writer = ScrubbingWriter::new(sink.clone());
-        writeln!(
-            writer,
-            r#"{{"fields":{{"uri":"/d/kd_1#s=topsecret","authorization":"Bearer supersecret"}}}}"#
-        )
-        .unwrap();
+        let padding = "x".repeat(16_400);
+        let payload = format!("{padding} seller_token=unflushedsecret");
+        writer.write_all(payload.as_bytes()).unwrap();
+        let flushed_mid = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !flushed_mid.is_empty(),
+            "ScrubbingWriter should flush once buffer reaches 16 KiB even without newline"
+        );
+        assert!(!flushed_mid.contains("unflushedsecret"));
     }
-    let written = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    assert!(!written.contains("topsecret"));
-    assert!(!written.contains("supersecret"));
-    assert!(written.contains("#s=[REDACTED]"));
-    assert!(written.contains("\"authorization\":\"[REDACTED]\""));
+}
+
+#[tokio::test]
+async fn tracing_json_layer_scrubs_router_spans_and_api_errors_end_to_end() {
+    let sink = SharedBuf::default();
+    let make_writer = SharedScrubbingMakeWriter(sink.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_current_span(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(make_writer)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let cfg = Arc::new(AppConfig::from_map(&base_valid_env()).unwrap());
+    let app = build_router(cfg);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/does-not-exist?salt=urisecret&seller_token=tok123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let err_resp = ApiError::from(DomainError::UpstreamRpc(
+        r#"rpc body: {"seller_token":"secret_json_tok","payment_preimage":"deadbeef_k"}"#.into(),
+    ))
+    .into_response();
+    assert_eq!(err_resp.status(), StatusCode::BAD_GATEWAY);
+
+    drop(_guard);
+    let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert!(!logged.is_empty());
+    for leaked in ["urisecret", "tok123", "secret_json_tok", "deadbeef_k"] {
+        assert!(
+            !logged.contains(leaked),
+            "JSON tracing log leaked '{leaked}': {logged}"
+        );
+    }
+    assert!(logged.contains("[REDACTED]"));
+    for line in logged.lines().filter(|l| !l.trim().is_empty()) {
+        let parsed: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("invalid JSON log line ({e}): {line}"));
+        assert!(parsed.is_object());
+    }
 }

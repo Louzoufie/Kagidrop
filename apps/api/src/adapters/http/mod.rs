@@ -1,30 +1,145 @@
-//! Axum HTTP router and canonical routes (`AD-1`, `AD-12`).
+//! Axum HTTP router and canonical routes (`AD-1`, `AD-10`, `AD-12`).
 
 pub mod error;
+pub mod rate_limit;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    Json, Router,
-    extract::State,
-    http::{HeaderValue, Request, StatusCode, header},
-    response::IntoResponse,
-    routing::get,
+    Extension, Json, Router,
+    body::Body,
+    extract::multipart::{Field, Multipart, MultipartError, MultipartRejection},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
+    http::{HeaderMap, HeaderValue, Request, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
+use serde::Serialize;
+use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::adapters::blob_keys::validate_preview_content_type;
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::AppConfig;
+use crate::application::drop_service::{CreateDropInput, DropService};
+use crate::domain::attest::validate_and_clean_filename;
+use crate::domain::crypto::AES_GCM_OVERHEAD_BYTES;
+use crate::domain::error::DomainError;
+use crate::domain::models::{AttestationManifest, DropId, StorageBackend};
+use crate::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
+use crate::domain::pricing::parse_and_calculate_pricing;
 use error::ApiError;
+use rate_limit::{IpRateLimiter, extract_client_ip};
+
+const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// 265 MiB multipart framing ceiling matching Caddy's `max_size` (`AD-4`, `NFR-7`).
+pub const MAX_MULTIPART_BODY_BYTES: usize = 265 * 1024 * 1024;
+const MAX_PRICE_FIELD_BYTES: usize = 64;
+const MULTIPART_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const OVERALL_MULTIPART_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
+    pub blob_store: Option<Arc<dyn BlobStore>>,
+    pub drop_repo: Option<Arc<dyn DropRepository>>,
+    pub drop_service: Option<Arc<DropService>>,
+    pub drops_rate_limiter: Arc<IpRateLimiter>,
+}
+
+#[derive(Clone, Copy)]
+enum LocalBlobKind {
+    Preview,
+    Ciphertext,
+}
+
+#[derive(Serialize)]
+struct CreateDropResponseDto<'a> {
+    drop_id: &'a str,
+    hold_invoice: &'a str,
+    seller_token: &'a str,
+    salt_b64url: &'a str,
+    expires_at: i64,
+    manifest: &'a AttestationManifest,
 }
 
 /// Builds the Axum router with `GET /api/config`, scrubbed HTTP tracing, and canonical JSON fallbacks.
 pub fn build_router(config: Arc<AppConfig>) -> Router {
-    let state = AppState { config };
+    let drops_rate_limiter = Arc::new(IpRateLimiter::new(
+        config.rate_limit_drops_per_min,
+        config.rate_limit_drops_burst,
+    ));
+    build_router_with_state(AppState {
+        config,
+        blob_store: None,
+        drop_repo: None,
+        drop_service: None,
+        drops_rate_limiter,
+    })
+}
+
+/// Builds the Axum router wired with `BlobStore` and `DropRepository` for Emergency Cut #1 streaming.
+pub fn build_router_with_storage(
+    config: Arc<AppConfig>,
+    blob_store: Arc<dyn BlobStore>,
+    drop_repo: Arc<dyn DropRepository>,
+) -> Router {
+    let drops_rate_limiter = Arc::new(IpRateLimiter::new(
+        config.rate_limit_drops_per_min,
+        config.rate_limit_drops_burst,
+    ));
+    build_router_with_state(AppState {
+        config,
+        blob_store: Some(blob_store),
+        drop_repo: Some(drop_repo),
+        drop_service: None,
+        drops_rate_limiter,
+    })
+}
+
+/// Builds the full Story 2.3 router wired with `BlobStore`, `DropRepository`, `FiberGateway`, and `PreimageVault`.
+pub fn build_router_with_services(
+    config: Arc<AppConfig>,
+    blob_store: Arc<dyn BlobStore>,
+    drop_repo: Arc<dyn DropRepository>,
+    fiber_gateway: Arc<dyn FiberGateway>,
+    preimage_vault: Arc<dyn PreimageVault>,
+) -> Router {
+    let drop_service = Arc::new(DropService::new(
+        Arc::clone(&config),
+        Arc::clone(&blob_store),
+        Arc::clone(&drop_repo),
+        fiber_gateway,
+        preimage_vault,
+    ));
+    build_router_with_drop_service(config, blob_store, drop_repo, drop_service)
+}
+
+/// Builds the router using an externally constructed `DropService` (useful for testing shared semaphore permits).
+pub fn build_router_with_drop_service(
+    config: Arc<AppConfig>,
+    blob_store: Arc<dyn BlobStore>,
+    drop_repo: Arc<dyn DropRepository>,
+    drop_service: Arc<DropService>,
+) -> Router {
+    let drops_rate_limiter = Arc::new(IpRateLimiter::new(
+        config.rate_limit_drops_per_min,
+        config.rate_limit_drops_burst,
+    ));
+    build_router_with_state(AppState {
+        config,
+        blob_store: Some(blob_store),
+        drop_repo: Some(drop_repo),
+        drop_service: Some(drop_service),
+        drops_rate_limiter,
+    })
+}
+
+fn build_router_with_state(state: AppState) -> Router {
     let trace_layer = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
         let scrubbed_uri = redact_sensitive_text(&req.uri().to_string());
         tracing::info_span!(
@@ -35,8 +150,13 @@ pub fn build_router(config: Arc<AppConfig>) -> Router {
         )
     });
 
+    let post_drop_route = post(post_drop).layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES));
+
     Router::new()
         .route("/api/config", get(get_config))
+        .route("/api/drops", post_drop_route)
+        .route("/api/drops/{id}/preview", get(get_drop_preview))
+        .route("/api/drops/{id}/ciphertext", get(get_drop_ciphertext))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(trace_layer)
@@ -52,6 +172,368 @@ async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
         )],
         Json(dto),
     )
+}
+
+async fn post_drop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<Response, ApiError> {
+    let Some(drop_service) = state.drop_service.as_ref() else {
+        return Err(ApiError::from(DomainError::ServiceUnavailable {
+            message: "Drop creation pipeline is not configured".to_string(),
+            retry_after_secs: Some(5),
+        }));
+    };
+
+    // Enforce per-IP token bucket and 1-slot worker semaphore BEFORE reading multipart payload.
+    let client_ip = extract_client_ip(&headers, connect_info.map(|ext| ext.0.0));
+    state.drops_rate_limiter.check(client_ip).await?;
+    let permit = drop_service.try_acquire_attestation_permit()?;
+
+    let mut multipart = multipart.map_err(map_multipart_rejection)?;
+
+    let (filename, net_udt_base, plaintext_buf) = tokio::time::timeout(
+        OVERALL_MULTIPART_TIMEOUT,
+        parse_drop_multipart_fields(&mut multipart, state.config.max_upload_bytes),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::from(DomainError::InvalidInput(
+            "multipart upload exceeded maximum allowed duration".to_string(),
+        ))
+    })??;
+
+    let created = drop_service
+        .create_drop_with_permit(
+            permit,
+            CreateDropInput {
+                filename,
+                plaintext_buf,
+                net_udt_base,
+                is_demo: false,
+            },
+        )
+        .await?;
+
+    let dto = CreateDropResponseDto {
+        drop_id: created.drop_id.as_str(),
+        hold_invoice: &created.hold_invoice,
+        seller_token: created.seller_token.as_str(),
+        salt_b64url: created.salt_b64url.as_str(),
+        expires_at: created.expires_at,
+        manifest: &created.manifest,
+    };
+
+    let headers = [
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+
+    Ok((StatusCode::CREATED, headers, Json(dto)).into_response())
+}
+
+async fn parse_drop_multipart_fields(
+    multipart: &mut Multipart,
+    max_upload_bytes: u64,
+) -> Result<(String, u64, Zeroizing<Vec<u8>>), ApiError> {
+    let mut net_udt_base: Option<u64> = None;
+    let mut file_buf: Option<Zeroizing<Vec<u8>>> = None;
+    let mut filename: Option<String> = None;
+
+    while let Some(mut field) = next_field_with_timeout(multipart).await? {
+        let Some(field_name) = field.name().map(str::to_owned) else {
+            return Err(ApiError::from(DomainError::InvalidInput(
+                "multipart field missing name attribute".to_string(),
+            )));
+        };
+
+        match field_name.as_str() {
+            "net_udt_base" => {
+                if net_udt_base.is_some() {
+                    return Err(ApiError::from(DomainError::InvalidInput(
+                        "duplicate 'net_udt_base' field".to_string(),
+                    )));
+                }
+                let raw = read_bounded_text_field(&mut field, MAX_PRICE_FIELD_BYTES).await?;
+                let pricing = parse_and_calculate_pricing(raw.trim())?;
+                net_udt_base = Some(pricing.net_udt_base);
+            }
+            "file" => {
+                if file_buf.is_some() {
+                    return Err(ApiError::from(DomainError::InvalidInput(
+                        "duplicate 'file' field".to_string(),
+                    )));
+                }
+                let provided_name = field
+                    .file_name()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("deliverable");
+                let clean_name = validate_and_clean_filename(provided_name)?;
+                let mut stream_buf = Zeroizing::new(Vec::new());
+                while let Some(chunk) = next_chunk_with_timeout(&mut field).await? {
+                    append_zeroizing_chunk(&mut stream_buf, &chunk, max_upload_bytes)?;
+                }
+                filename = Some(clean_name);
+                file_buf = Some(stream_buf);
+            }
+            other => {
+                return Err(ApiError::from(DomainError::InvalidInput(format!(
+                    "unexpected multipart field '{other}'"
+                ))));
+            }
+        }
+    }
+
+    let net_udt_base = net_udt_base.ok_or_else(|| {
+        ApiError::from(DomainError::InvalidPrice(
+            "missing required 'net_udt_base' field".to_string(),
+        ))
+    })?;
+    let plaintext_buf = file_buf.ok_or_else(|| {
+        ApiError::from(DomainError::InvalidInput(
+            "missing required 'file' field".to_string(),
+        ))
+    })?;
+    let filename = filename.unwrap_or_else(|| "deliverable".to_string());
+
+    Ok((filename, net_udt_base, plaintext_buf))
+}
+
+async fn next_field_with_timeout<'a>(
+    multipart: &'a mut Multipart,
+) -> Result<Option<Field<'a>>, ApiError> {
+    tokio::time::timeout(MULTIPART_CHUNK_TIMEOUT, multipart.next_field())
+        .await
+        .map_err(|_| {
+            ApiError::from(DomainError::InvalidInput(
+                "multipart upload stalled waiting for next field".to_string(),
+            ))
+        })?
+        .map_err(map_multipart_error)
+}
+
+async fn next_chunk_with_timeout(
+    field: &mut Field<'_>,
+) -> Result<Option<axum::body::Bytes>, ApiError> {
+    tokio::time::timeout(MULTIPART_CHUNK_TIMEOUT, field.chunk())
+        .await
+        .map_err(|_| {
+            ApiError::from(DomainError::InvalidInput(
+                "multipart upload stalled waiting for body chunk".to_string(),
+            ))
+        })?
+        .map_err(map_multipart_error)
+}
+
+async fn read_bounded_text_field(
+    field: &mut Field<'_>,
+    max_bytes: usize,
+) -> Result<String, ApiError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = next_chunk_with_timeout(field).await? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ApiError::from(DomainError::InvalidInput(format!(
+                "form field exceeds {max_bytes}-byte limit"
+            ))));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        ApiError::from(DomainError::InvalidInput(
+            "form field must be valid UTF-8".to_string(),
+        ))
+    })
+}
+
+/// Appends `chunk` into `buf`, enforcing `max_upload_bytes` BEFORE allocating excess capacity,
+/// reserving `AES_GCM_OVERHEAD_BYTES` headroom so `encrypt_in_place_with_nonce` performs zero
+/// ~250 MiB reallocation/copy, and zeroizing any prior buffer allocation on relocation.
+fn append_zeroizing_chunk(
+    buf: &mut Zeroizing<Vec<u8>>,
+    chunk: &[u8],
+    max_upload_bytes: u64,
+) -> Result<(), DomainError> {
+    let new_len_u64 = (buf.len() as u64).checked_add(chunk.len() as u64).ok_or_else(|| {
+        DomainError::PayloadTooLarge("uploaded file length overflowed".to_string())
+    })?;
+    if new_len_u64 > max_upload_bytes {
+        return Err(DomainError::PayloadTooLarge(format!(
+            "uploaded file exceeds active MAX_UPLOAD_BYTES ({max_upload_bytes} bytes)"
+        )));
+    }
+
+    let new_len = usize::try_from(new_len_u64).map_err(|_| {
+        DomainError::PayloadTooLarge("uploaded file exceeds addressable RAM".to_string())
+    })?;
+    let needed_for_encrypt = new_len.saturating_add(AES_GCM_OVERHEAD_BYTES);
+    let max_cap = usize::try_from(max_upload_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(AES_GCM_OVERHEAD_BYTES);
+
+    if buf.capacity() < needed_for_encrypt {
+        let target_cap = buf
+            .capacity()
+            .saturating_mul(2)
+            .max(needed_for_encrypt)
+            .min(max_cap);
+        let mut raw_vec = Vec::new();
+        raw_vec.try_reserve_exact(target_cap).map_err(|err| {
+            DomainError::Internal(format!(
+                "insufficient memory for upload buffer ({target_cap} bytes): {err}"
+            ))
+        })?;
+        let mut grown = Zeroizing::new(raw_vec);
+        grown.extend_from_slice(&*buf);
+        buf.zeroize();
+        *buf = grown;
+    }
+
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn map_multipart_rejection(rej: MultipartRejection) -> ApiError {
+    if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::from(DomainError::PayloadTooLarge(
+            "request body exceeds 265 MiB upload ceiling".to_string(),
+        ))
+    } else {
+        ApiError::from(DomainError::InvalidInput(format!(
+            "invalid multipart/form-data request: {}",
+            rej.body_text()
+        )))
+    }
+}
+
+fn map_multipart_error(err: MultipartError) -> ApiError {
+    if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::from(DomainError::PayloadTooLarge(
+            "multipart payload exceeds active upload ceiling".to_string(),
+        ))
+    } else {
+        ApiError::from(DomainError::InvalidInput(format!(
+            "malformed multipart stream: {}",
+            err.body_text()
+        )))
+    }
+}
+
+async fn get_drop_preview(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    serve_local_blob(state, id, LocalBlobKind::Preview).await
+}
+
+async fn get_drop_ciphertext(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    serve_local_blob(state, id, LocalBlobKind::Ciphertext).await
+}
+
+async fn serve_local_blob(
+    state: AppState,
+    raw_id: String,
+    kind: LocalBlobKind,
+) -> Result<Response, ApiError> {
+    if state.config.storage_backend != StorageBackend::Local {
+        return Err(ApiError::from(DomainError::NotFound(
+            "Local blob delivery is disabled when STORAGE_BACKEND != local".to_string(),
+        )));
+    }
+
+    let (Some(blob_store), Some(drop_repo)) = (&state.blob_store, &state.drop_repo) else {
+        return Err(ApiError::from(DomainError::NotFound(
+            "Requested drop blob was not found".to_string(),
+        )));
+    };
+
+    let drop_id = DropId::parse(&raw_id)
+        .map_err(|_| ApiError::from(DomainError::NotFound("Requested drop was not found".to_string())))?;
+
+    let record = drop_repo
+        .get_drop(&drop_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::from(DomainError::NotFound("Requested drop was not found".to_string()))
+        })?;
+
+    let ttl_secs = i64::try_from(state.config.blob_ttl_secs).unwrap_or(i64::MAX);
+    let ttl_expires_at = record.created_at.saturating_add(ttl_secs);
+    if current_unix_secs() >= ttl_expires_at {
+        return Err(ApiError::from(DomainError::NotFound(
+            "Requested drop has expired".to_string(),
+        )));
+    }
+
+    let blob_stream = match kind {
+        LocalBlobKind::Preview => {
+            let canonical_ct = validate_preview_content_type(&record.preview_content_type)
+                .map_err(|err| ApiError::from(DomainError::Internal(err.to_string())))?;
+            blob_store
+                .open_preview(&drop_id, &record.preview_object_key, canonical_ct)
+                .await
+                .map_err(map_persisted_blob_open_err)?
+        }
+        LocalBlobKind::Ciphertext => blob_store
+            .open_ciphertext(&drop_id, &record.ciphertext_object_key)
+            .await
+            .map_err(map_persisted_blob_open_err)?,
+    };
+
+    let content_type_header = HeaderValue::from_str(&blob_stream.content_type).map_err(|err| {
+        ApiError::from(DomainError::Internal(format!(
+            "invalid persisted content_type '{}': {err}",
+            blob_stream.content_type
+        )))
+    })?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, content_type_header);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    if let Some(len) = blob_stream.content_length
+        && let Ok(len_header) = HeaderValue::from_str(&len.to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, len_header);
+    }
+
+    if matches!(kind, LocalBlobKind::Ciphertext)
+        && let Ok(disposition) = HeaderValue::from_str(&format!(
+            "attachment; filename=\"{}.enc\"",
+            drop_id.as_str()
+        ))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+
+    let stream = ReaderStream::with_capacity(blob_stream.reader, BLOB_STREAM_CHUNK_BYTES);
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+}
+
+fn map_persisted_blob_open_err(err: DomainError) -> ApiError {
+    match err {
+        DomainError::InvalidInput(msg) => ApiError::from(DomainError::Internal(msg)),
+        other => ApiError::from(other),
+    }
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 async fn not_found() -> ApiError {

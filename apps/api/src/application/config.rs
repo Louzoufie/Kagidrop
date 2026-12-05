@@ -5,12 +5,13 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use ed25519_dalek::SigningKey;
+use reqwest::Url;
 use serde::Serialize;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::domain::models::{RebalancerMode, StorageBackend};
+use crate::domain::models::{RebalancerMode, StorageBackend, UdtTypeScript};
 
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 262_144_000;
 pub const DEFAULT_INVOICE_EXPIRY_SECS: u64 = 86_400;
@@ -21,8 +22,21 @@ pub const DEFAULT_RATE_LIMIT_DROPS_BURST: u32 = 5;
 pub const DEFAULT_RATE_LIMIT_DEMO_PAY_PER_MIN: u32 = 30;
 pub const DEFAULT_RATE_LIMIT_DEMO_PAY_BURST: u32 = 10;
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
+pub const DEFAULT_DATABASE_URL: &str = "sqlite://./data/kagidrop.db";
+pub const DEFAULT_LOCAL_STORAGE_DIR: &str = "./data/blobs";
+pub const DEFAULT_KAGIDROP_ENV: &str = "development";
+pub const DEFAULT_FNN_BUYER_RPC_URL: &str = "http://fnn-buyer:8227";
+pub const DEFAULT_FNN_LSP_RPC_URL: &str = "http://fnn-lsp:8227";
+pub const DEFAULT_FNN_SELLER_RPC_URL: &str = "http://fnn-seller:8227";
+pub const DEFAULT_CKB_DEVNET_RPC_URL: &str = "http://ckb-devnet:8114";
+pub const DEFAULT_FINAL_EXPIRY_DELTA_MS: u64 = 57_600_000;
+pub const DEFAULT_MAX_FEE_RATE_PPM: u64 = 16;
 pub const MAX_JS_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const MAX_SAFE_DURATION_SECS: u64 = (i64::MAX as u64) / 2;
+pub const EXAMPLE_WORKER_PRIVKEY_HEX: &str =
+    "0101010101010101010101010101010101010101010101010101010101010101";
+pub const EXAMPLE_R2_ACCESS_KEY_ID: &str = "replace-with-r2-access-key-id";
+pub const EXAMPLE_R2_SECRET_ACCESS_KEY: &str = "replace-with-r2-secret-access-key";
 
 /// Public non-secret runtime flags exposed via `GET /api/config` (`AD-1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,6 +67,7 @@ pub enum ConfigError {
 }
 
 pub struct AppConfig {
+    pub kagidrop_env: String,
     pub bind_addr: String,
     pub network_currency: String,
     pub storage_backend: StorageBackend,
@@ -66,6 +81,18 @@ pub struct AppConfig {
     pub rate_limit_drops_burst: u32,
     pub rate_limit_demo_pay_per_min: u32,
     pub rate_limit_demo_pay_burst: u32,
+    pub fnn_buyer_rpc_url: String,
+    pub fnn_lsp_rpc_url: String,
+    pub fnn_seller_rpc_url: String,
+    pub ckb_devnet_rpc_url: String,
+    pub udt_type_script: UdtTypeScript,
+    pub database_url: String,
+    pub local_storage_dir: String,
+    pub r2_bucket: Option<String>,
+    pub r2_endpoint: Option<String>,
+    pub r2_public_origin: Option<String>,
+    pub r2_access_key_id: Option<Zeroizing<String>>,
+    pub r2_secret_access_key: Option<Zeroizing<String>>,
     pub worker_ed25519_privkey: Zeroizing<[u8; 32]>,
     pub expected_worker_pubkey_ed25519: String,
 }
@@ -73,6 +100,7 @@ pub struct AppConfig {
 impl fmt::Debug for AppConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppConfig")
+            .field("kagidrop_env", &self.kagidrop_env)
             .field("bind_addr", &self.bind_addr)
             .field("network_currency", &self.network_currency)
             .field("storage_backend", &self.storage_backend)
@@ -92,6 +120,24 @@ impl fmt::Debug for AppConfig {
                 &self.rate_limit_demo_pay_per_min,
             )
             .field("rate_limit_demo_pay_burst", &self.rate_limit_demo_pay_burst)
+            .field("fnn_buyer_rpc_url", &self.fnn_buyer_rpc_url)
+            .field("fnn_lsp_rpc_url", &self.fnn_lsp_rpc_url)
+            .field("fnn_seller_rpc_url", &self.fnn_seller_rpc_url)
+            .field("ckb_devnet_rpc_url", &self.ckb_devnet_rpc_url)
+            .field("udt_type_script", &self.udt_type_script)
+            .field("database_url", &self.database_url)
+            .field("local_storage_dir", &self.local_storage_dir)
+            .field("r2_bucket", &self.r2_bucket)
+            .field("r2_endpoint", &self.r2_endpoint)
+            .field("r2_public_origin", &self.r2_public_origin)
+            .field(
+                "r2_access_key_id",
+                &self.r2_access_key_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "r2_secret_access_key",
+                &self.r2_secret_access_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("worker_ed25519_privkey", &"[REDACTED]")
             .field(
                 "expected_worker_pubkey_ed25519",
@@ -108,14 +154,29 @@ impl AppConfig {
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect();
         let res = Self::from_map(&env_map);
-        if let Some(privkey) = env_map.get_mut("WORKER_ED25519_PRIVKEY") {
-            privkey.zeroize();
+        for val in env_map.values_mut() {
+            val.zeroize();
         }
         res
     }
 
     /// Parses and validates configuration from an explicit map (testable without global env mutation).
     pub fn from_map(vars: &HashMap<String, String>) -> Result<Self, ConfigError> {
+        let kagidrop_env = vars
+            .get("KAGIDROP_ENV")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_KAGIDROP_ENV.to_string());
+        if !matches!(kagidrop_env.as_str(), "development" | "test" | "production") {
+            return Err(ConfigError::Invalid {
+                key: "KAGIDROP_ENV",
+                reason: format!(
+                    "expected 'development', 'test', or 'production', got '{kagidrop_env}'"
+                ),
+            });
+        }
+        let is_production = kagidrop_env == "production";
+
         let currency = vars
             .get("FIBER_NETWORK_CURRENCY")
             .map(|s| s.trim())
@@ -139,6 +200,13 @@ impl AppConfig {
             .ok_or(ConfigError::Missing("EXPECTED_WORKER_PUBKEY_ED25519"))?;
 
         let worker_ed25519_privkey = decode_hex_32(privkey_hex, "WORKER_ED25519_PRIVKEY")?;
+        if is_production && privkey_hex == EXAMPLE_WORKER_PRIVKEY_HEX {
+            return Err(ConfigError::Invalid {
+                key: "WORKER_ED25519_PRIVKEY",
+                reason: "example placeholder private key is forbidden when KAGIDROP_ENV=production"
+                    .to_string(),
+            });
+        }
         let expected_pubkey_bytes =
             decode_hex_32(expected_pubkey_raw, "EXPECTED_WORKER_PUBKEY_ED25519")?;
         let expected_worker_pubkey_ed25519 = hex::encode(*expected_pubkey_bytes);
@@ -209,7 +277,7 @@ impl AppConfig {
             "DEFAULT_INVOICE_EXPIRY_SECS",
             DEFAULT_INVOICE_EXPIRY_SECS,
             1,
-            MAX_SAFE_DURATION_SECS,
+            MAX_JS_SAFE_INTEGER / 2,
         )?;
         let settle_safety_margin_secs = parse_u64_bounded(
             vars,
@@ -254,7 +322,88 @@ impl AppConfig {
             DEFAULT_RATE_LIMIT_DEMO_PAY_BURST,
         )?;
 
+        let fnn_buyer_rpc_url =
+            parse_http_url_with_default(vars, "FNN_BUYER_RPC_URL", DEFAULT_FNN_BUYER_RPC_URL, false)?;
+        let fnn_lsp_rpc_url =
+            parse_http_url_with_default(vars, "FNN_LSP_RPC_URL", DEFAULT_FNN_LSP_RPC_URL, false)?;
+        let fnn_seller_rpc_url = parse_http_url_with_default(
+            vars,
+            "FNN_SELLER_RPC_URL",
+            DEFAULT_FNN_SELLER_RPC_URL,
+            false,
+        )?;
+        let ckb_devnet_rpc_url = parse_http_url_with_default(
+            vars,
+            "CKB_DEVNET_RPC_URL",
+            DEFAULT_CKB_DEVNET_RPC_URL,
+            false,
+        )?;
+
+        let udt_type_script = parse_udt_type_script(vars)?;
+
+        let database_url = vars
+            .get("DATABASE_URL")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_DATABASE_URL)
+            .to_string();
+        validate_sqlite_url(&database_url)?;
+
+        let local_storage_dir = vars
+            .get("LOCAL_STORAGE_DIR")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_LOCAL_STORAGE_DIR)
+            .to_string();
+
+        let r2_bucket = vars
+            .get("R2_BUCKET")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let r2_endpoint = parse_optional_http_url(vars, "R2_ENDPOINT", is_production)?;
+        let r2_public_origin = parse_optional_http_url(vars, "R2_PUBLIC_ORIGIN", is_production)?;
+        let r2_access_key_id = first_nonempty_secret(vars, &["R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"]);
+        let r2_secret_access_key =
+            first_nonempty_secret(vars, &["R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"]);
+
+        if is_production && storage_backend == StorageBackend::R2 {
+            if r2_access_key_id
+                .as_ref()
+                .is_some_and(|v| v.as_str() == EXAMPLE_R2_ACCESS_KEY_ID)
+            {
+                return Err(ConfigError::Invalid {
+                    key: "R2_ACCESS_KEY_ID",
+                    reason: "example placeholder R2 access key is forbidden when KAGIDROP_ENV=production"
+                        .to_string(),
+                });
+            }
+            if r2_secret_access_key
+                .as_ref()
+                .is_some_and(|v| v.as_str() == EXAMPLE_R2_SECRET_ACCESS_KEY)
+            {
+                return Err(ConfigError::Invalid {
+                    key: "R2_SECRET_ACCESS_KEY",
+                    reason: "example placeholder R2 secret key is forbidden when KAGIDROP_ENV=production"
+                        .to_string(),
+                });
+            }
+        }
+
+        if storage_backend == StorageBackend::R2 {
+            if r2_bucket.is_none() {
+                return Err(ConfigError::Missing("R2_BUCKET"));
+            }
+            if r2_endpoint.is_none() {
+                return Err(ConfigError::Missing("R2_ENDPOINT"));
+            }
+            if r2_public_origin.is_none() {
+                return Err(ConfigError::Missing("R2_PUBLIC_ORIGIN"));
+            }
+        }
+
         Ok(Self {
+            kagidrop_env,
             bind_addr,
             network_currency: currency.to_string(),
             storage_backend,
@@ -268,6 +417,18 @@ impl AppConfig {
             rate_limit_drops_burst,
             rate_limit_demo_pay_per_min,
             rate_limit_demo_pay_burst,
+            fnn_buyer_rpc_url,
+            fnn_lsp_rpc_url,
+            fnn_seller_rpc_url,
+            ckb_devnet_rpc_url,
+            udt_type_script,
+            database_url,
+            local_storage_dir,
+            r2_bucket,
+            r2_endpoint,
+            r2_public_origin,
+            r2_access_key_id,
+            r2_secret_access_key,
             worker_ed25519_privkey,
             expected_worker_pubkey_ed25519,
         })
@@ -282,6 +443,170 @@ impl AppConfig {
             network_currency: self.network_currency.clone(),
         }
     }
+}
+
+fn validate_sqlite_url(raw: &str) -> Result<(), ConfigError> {
+    let Some(rest) = raw.strip_prefix("sqlite:") else {
+        return Err(ConfigError::Invalid {
+            key: "DATABASE_URL",
+            reason: "expected a sqlite: connection URL".to_string(),
+        });
+    };
+    let target_and_query = rest.strip_prefix("//").unwrap_or(rest);
+    let (target, query) = match target_and_query.split_once('?') {
+        Some((t, q)) => (t, Some(q)),
+        None => (target_and_query, None),
+    };
+    let is_memory_query = query.is_some_and(|q| q.split('&').any(|pair| pair == "mode=memory"));
+    if target.trim().is_empty() && !is_memory_query {
+        return Err(ConfigError::Invalid {
+            key: "DATABASE_URL",
+            reason: "SQLite connection URL must specify a database path or :memory:".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn first_nonempty_secret(vars: &HashMap<String, String>, keys: &[&str]) -> Option<Zeroizing<String>> {
+    for key in keys {
+        if let Some(val) = vars.get(*key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(Zeroizing::new(val.to_string()));
+        }
+    }
+    None
+}
+
+fn default_udt_type_script() -> UdtTypeScript {
+    UdtTypeScript {
+        code_hash: "0x0000000000000000000000000000000000000000000000000000000000000000"
+            .to_string(),
+        hash_type: "type".to_string(),
+        args: "0x".to_string(),
+    }
+}
+
+fn parse_udt_type_script(vars: &HashMap<String, String>) -> Result<UdtTypeScript, ConfigError> {
+    let Some(raw) = vars
+        .get("UDT_TYPE_SCRIPT_JSON")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(default_udt_type_script());
+    };
+
+    let mut parsed: UdtTypeScript =
+        serde_json::from_str(raw).map_err(|err| ConfigError::Invalid {
+            key: "UDT_TYPE_SCRIPT_JSON",
+            reason: format!("expected valid UdtTypeScript JSON object: {err}"),
+        })?;
+
+    if !parsed.code_hash.starts_with("0x")
+        || parsed.code_hash.len() != 66
+        || !parsed.code_hash[2..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ConfigError::Invalid {
+            key: "UDT_TYPE_SCRIPT_JSON",
+            reason: "code_hash must be 0x-prefixed 64 hex characters".to_string(),
+        });
+    }
+    parsed.code_hash.make_ascii_lowercase();
+
+    parsed.hash_type = parsed.hash_type.trim().to_string();
+    if !matches!(
+        parsed.hash_type.as_str(),
+        "type" | "data" | "data1" | "data2"
+    ) {
+        return Err(ConfigError::Invalid {
+            key: "UDT_TYPE_SCRIPT_JSON",
+            reason: "hash_type must be one of 'type', 'data', 'data1', or 'data2'".to_string(),
+        });
+    }
+    if !parsed.args.starts_with("0x")
+        || !parsed.args[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        || !(parsed.args.len() - 2).is_multiple_of(2)
+    {
+        return Err(ConfigError::Invalid {
+            key: "UDT_TYPE_SCRIPT_JSON",
+            reason: "args must be even-length 0x-prefixed hex".to_string(),
+        });
+    }
+    parsed.args.make_ascii_lowercase();
+    Ok(parsed)
+}
+
+fn parse_http_url_with_default(
+    vars: &HashMap<String, String>,
+    key: &'static str,
+    default: &str,
+    require_https: bool,
+) -> Result<String, ConfigError> {
+    let raw = vars
+        .get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default);
+    validate_http_url(raw, key, require_https)
+}
+
+fn parse_optional_http_url(
+    vars: &HashMap<String, String>,
+    key: &'static str,
+    require_https: bool,
+) -> Result<Option<String>, ConfigError> {
+    let Some(raw) = vars.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    validate_http_url(raw, key, require_https).map(Some)
+}
+
+fn validate_http_url(
+    raw: &str,
+    key: &'static str,
+    require_https: bool,
+) -> Result<String, ConfigError> {
+    let parsed = Url::parse(raw).map_err(|err| ConfigError::Invalid {
+        key,
+        reason: format!("expected valid URL: {err}"),
+    })?;
+    let scheme = parsed.scheme();
+    if require_https {
+        if scheme != "https" {
+            return Err(ConfigError::Invalid {
+                key,
+                reason: "must use https:// when KAGIDROP_ENV=production".to_string(),
+            });
+        }
+    } else if scheme != "http" && scheme != "https" {
+        return Err(ConfigError::Invalid {
+            key,
+            reason: format!("expected http:// or https:// URL, got '{scheme}'"),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ConfigError::Invalid {
+            key,
+            reason: "embedded credentials are not allowed in URL".to_string(),
+        });
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(ConfigError::Invalid {
+            key,
+            reason: "URL must include a hostname".to_string(),
+        });
+    };
+    if host.is_empty() || host.contains('*') {
+        return Err(ConfigError::Invalid {
+            key,
+            reason: "URL host must be non-empty and cannot contain wildcards".to_string(),
+        });
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ConfigError::Invalid {
+            key,
+            reason: "URL must not contain query parameters or fragments".to_string(),
+        });
+    }
+    Ok(raw.trim_end_matches('/').to_string())
 }
 
 fn decode_hex_32(raw: &str, key: &'static str) -> Result<Zeroizing<[u8; 32]>, ConfigError> {

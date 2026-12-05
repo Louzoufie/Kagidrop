@@ -87,6 +87,7 @@ pub trait FiberGateway: Send + Sync {
         &self,
         invoice: &str,
         max_fee_amount: u64,
+        max_fee_rate: u64,
     ) -> Result<PaymentResult, DomainError>;
 
     async fn buyer_get_payment(&self, payment_hash_hex: &str) -> Result<PaymentResult, DomainError>;
