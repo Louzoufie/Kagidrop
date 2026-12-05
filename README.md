@@ -42,7 +42,9 @@ kagidrop/
 cargo test
 
 # Frontend checks (from apps/web)
+cp .env.example .env.local
 npm install
 npm run typecheck
+npm test
 npm run build
 ```

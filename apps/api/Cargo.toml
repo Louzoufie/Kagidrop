@@ -29,7 +29,9 @@ thiserror = "2.0"
 async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
-tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["trace", "limit"] }
 hex = "0.4"
 base64 = "0.22"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -1,12 +1,12 @@
 //! Canonical domain models and value types for KagiDrop MVP.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use ulid::Ulid;
 
 /// Canonical drop identifier formatted as `kd_<ULID>`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DropId(pub String);
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct DropId(String);
 
 impl DropId {
     /// Generates a new sortable `kd_<ULID>` identifier.
@@ -15,18 +15,29 @@ impl DropId {
         Self(format!("kd_{}", Ulid::generate()))
     }
 
-    /// Parses and validates a `kd_<ULID>` identifier string.
+    /// Parses and canonicalizes a `kd_<ULID>` identifier string.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let Some(ulid_part) = raw.strip_prefix("kd_") else {
             return Err("drop_id must start with 'kd_'".to_string());
         };
-        Ulid::from_string(ulid_part).map_err(|err| format!("invalid ULID in drop_id: {err}"))?;
-        Ok(Self(raw.to_string()))
+        let ulid =
+            Ulid::from_string(ulid_part).map_err(|err| format!("invalid ULID in drop_id: {err}"))?;
+        Ok(Self(format!("kd_{ulid}")))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for DropId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -101,7 +112,7 @@ pub struct AttestationManifest {
     pub hash_algorithm: String,
     pub udt_amount: String,
     pub expiry_unix: i64,
-    pub zip_entries_count: usize,
+    pub zip_entries_count: u64,
     pub zip_entries: Vec<ZipEntryMeta>,
     pub worker_pubkey_ed25519: String,
     pub worker_signature: String,

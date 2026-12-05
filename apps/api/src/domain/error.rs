@@ -43,6 +43,12 @@ pub enum DomainError {
     #[error("blob storage error: {0}")]
     Storage(String),
 
+    #[error("service unavailable: {message}")]
+    ServiceUnavailable {
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
+
     #[error("internal error: {0}")]
     Internal(String),
 }

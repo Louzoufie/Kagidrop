@@ -8,6 +8,7 @@ use axum::{
 };
 use serde::Serialize;
 
+use crate::adapters::logging::redact_sensitive_text;
 use crate::domain::error::DomainError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -94,17 +95,57 @@ impl From<DomainError> for ApiError {
                 Self::new(StatusCode::NOT_IMPLEMENTED, "NOT_IMPLEMENTED", msg, None)
             }
             DomainError::UpstreamRpc(msg) => {
-                Self::new(StatusCode::BAD_GATEWAY, "FIBER_RPC_ERROR", msg, None)
+                tracing::error!(
+                    error_detail = %redact_sensitive_text(&msg),
+                    "upstream Fiber node RPC error"
+                );
+                Self::new(
+                    StatusCode::BAD_GATEWAY,
+                    "FIBER_RPC_ERROR",
+                    "Upstream Fiber node RPC error",
+                    None,
+                )
             }
             DomainError::Storage(msg) => {
-                Self::new(StatusCode::BAD_GATEWAY, "STORAGE_ERROR", msg, None)
+                tracing::error!(
+                    error_detail = %redact_sensitive_text(&msg),
+                    "blob storage backend error"
+                );
+                Self::new(
+                    StatusCode::BAD_GATEWAY,
+                    "STORAGE_ERROR",
+                    "Blob storage backend error",
+                    None,
+                )
             }
-            DomainError::Internal(msg) => Self::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                msg,
-                None,
-            ),
+            DomainError::ServiceUnavailable {
+                message,
+                retry_after_secs,
+            } => {
+                tracing::error!(
+                    error_detail = %redact_sensitive_text(&message),
+                    retry_after_secs = ?retry_after_secs,
+                    "service unavailable"
+                );
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "SERVICE_UNAVAILABLE",
+                    "Service temporarily unavailable; retry shortly",
+                    retry_after_secs,
+                )
+            }
+            DomainError::Internal(msg) => {
+                tracing::error!(
+                    error_detail = %redact_sensitive_text(&msg),
+                    "internal server error"
+                );
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL_ERROR",
+                    "Internal server error",
+                    None,
+                )
+            }
         }
     }
 }

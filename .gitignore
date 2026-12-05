@@ -1,9 +1,8 @@
 # Secrets & local environment overrides (never commit real keys)
 .env
-.env.local
-.env.*.local
+.env.*
 apps/*/.env
-apps/*/.env.local
+apps/*/.env.*
 !.env.example
 !apps/*/.env.example
 

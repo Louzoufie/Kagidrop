@@ -1,7 +1,13 @@
 import type { NextConfig } from "next";
+import { PHASE_PRODUCTION_BUILD } from "next/constants";
+import { assertPinnedWorkerPubkeyParity } from "./src/lib/env";
 
-const nextConfig: NextConfig = {
-  output: "standalone",
-};
+export default function nextConfig(phase: string): NextConfig {
+  if (phase === PHASE_PRODUCTION_BUILD) {
+    assertPinnedWorkerPubkeyParity();
+  }
 
-export default nextConfig;
+  return {
+    output: "standalone",
+  };
+}
