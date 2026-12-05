@@ -12,6 +12,7 @@
   --color-text-muted: #8e8e95;
   --color-cta-primary: #ededed;
   --color-cta-primary-ink: #141415;
+  --color-cta-primary-hover: #ffffff;
   --color-accent-brass: #e2a83b;
   --color-accent-brass-ink: #141415;
   --color-accent-brass-subtle: #2b2416;
@@ -22,6 +23,7 @@
   --color-status-destructive: #e5484d;
   --color-status-destructive-ink: #f28b8e;
   --color-status-destructive-subtle: #2a1617;
+  --color-status-destructive-hover: #361b1c;
   --color-focus-ring: #e2a83b;
 }
 
@@ -45,14 +47,14 @@
   }
 
   body {
-    background-color: #141415;
-    color: #ededed;
+    background-color: var(--color-bg-canvas);
+    color: var(--color-text-primary);
     font-family: var(--font-sans);
     font-weight: 400;
   }
 
   :focus-visible {
-    outline: 2px solid #e2a83b;
+    outline: 2px solid var(--color-focus-ring);
     outline-offset: 2px;
   }
 
@@ -83,9 +85,9 @@
   top: 8px;
   z-index: 60;
   border-radius: 6px;
-  border: 1px solid #e2a83b;
-  background-color: #0f0f10;
-  color: #ededed;
+  border: 1px solid var(--color-focus-ring);
+  background-color: var(--color-bg-deep);
+  color: var(--color-text-primary);
   padding: 10px 14px;
   font-size: 13px;
   font-weight: 500;
@@ -103,9 +105,9 @@ dialog.vault-dialog {
   width: min(580px, calc(100vw - 32px));
   max-width: min(580px, calc(100vw - 32px));
   border-radius: 12px;
-  border: 1px solid #656569;
-  background-color: #141415;
-  color: #ededed;
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-bg-surface);
+  color: var(--color-text-primary);
   padding: 0;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
 }

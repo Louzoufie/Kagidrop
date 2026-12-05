@@ -1,5 +1,5 @@
 const NONCE_BYTE_LENGTH = 16;
-const SAFE_NONCE_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const SAFE_NONCE_RE = /^[A-Za-z0-9+/_-]{16,}={0,2}$/;
 const DISALLOWED_ORIGIN_CHARS_RE = /[\s;"'\\,]/;
 
 const warnedInvalidOrigins = new Set<string>();
@@ -8,6 +8,10 @@ export interface BuildCspOptions {
   nonce: string;
   nodeEnv?: string;
   r2PublicOrigin?: string;
+}
+
+export interface SanitizeR2OriginOptions {
+  requireHttps?: boolean;
 }
 
 export const SECURITY_HEADERS = {
@@ -31,10 +35,11 @@ export function generateCspNonce(): string {
 }
 
 function warnInvalidOriginOnce(rawValue: string, reason: string): void {
-  if (warnedInvalidOrigins.has(rawValue)) {
+  const cacheKey = `${reason}:${rawValue}`;
+  if (warnedInvalidOrigins.has(cacheKey)) {
     return;
   }
-  warnedInvalidOrigins.add(rawValue);
+  warnedInvalidOrigins.add(cacheKey);
   console.warn(
     `[csp] Ignoring invalid R2_PUBLIC_ORIGIN (${reason}): ${JSON.stringify(rawValue)}`
   );
@@ -44,7 +49,10 @@ function warnInvalidOriginOnce(rawValue: string, reason: string): void {
  * Validates and normalizes `R2_PUBLIC_ORIGIN` to `scheme://host[:port]`.
  * Returns `null` when unset/whitespace or when validation fails.
  */
-export function sanitizeR2PublicOrigin(raw?: string): string | null {
+export function sanitizeR2PublicOrigin(
+  raw?: string,
+  options: SanitizeR2OriginOptions = {}
+): string | null {
   if (raw === undefined) {
     return null;
   }
@@ -66,7 +74,16 @@ export function sanitizeR2PublicOrigin(raw?: string): string | null {
     return null;
   }
 
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+  const requireHttps = options.requireHttps === true;
+  if (requireHttps) {
+    if (parsed.protocol !== "https:") {
+      warnInvalidOriginOnce(
+        trimmed,
+        `production requires https protocol, got ${parsed.protocol}`
+      );
+      return null;
+    }
+  } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     warnInvalidOriginOnce(trimmed, `unsupported protocol ${parsed.protocol}`);
     return null;
   }
@@ -103,11 +120,14 @@ export function buildContentSecurityPolicy(
       : process.env.R2_PUBLIC_ORIGIN;
 
   if (!nonce || !SAFE_NONCE_RE.test(nonce)) {
-    throw new Error("CSP nonce must be a non-empty safe token");
+    throw new Error("CSP nonce must be a non-empty safe token (>= 16 chars)");
   }
 
   const isDevelopment = nodeEnv === "development";
-  const normalizedR2Origin = sanitizeR2PublicOrigin(r2PublicOrigin);
+  const isProduction = nodeEnv === "production";
+  const normalizedR2Origin = sanitizeR2PublicOrigin(r2PublicOrigin, {
+    requireHttps: isProduction,
+  });
 
   const scriptSrc = isDevelopment
     ? `'self' 'nonce-${nonce}' 'unsafe-eval'`

@@ -93,12 +93,46 @@ test("sanitizeR2PublicOrigin rejects malformed or hostile values and warns once 
     assert.equal(warnings.length, hostileValues.length);
 
     const csp = buildContentSecurityPolicy({
-      nonce: "abc123==",
+      nonce: generateCspNonce(),
       nodeEnv: "production",
       r2PublicOrigin: "https://ok.app; script-src *",
     });
     assert.equal(csp.includes("ok.app"), false);
     assert.equal(csp.includes("script-src *"), false);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("buildContentSecurityPolicy rejects cleartext http R2 origins in production but allows them in development", () => {
+  _resetR2OriginWarningCacheForTest();
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+
+  try {
+    const nonce = generateCspNonce();
+    const prodCsp = buildContentSecurityPolicy({
+      nonce,
+      nodeEnv: "production",
+      r2PublicOrigin: "http://blobs.local:9000",
+    });
+    assert.equal(prodCsp.includes("blobs.local"), false);
+    assert.ok(prodCsp.includes("img-src 'self' blob: data:; connect-src 'self';"));
+    assert.equal(warnings.length, 1);
+
+    const devCsp = buildContentSecurityPolicy({
+      nonce,
+      nodeEnv: "development",
+      r2PublicOrigin: "http://blobs.local:9000/bucket",
+    });
+    assert.ok(
+      devCsp.includes(
+        "img-src 'self' blob: data: http://blobs.local:9000; connect-src 'self' http://blobs.local:9000;"
+      )
+    );
   } finally {
     console.warn = originalWarn;
   }
@@ -126,8 +160,16 @@ test("SECURITY_HEADERS specifies strict companion headers", () => {
   });
 });
 
-test("buildContentSecurityPolicy rejects nonces with embedded '=' characters", () => {
-  for (const badNonce of ["", "abc=def==", "a=b", "abc==="]) {
+test("buildContentSecurityPolicy rejects short nonces and nonces with embedded '=' characters", () => {
+  for (const badNonce of [
+    "",
+    "short",
+    "abc123==",
+    "abcdefghijklmno",
+    "abcdefghijklmnop=qrst==",
+    "a=b",
+    "abcdefghijklmnop===",
+  ]) {
     assert.throws(
       () =>
         buildContentSecurityPolicy({

@@ -11,20 +11,20 @@ export default async function DashboardPage() {
       tabIndex={-1}
       className="mx-auto max-w-[1360px] px-4 py-8 md:px-6"
     >
-      <div className="flex flex-col gap-2 border-b border-[#29292C] pb-6">
-        <div className="flex items-center gap-2 text-[12px] font-medium text-[#A1A1A6]">
+      <div className="flex flex-col gap-2 border-b border-border-hairline pb-6">
+        <div className="flex items-center gap-2 text-[12px] font-medium text-text-secondary">
           <Activity
             size={16}
             strokeWidth={1.5}
-            className="text-[#E2A83B]"
+            className="text-accent-brass"
             aria-hidden="true"
           />
           <span>Network Operations</span>
         </div>
-        <h1 className="text-[24px] font-medium leading-[1.2] tracking-[-0.02em] text-[#EDEDED]">
+        <h1 className="text-[24px] font-medium leading-[1.2] tracking-[-0.02em] text-text-primary">
           LSP Telemetry &amp; Demo Ops
         </h1>
-        <p className="max-w-2xl text-[14px] leading-[1.5] text-[#A1A1A6]">
+        <p className="max-w-2xl text-[14px] leading-[1.5] text-text-secondary">
           3-node Fiber Forge topology, cumulative LSP fee accounting, and demo channel controls.
         </p>
       </div>
@@ -34,7 +34,7 @@ export default async function DashboardPage() {
           variant="warning"
           title="Telemetry shell ready"
         >
-          <p className="text-[13px] text-[#A1A1A6]">
+          <p className="text-[13px] text-text-secondary">
             Live fnn node balances, settlement KPIs, and demo timeout simulation controls arrive in Epic 5.
           </p>
         </StatusBanner>
@@ -60,9 +60,9 @@ export default async function DashboardPage() {
 
       <section
         aria-label="Atomic drops table placeholder"
-        className="mt-6 rounded-[12px] border border-[#29292C] bg-[#19191B] p-5"
+        className="mt-6 rounded-[12px] border border-border-hairline bg-bg-surface p-5"
       >
-        <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-[#EDEDED]">
+        <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
           Recent atomic drops
         </h2>
         <Skeleton className="mt-4 h-52 w-full" />

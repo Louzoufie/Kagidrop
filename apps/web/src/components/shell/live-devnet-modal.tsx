@@ -22,25 +22,25 @@ const DISCLOSURE_ROWS: readonly MatrixRow[] = [
     component: "Fiber Payment Network",
     scope: "3 fnn nodes, UDT Hold Invoices, 1.5% LSP fee",
     mode: "Live RPC",
-    badgeClass: "border-[#4CC38A] bg-[#14261E] text-[#4CC38A]",
+    badgeClass: "border-status-positive bg-status-positive-subtle text-status-positive",
   },
   {
     component: "Attestation & Encryption",
     scope: "Zero-Retention RAM worker, Ed25519 manifest, WebCrypto AES-GCM",
     mode: "Live Crypto",
-    badgeClass: "border-[#4CC38A] bg-[#14261E] text-[#4CC38A]",
+    badgeClass: "border-status-positive bg-status-positive-subtle text-status-positive",
   },
   {
     component: "Settlement Chain & Faucet",
     scope: "Underlying CKB devnet ledger and test UDT liquidity",
     mode: "Fiber Forge Devnet",
-    badgeClass: "border-[#C8922E] bg-[#2B2416] text-[#E2A83B]",
+    badgeClass: "border-status-warning-border bg-accent-brass-subtle text-accent-brass",
   },
   {
     component: "Buyer Payment Trigger",
     scope: "1-click Demo Buyer Wallet invoice payment",
     mode: "Demo-Assisted",
-    badgeClass: "border-[#656569] bg-[#232325] text-[#A1A1A6]",
+    badgeClass: "border-border-strong bg-bg-raised text-text-secondary",
   },
 ];
 
@@ -112,9 +112,13 @@ export function LiveDevnetMatrixModal({
       }
       if (wasOpenRef.current) {
         wasOpenRef.current = false;
-        frameId = requestAnimationFrame(() => {
-          triggerRef.current?.focus();
-        });
+        if (document.activeElement !== triggerRef.current) {
+          frameId = requestAnimationFrame(() => {
+            if (document.activeElement !== triggerRef.current) {
+              triggerRef.current?.focus();
+            }
+          });
+        }
       }
     }
 
@@ -180,16 +184,16 @@ export function LiveDevnetMatrixModal({
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
     >
-      <div className="bg-[#141415] p-5 sm:p-6">
-        <div className="flex items-start justify-between gap-4 border-b border-[#29292C] pb-4">
+      <div className="bg-bg-surface p-5 sm:p-6">
+        <div className="flex items-start justify-between gap-4 border-b border-border-hairline pb-4">
           <div>
             <h2
               id={titleId}
-              className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-[#EDEDED]"
+              className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary"
             >
               Live vs. Devnet Component Disclosure
             </h2>
-            <p className="mt-1 text-[13px] leading-[1.45] text-[#A1A1A6]">
+            <p className="mt-1 text-[13px] leading-[1.45] text-text-secondary">
               Execution boundary across Fiber nodes, cryptography, devnet chain, and demo triggers.
             </p>
           </div>
@@ -198,7 +202,7 @@ export function LiveDevnetMatrixModal({
             type="button"
             aria-label="Close disclosure modal"
             onClick={onClose}
-            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#656569] bg-[#232325] text-[#EDEDED] transition-colors hover:bg-[#29292C] md:min-h-[36px] md:min-w-[36px]"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-border-strong bg-bg-raised text-text-primary transition-colors hover:bg-border-hairline md:min-h-[36px] md:min-w-[36px]"
           >
             <X size={16} strokeWidth={1.5} aria-hidden="true" />
           </button>
@@ -206,36 +210,37 @@ export function LiveDevnetMatrixModal({
 
         <div
           tabIndex={0}
+          role="region"
           aria-label="Live versus Devnet disclosure table"
-          className="mt-4 overflow-x-auto rounded-[8px] border border-[#29292C] bg-[#19191B]"
+          className="mt-4 overflow-x-auto rounded-[8px] border border-border-hairline bg-bg-deep"
         >
           <table className="w-full border-collapse text-left text-[13px]">
             <caption className="visually-hidden">
               Live, Devnet, and Demo-Assisted execution breakdown for KagiDrop
             </caption>
             <thead>
-              <tr className="border-b border-[#29292C] bg-[#0F0F10] text-[12px] font-medium text-[#A1A1A6]">
-                <th scope="col" className="px-3.5 py-2.5 font-medium">
+              <tr className="border-b border-border-hairline bg-bg-deep text-[12px] font-medium text-text-secondary">
+                <th scope="col" className="px-4 py-3 font-medium">
                   Component
                 </th>
-                <th scope="col" className="px-3.5 py-2.5 font-medium">
+                <th scope="col" className="px-4 py-3 font-medium">
                   Runtime scope
                 </th>
-                <th scope="col" className="px-3.5 py-2.5 text-right font-medium">
+                <th scope="col" className="px-4 py-3 text-right font-medium">
                   Mode
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#29292C]">
+            <tbody className="divide-y divide-border-hairline">
               {DISCLOSURE_ROWS.map((row) => (
                 <tr key={row.component}>
-                  <td className="px-3.5 py-3 align-top font-medium text-[#EDEDED]">
+                  <td className="px-4 py-3 align-top font-medium text-text-primary">
                     {row.component}
                   </td>
-                  <td className="px-3.5 py-3 align-top text-[#A1A1A6]">
+                  <td className="px-4 py-3 align-top text-text-secondary">
                     {row.scope}
                   </td>
-                  <td className="px-3.5 py-3 text-right align-top">
+                  <td className="px-4 py-3 text-right align-top">
                     <span
                       className={`inline-flex whitespace-nowrap rounded-[4px] border px-2 py-0.5 font-mono text-[12px] leading-[1.35] ${row.badgeClass}`}
                     >
@@ -248,8 +253,8 @@ export function LiveDevnetMatrixModal({
           </table>
         </div>
 
-        <div className="mt-5 flex items-center justify-between gap-3 border-t border-[#29292C] pt-4">
-          <span className="font-mono text-[12px] text-[#8E8E95]">
+        <div className="mt-5 flex items-center justify-between gap-3 border-t border-border-hairline pt-4">
+          <span className="font-mono text-[12px] text-text-muted">
             Network currency: Fibt (Devnet)
           </span>
           <SecondaryButton onClick={onClose}>Close</SecondaryButton>

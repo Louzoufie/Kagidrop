@@ -25,17 +25,17 @@ export function TopNav() {
     <>
       <header
         data-testid="top-nav"
-        className="fixed inset-x-0 top-0 z-40 h-14 border-b border-[#29292C] bg-[#0F0F10]"
+        className="fixed inset-x-0 top-0 z-40 h-14 border-b border-border-hairline bg-bg-deep"
       >
-        <div className="mx-auto flex h-full max-w-[1360px] items-center justify-between gap-1.5 px-3 sm:gap-3 sm:px-6">
+        <div className="mx-auto flex h-full max-w-[1360px] items-center justify-between gap-2 px-2 sm:gap-3 sm:px-6">
           <Link
             href="/"
-            className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[6px] text-[14px] font-medium tracking-[-0.01em] text-[#EDEDED] sm:gap-2 sm:text-[15px] md:min-h-[36px]"
+            className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[6px] text-[14px] font-medium tracking-[-0.01em] text-text-primary sm:gap-2 sm:text-[15px] md:min-h-[36px]"
           >
             <KeyRound
-              size={18}
+              size={16}
               strokeWidth={1.5}
-              className="shrink-0 text-[#E2A83B]"
+              className="shrink-0 text-accent-brass"
               aria-hidden="true"
             />
             <span>KagiDrop</span>
@@ -43,7 +43,7 @@ export function TopNav() {
 
           <nav
             aria-label="Primary navigation"
-            className="flex items-center gap-1 sm:gap-2"
+            className="flex items-center gap-2"
           >
             {NAV_LINKS.map((item) => {
               const isActive = pathname === item.href;

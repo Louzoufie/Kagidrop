@@ -38,7 +38,7 @@ export default async function RootLayout({
       lang="en"
       className={`${ibmPlexSans.variable} ${jetbrainsMono.variable}`}
     >
-      <body className="min-h-screen bg-[#141415] font-sans text-[#EDEDED] antialiased">
+      <body className="min-h-screen bg-bg-canvas font-sans text-text-primary antialiased">
         <a href="#main-content" data-testid="skip-to-main" className="skip-link">
           Skip to main content
         </a>

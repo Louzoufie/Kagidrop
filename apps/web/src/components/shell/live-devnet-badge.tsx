@@ -30,9 +30,9 @@ export function LiveDevnetBadge({
       onClick={onOpen}
       className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 md:min-h-0 md:min-w-0"
     >
-      <span className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-[#656569] bg-[#19191B] px-2 font-mono text-[11px] font-normal leading-none text-[#EDEDED] transition-colors hover:border-[#E2A83B] hover:bg-[#232325] sm:px-2.5 sm:text-[12px] md:h-8">
+      <span className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-border-strong bg-bg-surface px-2 font-mono text-[12px] font-normal leading-none text-text-primary transition-colors hover:border-accent-brass hover:bg-bg-raised sm:px-2.5 md:h-8">
         <span
-          className="h-[7px] w-[7px] shrink-0 rounded-full bg-[#4CC38A]"
+          className="h-2 w-2 shrink-0 rounded-full bg-status-positive"
           aria-hidden="true"
         />
         <span>Live fnn · Devnet</span>
