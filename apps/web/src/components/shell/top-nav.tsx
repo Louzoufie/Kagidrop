@@ -52,14 +52,18 @@ export function TopNav() {
                   key={item.href}
                   href={item.href}
                   aria-current={isActive ? "page" : undefined}
-                  className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] border px-1.5 text-[12px] font-medium whitespace-nowrap transition-colors sm:px-3 sm:text-[13px] md:min-h-[36px] md:min-w-0 ${
-                    isActive
-                      ? "border-[#656569] bg-[#232325] text-[#EDEDED]"
-                      : "border-transparent text-[#A1A1A6] hover:bg-[#19191B] hover:text-[#EDEDED]"
-                  }`}
+                  className="group inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] md:min-h-0 md:min-w-0"
                 >
-                  <span className="sm:hidden">{item.mobileLabel}</span>
-                  <span className="hidden sm:inline">{item.desktopLabel}</span>
+                  <span
+                    className={`inline-flex h-7 items-center justify-center rounded-[6px] border px-2 text-[12px] font-medium whitespace-nowrap transition-colors sm:px-3 sm:text-[13px] md:h-8 ${
+                      isActive
+                        ? "border-border-hairline bg-bg-raised text-text-primary"
+                        : "border-transparent text-text-secondary group-hover:bg-bg-surface group-hover:text-text-primary"
+                    }`}
+                  >
+                    <span className="sm:hidden">{item.mobileLabel}</span>
+                    <span className="hidden sm:inline">{item.desktopLabel}</span>
+                  </span>
                 </Link>
               );
             })}
