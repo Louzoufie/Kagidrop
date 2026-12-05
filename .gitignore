@@ -1,0 +1,35 @@
+# Secrets & local environment overrides (never commit real keys)
+.env
+.env.local
+.env.*.local
+apps/*/.env
+apps/*/.env.local
+!.env.example
+!apps/*/.env.example
+
+# Rust build artifacts
+target/
+apps/api/target/
+
+# Node / Next.js artifacts
+node_modules/
+apps/web/node_modules/
+apps/web/.next/
+apps/web/out/
+apps/web/next-env.d.ts
+*.tsbuildinfo
+
+# Local SQLite & blob storage data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+data/
+blobs/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
