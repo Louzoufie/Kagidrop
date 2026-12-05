@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+
+const baseUrl = (process.env.VERIFY_BASE_URL ?? "http://127.0.0.1:13001").replace(
+  /\/+$/,
+  ""
+);
+
+async function waitUntilReady(timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${baseUrl}/`);
+      await res.text();
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  throw new Error(`Timed out waiting for ${baseUrl}`);
+}
+
+async function fetchHtmlCheck(path, expectedStatus, headers = {}) {
+  const res = await fetch(`${baseUrl}${path}`, { headers });
+  assert.equal(res.status, expectedStatus, `${path} status mismatch`);
+  const body = await res.text();
+  const csp = res.headers.get("content-security-policy") || "";
+  const match = csp.match(/'nonce-([^']+)'/);
+  assert.ok(match, `${path} missing nonce in Content-Security-Policy: ${csp}`);
+  const nonce = match[1];
+  assert.ok(nonce.length >= 16, `${path} nonce shorter than 16 chars`);
+  assert.equal(
+    csp.includes("'unsafe-eval'"),
+    false,
+    `${path} production CSP leaked unsafe-eval`
+  );
+  assert.ok(csp.includes("object-src 'none'"));
+  assert.ok(csp.includes("frame-ancestors 'none'"));
+
+  assert.equal(res.headers.get("x-frame-options"), "DENY");
+  assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(
+    res.headers.get("permissions-policy"),
+    "camera=(), geolocation=(), microphone=()"
+  );
+
+  const scriptNonces = [...body.matchAll(/<script[^>]*nonce="([^"]+)"/g)].map(
+    (m) => m[1]
+  );
+  assert.ok(scriptNonces.length > 0, `${path} had zero <script nonce=...> tags`);
+  for (const tagNonce of scriptNonces) {
+    assert.equal(tagNonce, nonce, `${path} script nonce mismatch`);
+  }
+
+  assert.ok(body.includes('id="main-content"'), `${path} missing #main-content`);
+  assert.ok(
+    body.includes('data-testid="skip-to-main"'),
+    `${path} missing skip-to-main`
+  );
+  assert.ok(body.includes('data-testid="top-nav"'), `${path} missing top-nav`);
+  assert.ok(
+    body.includes('data-testid="live-devnet-badge"'),
+    `${path} missing live-devnet-badge`
+  );
+  assert.ok(
+    body.includes('data-testid="live-announcer"'),
+    `${path} missing live-announcer`
+  );
+
+  return { path, nonce, body };
+}
+
+await waitUntilReady();
+
+const home1 = await fetchHtmlCheck("/", 200);
+const home2 = await fetchHtmlCheck("/", 200);
+assert.notEqual(home1.nonce, home2.nonce, "Consecutive / requests reused nonce");
+assert.ok(
+  home1.body.includes('data-testid="export-compliance-notice"'),
+  "/ missing export-compliance-notice"
+);
+
+const buyer = await fetchHtmlCheck("/d/demo-drop", 200);
+assert.ok(
+  buyer.body.includes('data-route-scroll-padding="buyer"'),
+  "/d/[id] missing data-route-scroll-padding=buyer"
+);
+
+await fetchHtmlCheck("/dashboard", 200);
+await fetchHtmlCheck("/dashboard", 200, {
+  purpose: "prefetch",
+  "next-router-prefetch": "1",
+});
+await fetchHtmlCheck("/nonexistent-404", 404);
+
+const iconRes = await fetch(`${baseUrl}/icon.svg`);
+assert.equal(iconRes.status, 200, "/icon.svg status mismatch");
+assert.equal(iconRes.headers.get("x-frame-options"), "DENY");
+assert.equal(iconRes.headers.get("x-content-type-options"), "nosniff");
+assert.ok(
+  (iconRes.headers.get("content-security-policy") || "").includes("object-src 'none'"),
+  "/icon.svg missing Content-Security-Policy"
+);
+
+const staticAssetPaths = [
+  "/assets/kagi-capsule-hero.webp",
+  "/assets/kagi-capsule-hero-static.webp",
+  "/assets/kagi-vault-locked.webp",
+  "/assets/kagi-vault-unlocked.webp",
+];
+for (const assetPath of staticAssetPaths) {
+  const assetRes = await fetch(`${baseUrl}${assetPath}`);
+  assert.equal(assetRes.status, 200, `${assetPath} status mismatch`);
+  const bytes = await assetRes.arrayBuffer();
+  assert.ok(bytes.byteLength > 0, `${assetPath} returned empty body`);
+}
+
+const nextChunkMatch = home1.body.match(/src="(\/_next\/static\/[^"]+\.js)"/);
+assert.ok(nextChunkMatch, "/ missing /_next/static JS bundle script reference");
+const chunkRes = await fetch(`${baseUrl}${nextChunkMatch[1]}`);
+assert.equal(chunkRes.status, 200, `${nextChunkMatch[1]} status mismatch`);
+const chunkBody = await chunkRes.text();
+assert.ok(chunkBody.length > 0, `${nextChunkMatch[1]} returned empty body`);
+
+console.log(
+  JSON.stringify({
+    ok: true,
+    uniqueNoncesVerified: true,
+    routesChecked: ["/", "/d/demo-drop", "/dashboard", "/nonexistent-404", "/icon.svg"],
+    assetsChecked: [...staticAssetPaths, nextChunkMatch[1]],
+  })
+);

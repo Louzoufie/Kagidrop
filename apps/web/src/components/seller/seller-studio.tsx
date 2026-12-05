@@ -1,0 +1,440 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Loader2, Lock } from "lucide-react";
+import { useLiveAnnouncer } from "@/components/providers/app-providers";
+import {
+  PrimaryButton,
+  Skeleton,
+  StatusBanner,
+} from "@/components/ui/primitives";
+import {
+  createAtomicDrop,
+  fetchPublicConfig,
+  SellerApiError,
+  type PublicConfigDto,
+} from "@/lib/api-client";
+import {
+  ACCEPTED_TYPES_LABEL,
+  DEFAULT_MAX_UPLOAD_BYTES,
+  formatByteLimit,
+  validateBrowserFile,
+} from "@/lib/file-validation";
+import { parseNetPriceToBase } from "@/lib/pricing";
+import {
+  clearActiveSellerDropPointer,
+  loadActiveSellerDropSession,
+  loadSellerDropSession,
+  saveSellerDropSession,
+  type SellerDropSessionRecord,
+} from "@/lib/seller-session";
+import { BlenderHeroSlot } from "./blender-assets";
+import { Dropzone, SelectedFileChip, type ValidatedFileState } from "./dropzone";
+import { FeeLedger, NetPriceInput } from "./pricing-panel";
+import { SellerConfirmation } from "./seller-confirmation";
+
+const DEFAULT_CONFIG: PublicConfigDto = {
+  max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+  rebalancer_mode: "auto",
+  can_reissue_enabled: false,
+  network_currency: "Fibt",
+};
+
+/**
+ * Interactive Seller Drop Studio (`/`) handling adaptive config loading, magic-byte + byte-cap
+ * file selection, live `ceil(1.5%)` fee calculation, single-flight upload, and confirmation hand-off.
+ */
+export function SellerStudio() {
+  const { announce } = useLiveAnnouncer();
+
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [config, setConfig] = useState<PublicConfigDto>(DEFAULT_CONFIG);
+  const [configWarning, setConfigWarning] = useState<string | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+
+  const [selectedFile, setSelectedFile] = useState<ValidatedFileState | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+
+  const [priceInput, setPriceInput] = useState("");
+  const [priceTouched, setPriceTouched] = useState(false);
+
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const [confirmedDrop, setConfirmedDrop] =
+    useState<SellerDropSessionRecord | null>(null);
+
+  const submittingRef = useRef(false);
+  const fileSelectSeqRef = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+
+    // Restore active or URL-referenced sessionStorage confirmation state immediately without waiting for /api/config.
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      const queryDropId = params.get("drop");
+      const restored = queryDropId
+        ? loadSellerDropSession(queryDropId)
+        : loadActiveSellerDropSession();
+      if (restored) {
+        setConfirmedDrop(restored);
+      } else if (queryDropId) {
+        setSessionNotice(
+          `Session backup for ${queryDropId} is not present in this browser tab. Re-open the original Seller tab or create a new drop below.`
+        );
+      }
+    }
+
+    async function loadRuntimeConfig() {
+      try {
+        const remoteConfig = await fetchPublicConfig();
+        if (!active) return;
+        setConfig(remoteConfig);
+        setConfigWarning(null);
+      } catch {
+        if (!active) return;
+        setConfigWarning(
+          `Runtime configuration endpoint is unreachable; enforcing safe ${formatByteLimit(
+            DEFAULT_MAX_UPLOAD_BYTES
+          )} fallback limit.`
+        );
+      } finally {
+        if (active) {
+          setConfigLoaded(true);
+        }
+      }
+    }
+
+    void loadRuntimeConfig();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const parsedPrice = parseNetPriceToBase(priceInput);
+  const trimmedPrice = priceInput.trim();
+  const hasPriceText = trimmedPrice.length > 0;
+  const isTrailingDecimalEntry =
+    !priceTouched && /^\d+\.$/.test(trimmedPrice);
+  const showPriceError =
+    !parsedPrice.ok &&
+    (priceTouched || (hasPriceText && !isTrailingDecimalEntry));
+  const assertivePriceError = !parsedPrice.ok && priceTouched;
+  const priceErrorMessage = !parsedPrice.ok ? parsedPrice.error : undefined;
+
+  const canCreateDrop =
+    configLoaded &&
+    selectedFile !== null &&
+    parsedPrice.ok &&
+    !isSubmitting;
+
+  const handleFileSelected = useCallback(
+    async (rawFile: File) => {
+      if (submittingRef.current) return;
+      const seq = ++fileSelectSeqRef.current;
+      setFileError(null);
+      setSubmitError(null);
+
+      try {
+        const validation = await validateBrowserFile(
+          rawFile,
+          config.max_upload_bytes
+        );
+
+        if (seq !== fileSelectSeqRef.current || submittingRef.current) {
+          return;
+        }
+
+        if (!validation.ok) {
+          setSelectedFile(null);
+          setFileError(validation.message);
+          return;
+        }
+
+        setSelectedFile({
+          file: rawFile,
+          fileType: validation.fileType,
+          cleanName: validation.cleanName,
+          sizeBytes: validation.sizeBytes,
+        });
+        announce(`Selected ${validation.cleanName}`);
+      } catch {
+        if (seq === fileSelectSeqRef.current) {
+          setSelectedFile(null);
+          setFileError(
+            `Unable to read selected item. Accepted types: ${ACCEPTED_TYPES_LABEL} up to ${formatByteLimit(config.max_upload_bytes)}.`
+          );
+        }
+      }
+    },
+    [config.max_upload_bytes, announce]
+  );
+
+  const handleMultiFileRejected = useCallback(() => {
+    if (submittingRef.current) return;
+    fileSelectSeqRef.current += 1;
+    setSelectedFile(null);
+    setFileError(
+      `Select one deliverable file per Atomic Drop. Accepted types: ${ACCEPTED_TYPES_LABEL} up to ${formatByteLimit(config.max_upload_bytes)}.`
+    );
+  }, [config.max_upload_bytes]);
+
+  function handleRemoveFile() {
+    if (submittingRef.current) return;
+    fileSelectSeqRef.current += 1;
+    setSelectedFile(null);
+    setFileError(null);
+    announce("Removed selected file");
+  }
+
+  async function handleCreateDrop() {
+    setPriceTouched(true);
+    if (
+      !selectedFile ||
+      !parsedPrice.ok ||
+      isSubmitting ||
+      submittingRef.current
+    ) {
+      return;
+    }
+
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    setSubmitError(null);
+    announce("Attesting in RAM and issuing Hold Invoice");
+
+    try {
+      const response = await createAtomicDrop({
+        file: selectedFile.file,
+        netUdtBase: parsedPrice.pricing.netUdtBase,
+        maxUploadBytes: config.max_upload_bytes,
+      });
+
+      const sessionRecord: SellerDropSessionRecord = {
+        drop_id: response.drop_id,
+        hold_invoice: response.hold_invoice,
+        seller_token: response.seller_token,
+        salt_b64url: response.salt_b64url,
+        expires_at: response.expires_at,
+        status: "Pending",
+        net_udt_base: parsedPrice.pricing.netUdtBase.toString(),
+        fee_base: parsedPrice.pricing.feeBase.toString(),
+        buyer_total_base: parsedPrice.pricing.buyerTotalBase.toString(),
+        manifest: response.manifest,
+      };
+
+      const saved = saveSellerDropSession(sessionRecord);
+      setSessionNotice(
+        saved
+          ? null
+          : "Browser sessionStorage is unavailable. Copy your delivery link before closing this tab."
+      );
+      setConfirmedDrop(sessionRecord);
+
+      if (typeof window !== "undefined") {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.set("drop", response.drop_id);
+        nextUrl.hash = "";
+        window.history.replaceState(null, "", nextUrl.toString());
+      }
+
+      announce("Atomic Drop created. Copy your zero-knowledge delivery link");
+    } catch (err) {
+      if (err instanceof SellerApiError) {
+        setSubmitError(err.message);
+      } else {
+        setSubmitError(
+          "Upload failed due to a network interruption. Your selected file and price are preserved."
+        );
+      }
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
+    }
+  }
+
+  function handleRecreateDrop() {
+    clearActiveSellerDropPointer();
+    fileSelectSeqRef.current += 1;
+    setConfirmedDrop(null);
+    setSelectedFile(null);
+    setFileError(null);
+    setSubmitError(null);
+    setSessionNotice(null);
+    setPriceTouched(false);
+
+    if (typeof window !== "undefined") {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.delete("drop");
+      nextUrl.hash = "";
+      window.history.replaceState(null, "", nextUrl.toString());
+    }
+  }
+
+  if (confirmedDrop) {
+    return (
+      <div className="space-y-4">
+        {configWarning ? (
+          <StatusBanner variant="warning" role="status">
+            <p className="text-[13px]">{configWarning}</p>
+          </StatusBanner>
+        ) : null}
+        {sessionNotice ? (
+          <StatusBanner variant="warning" role="status">
+            <p className="text-[13px]">{sessionNotice}</p>
+          </StatusBanner>
+        ) : null}
+        <SellerConfirmation
+          record={confirmedDrop}
+          canReissueEnabled={config.can_reissue_enabled}
+          onRecordUpdated={setConfirmedDrop}
+          onRecreateDrop={handleRecreateDrop}
+        />
+      </div>
+    );
+  }
+
+  if (!configLoaded) {
+    return (
+      <div
+        aria-label="Loading Seller Drop Studio"
+        className="grid grid-cols-1 overflow-hidden rounded-[12px] border border-border-hairline bg-bg-canvas lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]"
+      >
+        <div className="space-y-5 border-b border-border-hairline p-5 sm:p-6 lg:border-r lg:border-b-0">
+          <Skeleton className="h-44 w-full" />
+          <Skeleton className="h-11 w-full" />
+          <Skeleton className="h-28 w-full" />
+          <Skeleton className="h-11 w-full" />
+        </div>
+        <div className="space-y-5 bg-bg-deep p-5 sm:p-6">
+          <Skeleton className="h-[232px] w-full" />
+          <Skeleton className="h-24 w-full" />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {configWarning ? (
+        <StatusBanner variant="warning" role="status">
+          <p className="text-[13px]">{configWarning}</p>
+        </StatusBanner>
+      ) : null}
+
+      {sessionNotice ? (
+        <StatusBanner variant="warning" role="status">
+          <p className="text-[13px]">{sessionNotice}</p>
+        </StatusBanner>
+      ) : null}
+
+      <div className="grid grid-cols-1 overflow-hidden rounded-[12px] border border-border-hairline bg-bg-canvas lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
+        {/* Left Creation Column */}
+        <div className="flex flex-col gap-5 border-b border-border-hairline p-5 sm:p-6 lg:border-r lg:border-b-0">
+          <Dropzone
+            maxUploadBytes={config.max_upload_bytes}
+            disabled={isSubmitting}
+            onFileSelected={handleFileSelected}
+            onMultiFileRejected={handleMultiFileRejected}
+          />
+
+          {fileError ? (
+            <StatusBanner variant="destructive" role="alert">
+              <p className="text-[13px]">{fileError}</p>
+            </StatusBanner>
+          ) : null}
+
+          {selectedFile ? (
+            <SelectedFileChip
+              selected={selectedFile}
+              maxUploadBytes={config.max_upload_bytes}
+              disabled={isSubmitting}
+              onRemove={handleRemoveFile}
+            />
+          ) : null}
+
+          <NetPriceInput
+            value={priceInput}
+            disabled={isSubmitting}
+            showError={showPriceError}
+            assertiveError={assertivePriceError}
+            errorMessage={priceErrorMessage}
+            onChange={setPriceInput}
+            onBlur={() => setPriceTouched(true)}
+          />
+
+          <FeeLedger parsed={parsedPrice} hasInput={hasPriceText} />
+
+          {submitError ? (
+            <StatusBanner variant="destructive" role="alert">
+              <p className="text-[13px]">{submitError}</p>
+            </StatusBanner>
+          ) : null}
+
+          <PrimaryButton
+            data-testid="create-drop-btn"
+            disabled={!canCreateDrop}
+            aria-busy={isSubmitting ? "true" : undefined}
+            onClick={handleCreateDrop}
+            className="w-full"
+          >
+            {isSubmitting ? (
+              <>
+                <Loader2
+                  size={16}
+                  strokeWidth={1.5}
+                  className="animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                <span>Attesting in RAM &amp; issuing Hold Invoice...</span>
+              </>
+            ) : (
+              <>
+                <Lock size={16} strokeWidth={1.5} aria-hidden="true" />
+                <span>Create Atomic Drop</span>
+              </>
+            )}
+          </PrimaryButton>
+        </div>
+
+        {/* Right Hardware Visual + Active Guardrails */}
+        <aside
+          aria-label="Studio hardware and zero-retention limits"
+          className="flex flex-col gap-5 bg-bg-deep p-5 sm:p-6"
+        >
+          <BlenderHeroSlot />
+
+          <div className="flex flex-col gap-2 rounded-[12px] border border-border-hairline bg-bg-surface p-4 text-[13px]">
+            <div className="flex items-center justify-between gap-2 border-b border-border-hairline pb-2">
+              <span className="font-medium text-text-primary">
+                Active attestation profile
+              </span>
+              <span className="font-mono text-[12px] text-accent-brass">
+                {formatByteLimit(config.max_upload_bytes)} cap
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-text-secondary">
+              <span>Encryption</span>
+              <span className="font-mono text-[12px] text-text-primary">
+                HKDF-SHA256 + AES-256-GCM
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-text-secondary">
+              <span>Server retention</span>
+              <span className="font-mono text-[12px] text-status-positive">
+                0 bytes plaintext or #s
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-text-secondary">
+              <span>Network currency</span>
+              <span className="font-mono text-[12px] text-text-primary">
+                {config.network_currency} (Devnet)
+              </span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
