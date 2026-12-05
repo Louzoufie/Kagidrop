@@ -18,9 +18,10 @@ import {
   ACCEPTED_TYPES_LABEL,
   DEFAULT_MAX_UPLOAD_BYTES,
   formatByteLimit,
+  formatFileSize,
   validateBrowserFile,
 } from "@/lib/file-validation";
-import { parseNetPriceToBase } from "@/lib/pricing";
+import { formatUdtTwoDecimals, parseNetPriceToBase } from "@/lib/pricing";
 import {
   clearActiveSellerDropPointer,
   loadActiveSellerDropSession,
@@ -334,7 +335,7 @@ export function SellerStudio() {
           <Skeleton className="h-11 w-full" />
         </div>
         <div className="space-y-5 bg-bg-deep p-5 sm:p-6">
-          <Skeleton className="h-[232px] w-full" />
+          <Skeleton className="h-[348px] w-full" />
         </div>
       </div>
     );
@@ -426,15 +427,30 @@ export function SellerStudio() {
           </PrimaryButton>
         </div>
 
-        {/* Right Hardware Visual */}
+        {/* Right Atomic Flow Visual */}
         <aside
-          aria-label="Key-Capsule studio hardware"
+          aria-label="How KagiDrop atomic delivery works"
           className="flex flex-col gap-5 bg-bg-deep p-5 sm:p-6"
         >
           <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
-            Key-Capsule hardware
+            How atomic delivery works
           </h2>
-          <BlenderHeroSlot />
+          <BlenderHeroSlot
+            filename={selectedFile?.cleanName}
+            fileSizeLabel={
+              selectedFile ? formatFileSize(selectedFile.sizeBytes) : undefined
+            }
+            netUdtLabel={
+              parsedPrice.ok
+                ? formatUdtTwoDecimals(parsedPrice.pricing.netUdtBase)
+                : undefined
+            }
+            buyerTotalLabel={
+              parsedPrice.ok
+                ? formatUdtTwoDecimals(parsedPrice.pricing.buyerTotalBase)
+                : undefined
+            }
+          />
         </aside>
       </div>
     </div>

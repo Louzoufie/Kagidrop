@@ -106,19 +106,6 @@ assert.ok(
   "/icon.svg missing Content-Security-Policy"
 );
 
-const staticAssetPaths = [
-  "/assets/kagi-capsule-hero.webp",
-  "/assets/kagi-capsule-hero-static.webp",
-  "/assets/kagi-vault-locked.webp",
-  "/assets/kagi-vault-unlocked.webp",
-];
-for (const assetPath of staticAssetPaths) {
-  const assetRes = await fetch(`${baseUrl}${assetPath}`);
-  assert.equal(assetRes.status, 200, `${assetPath} status mismatch`);
-  const bytes = await assetRes.arrayBuffer();
-  assert.ok(bytes.byteLength > 0, `${assetPath} returned empty body`);
-}
-
 const nextChunkMatch = home1.body.match(/src="(\/_next\/static\/[^"]+\.js)"/);
 assert.ok(nextChunkMatch, "/ missing /_next/static JS bundle script reference");
 const chunkRes = await fetch(`${baseUrl}${nextChunkMatch[1]}`);
@@ -130,7 +117,7 @@ console.log(
   JSON.stringify({
     ok: true,
     uniqueNoncesVerified: true,
-    routesChecked: ["/", "/d/demo-drop", "/dashboard", "/nonexistent-404", "/icon.svg"],
-    assetsChecked: [...staticAssetPaths, nextChunkMatch[1]],
+    routesChecked: ["/","/d/demo-drop","/dashboard","/nonexistent-404","/icon.svg"],
+    assetsChecked: [nextChunkMatch[1]],
   })
 );
