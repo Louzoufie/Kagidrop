@@ -1,0 +1,917 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import http from "node:http";
+import { dirname, resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+
+import { bootstrapFiberTrio, extractDialAddress } from "./bootstrap-fiber-trio.mjs";
+import {
+  CHANNEL_UDT_BASE_UNITS,
+  EXPECTED_FIBER_IMAGE_DIGEST,
+  EXPECTED_FIBER_VERSION,
+  FINAL_EXPIRY_DELTA_MS_HEX,
+  LSP_FEE_PROPORTIONAL_PPM,
+  callRpc,
+  ceilLspFee,
+  loadRuntimeConfig,
+  parseHexBigInt,
+  pollUntil,
+  runDay1RpcGate,
+  toHex,
+} from "./day1-rpc-gate.mjs";
+
+const execFileAsync = promisify(execFile);
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, "../..");
+
+function sha256Hex(hexWithPrefix) {
+  const buf = Buffer.from(hexWithPrefix.slice(2), "hex");
+  return `0x${createHash("sha256").update(buf).digest("hex")}`;
+}
+
+function startHttpRpcServer(handler, rawOverride) {
+  return new Promise((resolveServer) => {
+    const server = http.createServer((req, res) => {
+      if (req.method !== "POST") {
+        res.statusCode = 405;
+        res.end();
+        return;
+      }
+      let raw = "";
+      req.on("data", (chunk) => {
+        raw += chunk;
+      });
+      req.on("end", () => {
+        if (rawOverride) {
+          res.setHeader("content-type", "application/json");
+          res.end(rawOverride());
+          return;
+        }
+        let reqBody;
+        try {
+          reqBody = JSON.parse(raw);
+        } catch {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+          return;
+        }
+        Promise.resolve()
+          .then(() => handler(reqBody.method, reqBody.params ?? []))
+          .then((result) => {
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: reqBody.id ?? 1, result }));
+          })
+          .catch((err) => {
+            res.setHeader("content-type", "application/json");
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: reqBody.id ?? 1,
+                error: { code: err.code ?? -32000, message: err.message },
+              }),
+            );
+          });
+      });
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolveServer({
+        url: `http://127.0.0.1:${addr.port}`,
+        close: () => new Promise((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+function rpcErr(message, code = -32602) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+async function createMockFiberTrio(options = {}) {
+  const defaultChainHash = "0x" + "aa".repeat(32);
+  const state = {
+    nodes: {
+      buyer: {
+        pubkey: "02" + "11".repeat(32),
+        peerId: "QmBuyerPeer111111111111111111111111111111111",
+        version: options.buyerVersion ?? EXPECTED_FIBER_VERSION,
+        currency: options.buyerCurrency ?? "Fibt",
+        chainHash: options.buyerChainHash ?? defaultChainHash,
+        addresses: options.buyerAddresses,
+        peers: new Set(),
+        channels: [],
+      },
+      lsp: {
+        pubkey: "02" + "22".repeat(32),
+        peerId: "QmLspPeer22222222222222222222222222222222222",
+        version: options.lspVersion ?? EXPECTED_FIBER_VERSION,
+        currency: options.lspCurrency ?? "Fibt",
+        chainHash: options.lspChainHash ?? defaultChainHash,
+        addresses: options.lspAddresses,
+        peers: new Set(),
+        channels: [],
+      },
+      seller: {
+        pubkey: "02" + "33".repeat(32),
+        peerId: "QmSellerPeer33333333333333333333333333333333",
+        version: options.sellerVersion ?? EXPECTED_FIBER_VERSION,
+        currency: options.sellerCurrency ?? "Fibt",
+        chainHash: options.sellerChainHash ?? defaultChainHash,
+        addresses: options.sellerAddresses,
+        peers: new Set(),
+        channels: [],
+      },
+    },
+    invoices: new Map(),
+    invoiceByAddress: new Map(),
+    payments: new Map(),
+    channelSeq: 1,
+    connectPeerPayloads: [],
+    openChannelPayloads: [],
+    updateChannelPayloads: [],
+    newInvoicePayloads: [],
+    sendPaymentPayloads: [],
+  };
+
+  function nodeByPubkey(pubkey) {
+    return Object.entries(state.nodes).find(([, n]) => n.pubkey === pubkey);
+  }
+
+  function refreshExpiredInvoices() {
+    const now = Date.now();
+    for (const inv of state.invoices.values()) {
+      if (inv.status === "Open" && now >= inv.expiresAtMs) {
+        inv.status = "Expired";
+      }
+    }
+  }
+
+  function refreshReadyChannels() {
+    const now = Date.now();
+    for (const node of Object.values(state.nodes)) {
+      for (const ch of node.channels) {
+        if (ch.readyAtMs && now >= ch.readyAtMs && ch.state?.state_name === "AwaitingTxConfirmations") {
+          ch.state = { state_name: "ChannelReady" };
+        }
+      }
+    }
+  }
+
+  function createPrebootstrappedChannels() {
+    const capHex = toHex(CHANNEL_UDT_BASE_UNITS);
+    const pairs = [
+      ["buyer", "lsp"],
+      ["lsp", "buyer"],
+      ["lsp", "seller"],
+      ["seller", "lsp"],
+    ];
+    for (const [fromName, toName] of pairs) {
+      const chId = `0x${String(state.channelSeq++).padStart(64, "0")}`;
+      const fromNode = state.nodes[fromName];
+      const toNode = state.nodes[toName];
+      fromNode.channels.push({
+        channel_id: chId,
+        pubkey: toNode.pubkey,
+        is_public: true,
+        state: { state_name: "ChannelReady" },
+        local_balance: capHex,
+        remote_balance: "0x0",
+        tlc_fee_proportional_millionths: fromName === "lsp" ? toHex(LSP_FEE_PROPORTIONAL_PPM) : "0x0",
+        tlc_fee_flat: options.nullFeeFlat ? null : "0x0",
+      });
+      toNode.channels.push({
+        channel_id: chId,
+        pubkey: fromNode.pubkey,
+        is_public: true,
+        state: { state_name: "ChannelReady" },
+        local_balance: "0x0",
+        remote_balance: capHex,
+        tlc_fee_proportional_millionths: toName === "lsp" ? toHex(LSP_FEE_PROPORTIONAL_PPM) : "0x0",
+        tlc_fee_flat: options.nullFeeFlat ? null : "0x0",
+      });
+    }
+  }
+
+  if (options.prebootstrapped !== false) {
+    createPrebootstrappedChannels();
+  }
+
+  const servers = {};
+
+  function makeNodeHandler(nodeName) {
+    return (method, params) => {
+      const node = state.nodes[nodeName];
+      const p0 = params[0] ?? {};
+
+      switch (method) {
+        case "node_info":
+          return {
+            version: node.version,
+            image_digest: EXPECTED_FIBER_IMAGE_DIGEST,
+            currency: node.currency,
+            pubkey: node.pubkey,
+            node_id: node.pubkey,
+            addresses: node.addresses ?? [`/ip4/127.0.0.1/tcp/8228/p2p/${node.peerId}`],
+            chain_hash: node.chainHash,
+          };
+
+        case "list_peers":
+          return {
+            peers: [...node.peers].map((pubkey) => ({ pubkey })),
+          };
+
+        case "connect_peer": {
+          state.connectPeerPayloads.push({ from: nodeName, address: p0.address });
+          const addr = p0.address ?? "";
+          const found = Object.entries(state.nodes).find(([, n]) => addr.includes(n.peerId));
+          if (!found) throw rpcErr(`unknown peer address ${addr}`);
+          const [, match] = found;
+          node.peers.add(match.pubkey);
+          match.peers.add(node.pubkey);
+          return {};
+        }
+
+        case "list_channels":
+          refreshReadyChannels();
+          return { channels: node.channels };
+
+        case "open_channel": {
+          state.openChannelPayloads.push({ from: nodeName, ...p0 });
+          const found = nodeByPubkey(p0.pubkey);
+          if (!found) throw rpcErr(`unknown pubkey ${p0.pubkey}`);
+          const [peerName, peerNode] = found;
+          const channelId = `0x${String(state.channelSeq++).padStart(64, "0")}`;
+          const amountHex = p0.funding_amount;
+          const delayMs = options.channelReadyDelayMs ?? 0;
+          const initialState =
+            delayMs > 0 ? { state_name: "AwaitingTxConfirmations" } : { state_name: "ChannelReady" };
+          const readyAtMs = delayMs > 0 ? Date.now() + delayMs : 0;
+          const tlcFeeFlat = options.nullFeeFlat ? null : "0x0";
+
+          node.channels.push({
+            channel_id: channelId,
+            pubkey: peerNode.pubkey,
+            is_public: p0.public !== false,
+            state: initialState,
+            readyAtMs,
+            funding_udt_type_script: p0.funding_udt_type_script,
+            local_balance: amountHex,
+            remote_balance: "0x0",
+            tlc_fee_proportional_millionths: "0x0",
+            tlc_fee_flat: tlcFeeFlat,
+          });
+          peerNode.channels.push({
+            channel_id: channelId,
+            pubkey: node.pubkey,
+            is_public: p0.public !== false,
+            state: initialState,
+            readyAtMs,
+            funding_udt_type_script: p0.funding_udt_type_script,
+            local_balance: "0x0",
+            remote_balance: amountHex,
+            tlc_fee_proportional_millionths: "0x0",
+            tlc_fee_flat: tlcFeeFlat,
+          });
+          return { temporary_channel_id: channelId, peer: peerName };
+        }
+
+        case "update_channel": {
+          state.updateChannelPayloads.push(p0);
+          if ("tlc_fee_flat" in p0) {
+            throw rpcErr("update_channel v0.10.1 does not accept tlc_fee_flat");
+          }
+          const ch = node.channels.find((c) => c.channel_id === p0.channel_id);
+          if (!ch) throw rpcErr(`channel ${p0.channel_id} not found`);
+          if (p0.tlc_fee_proportional_millionths !== undefined) {
+            ch.tlc_fee_proportional_millionths = p0.tlc_fee_proportional_millionths;
+          }
+          return {};
+        }
+
+        case "new_invoice": {
+          refreshExpiredInvoices();
+          state.newInvoicePayloads.push(p0);
+          if ("payment_preimage" in p0) {
+            throw rpcErr("Hold Invoice MUST omit payment_preimage");
+          }
+          if (p0.currency !== "Fibt") {
+            throw rpcErr(`expected currency Fibt, got ${p0.currency}`);
+          }
+          if (p0.hash_algorithm !== "sha256") {
+            throw rpcErr(`expected hash_algorithm sha256, got ${p0.hash_algorithm}`);
+          }
+          if (p0.final_expiry_delta !== FINAL_EXPIRY_DELTA_MS_HEX) {
+            throw rpcErr(`expected final_expiry_delta ${FINAL_EXPIRY_DELTA_MS_HEX}, got ${p0.final_expiry_delta}`);
+          }
+          if (!/^0x[0-9a-f]{64}$/.test(p0.payment_hash ?? "")) {
+            throw rpcErr(`invalid payment_hash ${p0.payment_hash}`);
+          }
+          if (state.invoices.has(p0.payment_hash)) {
+            if (options.reissueRpcError) {
+              throw rpcErr(options.reissueRpcError);
+            }
+            if (!options.allowReissue) {
+              throw rpcErr(`invoice already exists for payment_hash ${p0.payment_hash}`);
+            }
+          }
+
+          const amountBase = parseHexBigInt(p0.amount, "new_invoice.amount");
+          const expirySecs = Number(parseHexBigInt(p0.expiry ?? "0x15180", "new_invoice.expiry"));
+          const invoiceAddress = `fibt1_${p0.payment_hash.slice(2, 18)}_${Date.now()}`;
+          const record = {
+            payment_hash: p0.payment_hash,
+            amountBase,
+            status: "Open",
+            invoice_address: invoiceAddress,
+            udt_type_script: p0.udt_type_script,
+            expiresAtMs: Date.now() + expirySecs * 1000,
+          };
+          state.invoices.set(p0.payment_hash, record);
+          state.invoiceByAddress.set(invoiceAddress, record);
+          return {
+            invoice_address: invoiceAddress,
+            invoice: {
+              currency: p0.currency,
+              amount: p0.amount,
+              data: {
+                payment_hash: p0.payment_hash,
+                attrs: options.primitiveAttrs ? ["primitive-attr"] : [{ description: p0.description ?? "" }],
+              },
+            },
+          };
+        }
+
+        case "get_invoice": {
+          refreshExpiredInvoices();
+          const inv = state.invoices.get(p0.payment_hash);
+          if (!inv) throw rpcErr(`invoice not found: ${p0.payment_hash}`);
+          return {
+            status: inv.status,
+            invoice_address: inv.invoice_address,
+            invoice: {
+              currency: "Fibt",
+              amount: toHex(inv.amountBase),
+              data: { payment_hash: inv.payment_hash },
+            },
+          };
+        }
+
+        case "send_payment": {
+          state.sendPaymentPayloads.push(p0);
+          if (options.rejectFeeCeiling) {
+            throw rpcErr("Fee ceiling rejected by router");
+          }
+          const inv = state.invoiceByAddress.get(p0.invoice);
+          if (!inv) throw rpcErr(`unknown invoice ${p0.invoice}`);
+          const maxFeeRate = parseHexBigInt(p0.max_fee_rate ?? "0x0", "max_fee_rate");
+          if (maxFeeRate < 0x10n) {
+            throw rpcErr(`max_fee_rate too low: ${p0.max_fee_rate}`);
+          }
+          const feeBase = ceilLspFee(inv.amountBase);
+          const maxFeeAmount = parseHexBigInt(p0.max_fee_amount ?? "0x0", "max_fee_amount");
+          if (maxFeeAmount < feeBase) {
+            throw rpcErr(`max_fee_amount ${maxFeeAmount} < fee ${feeBase}`);
+          }
+
+          if (options.autoSettleInvoice) {
+            inv.status = "Paid";
+            state.payments.set(inv.payment_hash, {
+              payment_hash: inv.payment_hash,
+              status: "Success",
+              amountBase: inv.amountBase,
+              feeBase,
+              payment_preimage: "0x" + "00".repeat(32),
+            });
+            return { payment_hash: inv.payment_hash, status: "Success" };
+          }
+
+          const buyerCh = state.nodes.buyer.channels.find(
+            (c) =>
+              c.pubkey === state.nodes.lsp.pubkey &&
+              c.state?.state_name === "ChannelReady" &&
+              parseHexBigInt(c.local_balance) >= inv.amountBase + feeBase,
+          );
+          if (!buyerCh) throw rpcErr("Buyer insufficient UDT balance");
+          buyerCh.local_balance = toHex(parseHexBigInt(buyerCh.local_balance) - (inv.amountBase + feeBase));
+
+          inv.status = "Received";
+          state.payments.set(inv.payment_hash, {
+            payment_hash: inv.payment_hash,
+            status: "Inflight",
+            amountBase: inv.amountBase,
+            feeBase,
+            buyerChannelId: buyerCh.channel_id,
+            payment_preimage: null,
+          });
+          return { payment_hash: inv.payment_hash, status: "Inflight" };
+        }
+
+        case "get_payment": {
+          const pay = state.payments.get(p0.payment_hash);
+          if (!pay) throw rpcErr(`payment not found: ${p0.payment_hash}`);
+          return {
+            payment_hash: pay.payment_hash,
+            status: pay.status,
+            fee: toHex(pay.feeBase),
+            ...(pay.payment_preimage ? { payment_preimage: pay.payment_preimage } : {}),
+          };
+        }
+
+        case "settle_invoice": {
+          const inv = state.invoices.get(p0.payment_hash);
+          if (!inv) throw rpcErr(`invoice not found: ${p0.payment_hash}`);
+          if (inv.status !== "Received") throw rpcErr(`invoice not in Received state: ${inv.status}`);
+          if (sha256Hex(p0.payment_preimage) !== p0.payment_hash) {
+            throw rpcErr("preimage hash mismatch");
+          }
+
+          const pay = state.payments.get(p0.payment_hash);
+          inv.status = "Paid";
+          pay.status = "Success";
+          pay.payment_preimage = options.corruptPreimage
+            ? "0x" + "ff".repeat(32)
+            : p0.payment_preimage;
+          if (options.corruptFee) {
+            pay.feeBase = pay.feeBase + 123n;
+          }
+
+          // Update Buyer, LSP, and Seller channel balances symmetrically
+          const lspFromBuyer = state.nodes.lsp.channels.find((c) => c.channel_id === pay.buyerChannelId);
+          const buyerCh = state.nodes.buyer.channels.find((c) => c.channel_id === pay.buyerChannelId);
+          const lspToSeller = state.nodes.lsp.channels.find(
+            (c) => c.pubkey === state.nodes.seller.pubkey && parseHexBigInt(c.local_balance) >= inv.amountBase,
+          );
+          const sellerCh = state.nodes.seller.channels.find((c) => c.channel_id === lspToSeller.channel_id);
+
+          const extra = options.corruptLspFeeDelta ? 500n : 0n;
+          buyerCh.remote_balance = toHex(parseHexBigInt(buyerCh.remote_balance) + inv.amountBase + pay.feeBase);
+          lspFromBuyer.local_balance = toHex(
+            parseHexBigInt(lspFromBuyer.local_balance) + inv.amountBase + pay.feeBase + extra,
+          );
+          lspFromBuyer.remote_balance = buyerCh.local_balance;
+
+          lspToSeller.local_balance = toHex(parseHexBigInt(lspToSeller.local_balance) - inv.amountBase);
+          lspToSeller.remote_balance = toHex(parseHexBigInt(lspToSeller.remote_balance) + inv.amountBase);
+          sellerCh.local_balance = toHex(parseHexBigInt(sellerCh.local_balance) + inv.amountBase);
+          sellerCh.remote_balance = lspToSeller.local_balance;
+
+          if (options.zeroLspFeeAfterSettle) {
+            for (const ch of state.nodes.lsp.channels) {
+              ch.tlc_fee_proportional_millionths = "0x0";
+            }
+          }
+          return {};
+        }
+
+        case "cancel_invoice": {
+          const inv = state.invoices.get(p0.payment_hash);
+          if (!inv) throw rpcErr(`invoice not found: ${p0.payment_hash}`);
+          if (inv.status !== "Received") throw rpcErr(`cannot cancel invoice in state ${inv.status}`);
+          const pay = state.payments.get(p0.payment_hash);
+          inv.status = "Cancelled";
+          pay.status = "Failed";
+
+          if (!options.skipRefund) {
+            const buyerCh = state.nodes.buyer.channels.find((c) => c.channel_id === pay.buyerChannelId);
+            buyerCh.local_balance = toHex(
+              parseHexBigInt(buyerCh.local_balance) + pay.amountBase + pay.feeBase,
+            );
+          }
+          return {};
+        }
+
+        default:
+          throw rpcErr(`unsupported method ${method}`, -32601);
+      }
+    };
+  }
+
+  function ckbHandler(method, params) {
+    const tipBlock = options.ckbTipBlock ?? 20n;
+    const blockIntervalMs = options.ckbBlockIntervalMs ?? 8000n;
+    switch (method) {
+      case "get_tip_block_number":
+        return toHex(tipBlock);
+      case "get_header_by_number": {
+        const num = parseHexBigInt(params[0], "block_number");
+        const baseTsMs = 1_765_000_000_000n;
+        return {
+          number: toHex(num),
+          timestamp: toHex(baseTsMs + num * blockIntervalMs),
+        };
+      }
+      default:
+        throw rpcErr(`unsupported ckb method ${method}`, -32601);
+    }
+  }
+
+  servers.buyer = await startHttpRpcServer(makeNodeHandler("buyer"));
+  servers.lsp = await startHttpRpcServer(makeNodeHandler("lsp"));
+  servers.seller = await startHttpRpcServer(makeNodeHandler("seller"));
+  servers.ckb = await startHttpRpcServer(ckbHandler);
+
+  return {
+    state,
+    env: {
+      FIBER_NETWORK_CURRENCY: "Fibt",
+      FNN_BUYER_RPC_URL: servers.buyer.url,
+      FNN_LSP_RPC_URL: servers.lsp.url,
+      FNN_SELLER_RPC_URL: servers.seller.url,
+      CKB_DEVNET_RPC_URL: servers.ckb.url,
+      GATE_SHORT_EXPIRY_SECS: "1",
+      GATE_POLL_INTERVAL_MS: "20",
+      GATE_POLL_TIMEOUT_MS: "3000",
+    },
+    servers,
+    async close() {
+      await Promise.all([
+        servers.buyer.close(),
+        servers.lsp.close(),
+        servers.seller.close(),
+        servers.ckb.close(),
+      ]);
+    },
+  };
+}
+
+test("extractDialAddress skips 0.0.0.0, 127.0.0.1, :: and rewrites /p2p/ to fallbackHost", () => {
+  const peerSuffix = "/p2p/QmTestPeer123";
+  assert.equal(
+    extractDialAddress({ addresses: [`/ip4/0.0.0.0/tcp/8228${peerSuffix}`] }, "fnn-lsp"),
+    `/ip4/fnn-lsp/tcp/8228${peerSuffix}`,
+  );
+  assert.equal(
+    extractDialAddress({ addresses: [`/ip4/127.0.0.1/tcp/8228${peerSuffix}`] }, "fnn-lsp"),
+    `/ip4/fnn-lsp/tcp/8228${peerSuffix}`,
+  );
+  assert.equal(
+    extractDialAddress({ addresses: [`/ip6/::/tcp/8228${peerSuffix}`] }, "fnn-seller"),
+    `/ip4/fnn-seller/tcp/8228${peerSuffix}`,
+  );
+  assert.equal(
+    extractDialAddress({ addresses: [`/ip4/10.0.0.12/tcp/8228${peerSuffix}`] }, "fnn-lsp"),
+    `/ip4/10.0.0.12/tcp/8228${peerSuffix}`,
+  );
+});
+
+test("bootstrapFiberTrio handles delayed ChannelReady, null tlc_fee_flat, UDT script, and idempotency", async (t) => {
+  const udtScript = {
+    code_hash: "0x" + "55".repeat(32),
+    hash_type: "data1",
+    args: "0xabcd",
+  };
+  const trio = await createMockFiberTrio({
+    prebootstrapped: false,
+    channelReadyDelayMs: 60,
+    nullFeeFlat: true,
+  });
+  t.after(() => trio.close());
+
+  // Add a Closed channel with same peer to prove Closed/ShuttingDown does not block open_channel
+  trio.state.nodes.buyer.channels.push({
+    channel_id: "0x" + "99".repeat(32),
+    pubkey: trio.state.nodes.lsp.pubkey,
+    state: { state_name: "ShuttingDown" },
+    funding_udt_type_script: udtScript,
+    local_balance: toHex(CHANNEL_UDT_BASE_UNITS),
+    remote_balance: "0x0",
+  });
+
+  const envWithUdt = { ...trio.env, UDT_TYPE_SCRIPT_JSON: JSON.stringify(udtScript) };
+  const res1 = await bootstrapFiberTrio(envWithUdt);
+  assert.equal(res1.ok, true);
+  assert.equal(res1.version, "0.10.1");
+  assert.equal(res1.currency, "Fibt");
+  assert.equal(res1.channelAmountBaseHex, toHex(CHANNEL_UDT_BASE_UNITS));
+  assert.equal(res1.lspFeeProportionalHex, "0x3a98");
+  assert.equal(res1.updatedChannelIds.length, 4);
+  assert.equal(trio.state.openChannelPayloads.length, 4);
+  for (const openPayload of trio.state.openChannelPayloads) {
+    assert.deepEqual(openPayload.funding_udt_type_script, udtScript);
+  }
+  assert.equal(trio.state.connectPeerPayloads.length, 2);
+  for (const cp of trio.state.connectPeerPayloads) {
+    assert.doesNotMatch(cp.address, /127\.0\.0\.1|0\.0\.0\.0/);
+  }
+  for (const payload of trio.state.updateChannelPayloads) {
+    assert.equal("tlc_fee_flat" in payload, false, "Decision 2A: update_channel must omit tlc_fee_flat");
+    assert.equal(payload.tlc_fee_proportional_millionths, "0x3a98");
+  }
+
+  // Idempotent second run opens zero additional channels and returns identical channelIds
+  const res2 = await bootstrapFiberTrio(envWithUdt);
+  assert.deepEqual(res2.channelIds, res1.channelIds);
+  assert.equal(trio.state.openChannelPayloads.length, 4);
+
+  const gateRes = await runDay1RpcGate(envWithUdt);
+  assert.equal(gateRes.ok, true);
+  for (const invPayload of trio.state.newInvoicePayloads) {
+    assert.deepEqual(invPayload.udt_type_script, udtScript);
+  }
+});
+
+test("bootstrap-fiber-trio.mjs CLI invocation succeeds and exits 0", async (t) => {
+  const trio = await createMockFiberTrio({ prebootstrapped: false });
+  t.after(() => trio.close());
+
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [resolve(__dirname, "bootstrap-fiber-trio.mjs")],
+    { env: { ...process.env, ...trio.env } },
+  );
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.updatedChannelIds.length, 4);
+});
+
+test("day1-rpc-gate passes all 8 checks (allowReissue=false emits ENABLE_HOLD_INVOICE_REISSUE=false)", async (t) => {
+  const trio = await createMockFiberTrio({ allowReissue: false, nullFeeFlat: true, primitiveAttrs: true });
+  t.after(() => trio.close());
+
+  const res = await runDay1RpcGate(trio.env);
+  assert.equal(res.ok, true);
+  assert.equal(res.checks.check1_uniform_version_parity.passed, true);
+  assert.equal(res.checks.check2_hold_invoice_lock.seller_status, "Received");
+  assert.equal(res.checks.check2_hold_invoice_lock.buyer_status, "Inflight");
+  assert.equal(res.checks.check2_hold_invoice_lock.final_expiry_delta, FINAL_EXPIRY_DELTA_MS_HEX);
+  assert.equal(res.checks.check3_settle_preimage_reveal.payment_preimage_matched, true);
+  assert.equal(res.checks.check4_fee_ceiling_and_route_hints.max_fee_rate, "0x10");
+  assert.equal(res.checks.check4_fee_ceiling_and_route_hints.verified_channels, 4);
+  assert.equal(res.checks.check5_lsp_channel_fee_delta.net_delta_base, "150000");
+  assert.equal(res.checks.check6_cancel_auto_refund.refunded_pct, 100);
+  assert.equal(res.checks.check7_expiry_margin_calibration.observed_block_interval_secs, 8);
+  assert.equal(res.checks.check7_expiry_margin_calibration.prev_block, "10");
+  assert.equal(res.checks.check8_expired_hash_reissue.enable_hold_invoice_reissue, false);
+  assert.deepEqual(res.envLines, [
+    "SETTLE_SAFETY_MARGIN_SECS=300",
+    "ENABLE_HOLD_INVOICE_REISSUE=false",
+  ]);
+});
+
+test("day1-rpc-gate Check #8 emits ENABLE_HOLD_INVOICE_REISSUE=true and rethrows non-duplicate RpcError", async (t) => {
+  const trio = await createMockFiberTrio({ allowReissue: true });
+  t.after(() => trio.close());
+
+  const res = await runDay1RpcGate(trio.env);
+  assert.equal(res.ok, true);
+  assert.equal(res.checks.check8_expired_hash_reissue.enable_hold_invoice_reissue, true);
+  assert.deepEqual(res.envLines, [
+    "SETTLE_SAFETY_MARGIN_SECS=300",
+    "ENABLE_HOLD_INVOICE_REISSUE=true",
+  ]);
+
+  const trioNonDup = await createMockFiberTrio({ reissueRpcError: "internal database corruption" });
+  t.after(() => trioNonDup.close());
+  await assert.rejects(() => runDay1RpcGate(trioNonDup.env), /internal database corruption/);
+});
+
+test("Check #1 aborts on mixed 0.9.x / 0.10.1 version and chain_hash mismatch", async (t) => {
+  const trio = await createMockFiberTrio({ sellerVersion: "0.9.0-rc7" });
+  t.after(() => trio.close());
+  await assert.rejects(() => runDay1RpcGate(trio.env), /fnn-seller.*version mismatch.*0\.9\.0-rc7/);
+
+  const trioChainMismatch = await createMockFiberTrio({ sellerChainHash: "0x" + "bb".repeat(32) });
+  t.after(() => trioChainMismatch.close());
+  await assert.rejects(() => runDay1RpcGate(trioChainMismatch.env), /mismatched chain_hash/);
+});
+
+test("Check #2 aborts if Hold Invoice auto-settles to Paid instead of Received", async (t) => {
+  const trio = await createMockFiberTrio({ autoSettleInvoice: true });
+  t.after(() => trio.close());
+
+  await assert.rejects(() => runDay1RpcGate(trio.env), /forbidden status 'Paid'/);
+});
+
+test("Check #3 aborts on payment_preimage or fee mismatch", async (t) => {
+  const trioPreimage = await createMockFiberTrio({ corruptPreimage: true });
+  t.after(() => trioPreimage.close());
+  await assert.rejects(() => runDay1RpcGate(trioPreimage.env), /Check #3 failed: expected payment_preimage/);
+
+  const trioFee = await createMockFiberTrio({ corruptFee: true });
+  t.after(() => trioFee.close());
+  await assert.rejects(() => runDay1RpcGate(trioFee.env), /Check #3 failed: expected fee/);
+});
+
+test("Check #4 aborts if send_payment fee ceiling is rejected or LSP reports 0x0 fee after settle", async (t) => {
+  const trioReject = await createMockFiberTrio({ rejectFeeCeiling: true });
+  t.after(() => trioReject.close());
+  await assert.rejects(() => runDay1RpcGate(trioReject.env), /Fee ceiling rejected/);
+
+  const trioZeroFee = await createMockFiberTrio({ zeroLspFeeAfterSettle: true });
+  t.after(() => trioZeroFee.close());
+  await assert.rejects(
+    () => runDay1RpcGate(trioZeroFee.env),
+    /Check #4 failed: fnn-lsp channel .* tlc_fee_proportional_millionths 0 != 15000/,
+  );
+});
+
+test("Check #5 aborts with diagnostic diff when LSP channel fee delta mismatches", async (t) => {
+  const trio = await createMockFiberTrio({ corruptLspFeeDelta: true });
+  t.after(() => trio.close());
+
+  await assert.rejects(
+    () => runDay1RpcGate({ ...trio.env, GATE_POLL_TIMEOUT_MS: "1500" }),
+    /Check #5 failed: LSP net local_balance delta.*diff=/,
+  );
+});
+
+test("Check #6 aborts if cancel_invoice fails to 100% restore Buyer local_balance", async (t) => {
+  const trio = await createMockFiberTrio({ skipRefund: true });
+  t.after(() => trio.close());
+
+  await assert.rejects(
+    () => runDay1RpcGate({ ...trio.env, GATE_POLL_TIMEOUT_MS: "1500" }),
+    /Check #6 failed: Buyer local_balance not 100% restored/,
+  );
+});
+
+test("Check #7 aborts on tip < 2, margin < 3-block window, negative margin, or invalid block rate", async (t) => {
+  const trioTip0 = await createMockFiberTrio({ ckbTipBlock: 0n });
+  t.after(() => trioTip0.close());
+  await assert.rejects(() => runDay1RpcGate(trioTip0.env), /tip block number must be >= 2/);
+
+  const trioTip1 = await createMockFiberTrio({ ckbTipBlock: 1n });
+  t.after(() => trioTip1.close());
+  await assert.rejects(() => runDay1RpcGate(trioTip1.env), /tip block number must be >= 2/);
+
+  const trioMargin = await createMockFiberTrio();
+  t.after(() => trioMargin.close());
+  await assert.rejects(
+    () => runDay1RpcGate({ ...trioMargin.env, SETTLE_SAFETY_MARGIN_SECS: "-10" }),
+    /Invalid SETTLE_SAFETY_MARGIN_SECS/,
+  );
+  await assert.rejects(
+    () => runDay1RpcGate({ ...trioMargin.env, SETTLE_SAFETY_MARGIN_SECS: "10" }),
+    /below minimum 3-block safety window/,
+  );
+
+  const zeroIntervalTrio = await createMockFiberTrio({ ckbBlockIntervalMs: 0n });
+  t.after(() => zeroIntervalTrio.close());
+  await assert.rejects(
+    () => runDay1RpcGate(zeroIntervalTrio.env),
+    /Check #7 failed: invalid observed ckb-devnet block interval/,
+  );
+});
+
+test("Input validation, parseHexBigInt, callRpc null/array guards, and pollUntil stale-error reset", async (t) => {
+  assert.throws(() => parseHexBigInt(-1n), /negative bigint/);
+  assert.throws(() => loadRuntimeConfig({ GATE_MAX_FEE_RATE_HEX: "0x0" }), /must be >= 0x10/);
+  assert.throws(() => loadRuntimeConfig({ GATE_MAX_FEE_RATE_HEX: "not-hex" }), /Invalid GATE_MAX_FEE_RATE_HEX/);
+  assert.throws(() => loadRuntimeConfig({ GATE_TEST_AMOUNT_BASE: "0" }), /Invalid GATE_TEST_AMOUNT_BASE/);
+  assert.throws(() => loadRuntimeConfig({ UDT_TYPE_SCRIPT_JSON: "{bad" }), /Invalid UDT_TYPE_SCRIPT_JSON/);
+  assert.throws(
+    () => loadRuntimeConfig({ UDT_TYPE_SCRIPT_JSON: JSON.stringify({ code_hash: "0x12", hash_type: "type", args: "0x" }) }),
+    /Invalid UDT_TYPE_SCRIPT_JSON/,
+  );
+  assert.throws(
+    () => loadRuntimeConfig({ GATE_SHORT_EXPIRY_SECS: "3", GATE_POLL_TIMEOUT_MS: "3000" }),
+    /must be < poll timeout/,
+  );
+  assert.throws(
+    () => loadRuntimeConfig({ GATE_POLL_TIMEOUT_MS: "2147483648" }),
+    /must be within 1\.\.=2147483647/,
+  );
+
+  const cfg = loadRuntimeConfig({
+    FIBER_NETWORK_CURRENCY: "Fibt",
+    FNN_BUYER_RPC_URL: "   ",
+    GATE_MAX_FEE_RATE_HEX: "   ",
+  });
+  assert.equal(cfg.buyerRpcUrl, "http://fnn-buyer:8227");
+  assert.equal(cfg.maxFeeRateHex, "0x10");
+
+  const nullSrv = await startHttpRpcServer(null, () => "null");
+  t.after(() => nullSrv.close());
+  await assert.rejects(() => callRpc("null-node", nullSrv.url, "node_info"), /invalid JSON-RPC object response/);
+
+  const arrSrv = await startHttpRpcServer(null, () => "[]");
+  t.after(() => arrSrv.close());
+  await assert.rejects(() => callRpc("arr-node", arrSrv.url, "node_info"), /invalid JSON-RPC object response/);
+
+  let callCount = 0;
+  await assert.rejects(
+    () =>
+      pollUntil(
+        async () => {
+          callCount += 1;
+          if (callCount === 1) throw new Error("transient error");
+          return { done: false };
+        },
+        { timeoutMs: 80, intervalMs: 20, label: "reset-stale-error" },
+      ),
+    /Timed out after 80ms waiting for reset-stale-error/,
+  );
+});
+
+test("Unreachable RPC and wrong currency (Fibb) abort immediately with diagnostic message", async (t) => {
+  const trio = await createMockFiberTrio();
+  t.after(() => trio.close());
+
+  await assert.rejects(
+    () => runDay1RpcGate({ ...trio.env, FIBER_NETWORK_CURRENCY: "Fibb" }),
+    /FIBER_NETWORK_CURRENCY must be 'Fibt'.*got 'Fibb'/,
+  );
+
+  const wrongNodeCurrency = await createMockFiberTrio({ lspCurrency: "Fibb" });
+  t.after(() => wrongNodeCurrency.close());
+  await assert.rejects(
+    () => runDay1RpcGate(wrongNodeCurrency.env),
+    /\[fnn-lsp\] currency mismatch: expected 'Fibt', got 'Fibb'/,
+  );
+
+  await trio.servers.seller.close();
+  await assert.rejects(
+    () => runDay1RpcGate(trio.env),
+    /\[fnn-seller\] RPC unreachable on node_info/,
+  );
+});
+
+test("day1-rpc-gate.mjs CLI supports default, --json, and --env flags", async (t) => {
+  const trio = await createMockFiberTrio({ allowReissue: false });
+  t.after(() => trio.close());
+
+  const cliPath = resolve(__dirname, "day1-rpc-gate.mjs");
+  const { stdout: defaultOut } = await execFileAsync(process.execPath, [cliPath], {
+    env: { ...process.env, ...trio.env },
+  });
+  assert.match(defaultOut, /SETTLE_SAFETY_MARGIN_SECS=300/);
+  assert.match(defaultOut, /ENABLE_HOLD_INVOICE_REISSUE=false/);
+
+  const { stdout: jsonOut } = await execFileAsync(process.execPath, [cliPath, "--json"], {
+    env: { ...process.env, ...trio.env },
+  });
+  const parsedJson = JSON.parse(jsonOut);
+  assert.equal(parsedJson.ok, true);
+
+  const { stdout: envOut } = await execFileAsync(process.execPath, [cliPath, "--env"], {
+    env: { ...process.env, ...trio.env },
+  });
+  assert.equal(
+    envOut.trim(),
+    "SETTLE_SAFETY_MARGIN_SECS=300\nENABLE_HOLD_INVOICE_REISSUE=false",
+  );
+});
+
+test("Static infra contracts enforce AD-2 pins, RAM/swap caps, miner, log rotation, Fibt-only, and no host fnn ports", () => {
+  const compose = readFileSync(resolve(REPO_ROOT, "infra/docker-compose.fiber.yml"), "utf8");
+  const composeNoComments = compose
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n");
+  assert.match(composeNoComments, /nervos\/ckb:v0\.201\.0/);
+  const fiberMatches = composeNoComments.match(
+    /nervos\/fiber:0\.10\.1@sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab/g,
+  );
+  assert.ok(fiberMatches && fiberMatches.length >= 1);
+  assert.match(composeNoComments, /mem_limit:\s*1200m/);
+  assert.match(composeNoComments, /memswap_limit:\s*1536m/);
+  assert.match(composeNoComments, /mem_limit:\s*384m/);
+  assert.match(composeNoComments, /memswap_limit:\s*512m/);
+  assert.match(composeNoComments, /ckb miner -C \/data/);
+  assert.match(composeNoComments, /fi\r?\n\s*grep -q 'IntegrationTest'/);
+  assert.match(composeNoComments, /driver:\s*json-file/);
+  assert.match(composeNoComments, /max-size:\s*"20m"/);
+  assert.match(composeNoComments, /max-file:\s*"3"/);
+  assert.match(composeNoComments, /kagidrop_net:\s*\r?\n\s*external:\s*true/);
+  assert.doesNotMatch(composeNoComments, /0\.9\./);
+  assert.doesNotMatch(composeNoComments, /Fibb/);
+  assert.doesNotMatch(composeNoComments, /^\s*ports:\s*$/m, "fnn RPCs must not bind host ports");
+
+  const forgeYaml = readFileSync(resolve(REPO_ROOT, "infra/fiber-forge.yaml"), "utf8");
+  assert.match(forgeYaml, /^name:\s*kagidrop-trio/m);
+  assert.match(forgeYaml, /-\s*name:\s*buyer/);
+  assert.match(forgeYaml, /-\s*name:\s*lsp/);
+  assert.match(forgeYaml, /-\s*name:\s*seller/);
+  assert.match(forgeYaml, /per_node_ckb:\s*100000/);
+
+  const systemdUnit = readFileSync(resolve(REPO_ROOT, "infra/systemd/fiber-forge.service"), "utf8");
+  assert.match(systemdUnit, /docker network inspect kagidrop_net/);
+  assert.match(systemdUnit, /ExecStartPost=.*docker update --memory=1200m ckb-devnet/);
+  assert.match(systemdUnit, /ExecStartPost=.*docker update --memory=384m fnn-buyer fnn-lsp fnn-seller/);
+  assert.doesNotMatch(systemdUnit, /--memory-swap/);
+  assert.match(systemdUnit, /FIBER_NETWORK_CURRENCY.*Fibt/);
+
+  const envExample = readFileSync(resolve(REPO_ROOT, ".env.example"), "utf8");
+  assert.match(envExample, /^FIBER_NETWORK_CURRENCY=Fibt/m);
+  assert.match(envExample, /^CKB_DEVNET_RPC_URL=/m);
+  assert.match(envExample, /^FIBER_IMAGE=nervos\/fiber:0\.10\.1@sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab/m);
+  assert.match(envExample, /^WORKER_ED25519_PRIVKEY=/m);
+
+  const gateSh = readFileSync(resolve(REPO_ROOT, "infra/scripts/day1-rpc-gate.sh"), "utf8");
+  assert.match(gateSh, /exec node "\$\{SCRIPT_DIR\}\/day1-rpc-gate\.mjs"/);
+  const bootSh = readFileSync(resolve(REPO_ROOT, "infra/scripts/bootstrap-fiber-trio.sh"), "utf8");
+  assert.match(bootSh, /exec node "\$\{SCRIPT_DIR\}\/bootstrap-fiber-trio\.mjs"/);
+
+  const deferred = readFileSync(
+    resolve(REPO_ROOT, "_bmad-output/implementation-artifacts/deferred-work.md"),
+    "utf8",
+  );
+  assert.match(deferred, /day1-rpc-gate\.sh/);
+  assert.match(deferred, /Check #7.*Check #8|Checks #7\/#8/s);
+});

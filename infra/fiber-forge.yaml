@@ -1,0 +1,24 @@
+# KagiDrop 3-Node Fiber Forge Topology (@truthixify/fiber-forge@0.4.1 schema)
+#
+# NOTE (AD-2 Fallback — Decision 2A):
+# @truthixify/fiber-forge@0.4.1 pins nervos/fiber:0.9.0-rc7. Because KagiDrop requires
+# uniform nervos/fiber:0.10.1 (Channel V2) across all 3 nodes, production/VPS provisioning
+# activates the AD-2 fallback in infra/docker-compose.fiber.yml (managed by
+# infra/systemd/fiber-forge.service) and runs infra/scripts/bootstrap-fiber-trio.sh to
+# open 1,000,000.00 UDT channels per direction and configure the 15,000 ppm (0x3a98) LSP fee.
+
+name: kagidrop-trio
+
+nodes:
+  - name: buyer
+  - name: lsp
+  - name: seller
+
+channels:
+  - { from: buyer, to: lsp, capacity_ckb: 1000 }
+  - { from: lsp, to: buyer, capacity_ckb: 1000 }
+  - { from: lsp, to: seller, capacity_ckb: 1000 }
+  - { from: seller, to: lsp, capacity_ckb: 1000 }
+
+funding:
+  per_node_ckb: 100000
