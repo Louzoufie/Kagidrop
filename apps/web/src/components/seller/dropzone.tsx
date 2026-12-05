@@ -85,11 +85,9 @@ export function Dropzone({
   function handleDragLeave(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
-    if (!isDragActive) return;
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) {
-      setIsDragActive(false);
-    }
+    if (dragDepthRef.current === 0) return;
+    dragDepthRef.current -= 1;
+    setIsDragActive(dragDepthRef.current > 0);
   }
 
   function handleDrop(event: DragEvent<HTMLDivElement>) {

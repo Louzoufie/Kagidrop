@@ -204,6 +204,10 @@ async fn commit_drop_or_rollback(
     ctx: CommitContext,
     attest_out: AttestOutput,
 ) -> Result<CreateDropOutput, DomainError> {
+    let elapsed_secs =
+        u64::try_from(current_unix_secs().saturating_sub(ctx.now_unix).max(0)).unwrap_or(0);
+    let effective_expiry_secs = ctx.default_invoice_expiry_secs.saturating_sub(elapsed_secs).max(1);
+
     // Issue Seller Hold Invoice first so RPC failure leaves zero blobs, vault entries, or DB rows.
     let hold_invoice_created = ctx
         .fiber_gateway
@@ -211,7 +215,7 @@ async fn commit_drop_or_rollback(
             amount_udt_base: attest_out.pricing.net_udt_base,
             payment_hash_hex: attest_out.manifest.payment_hash.clone(),
             description: format!("KagiDrop #{}", attest_out.drop_id.as_str()),
-            expiry_secs: ctx.default_invoice_expiry_secs,
+            expiry_secs: effective_expiry_secs,
             final_expiry_delta_ms: DEFAULT_FINAL_EXPIRY_DELTA_MS,
             udt_type_script: ctx.udt_type_script,
         })
@@ -231,7 +235,7 @@ async fn commit_drop_or_rollback(
                 &attest_out.drop_id,
                 &attest_out.manifest.payment_hash,
                 false,
-                false,
+                true,
             )
             .await;
             return Err(err);

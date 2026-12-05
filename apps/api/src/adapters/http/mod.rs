@@ -40,7 +40,9 @@ const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_MULTIPART_BODY_BYTES: usize = 265 * 1024 * 1024;
 const MAX_PRICE_FIELD_BYTES: usize = 64;
 const MULTIPART_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
-const OVERALL_MULTIPART_TIMEOUT: Duration = Duration::from_secs(180);
+const OVERALL_MULTIPART_TIMEOUT: Duration = Duration::from_secs(60);
+const EARLY_ERROR_DRAIN_MAX_BYTES: usize = 64 * 1024;
+const EARLY_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -194,16 +196,25 @@ async fn post_drop(
 
     let mut multipart = multipart.map_err(map_multipart_rejection)?;
 
-    let (filename, net_udt_base, plaintext_buf) = tokio::time::timeout(
+    let (filename, net_udt_base, plaintext_buf) = match tokio::time::timeout(
         OVERALL_MULTIPART_TIMEOUT,
         parse_drop_multipart_fields(&mut multipart, state.config.max_upload_bytes),
     )
     .await
-    .map_err(|_| {
-        ApiError::from(DomainError::InvalidInput(
-            "multipart upload exceeded maximum allowed duration".to_string(),
-        ))
-    })??;
+    {
+        Ok(Ok(parsed)) => parsed,
+        Ok(Err(err)) => {
+            if err.status != StatusCode::PAYLOAD_TOO_LARGE {
+                drain_multipart_bounded(&mut multipart).await;
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            return Err(ApiError::from(DomainError::InvalidInput(
+                "multipart upload exceeded maximum allowed duration".to_string(),
+            )));
+        }
+    };
 
     let created = drop_service
         .create_drop_with_permit(
@@ -302,6 +313,31 @@ async fn parse_drop_multipart_fields(
     let filename = filename.unwrap_or_else(|| "deliverable".to_string());
 
     Ok((filename, net_udt_base, plaintext_buf))
+}
+
+/// Drains up to `EARLY_ERROR_DRAIN_MAX_BYTES` within `EARLY_ERROR_DRAIN_TIMEOUT` on early non-413
+/// validation failures so HTTP/1.1 streaming clients (`fetch`/`undici`) cleanly read the JSON error
+/// instead of hitting a socket write reset (`ECONNABORTED`).
+async fn drain_multipart_bounded(multipart: &mut Multipart) {
+    let _ = tokio::time::timeout(EARLY_ERROR_DRAIN_TIMEOUT, async {
+        let mut drained = 0usize;
+        while drained < EARLY_ERROR_DRAIN_MAX_BYTES {
+            match multipart.next_field().await {
+                Ok(Some(mut field)) => {
+                    while drained < EARLY_ERROR_DRAIN_MAX_BYTES {
+                        match field.chunk().await {
+                            Ok(Some(chunk)) => {
+                                drained = drained.saturating_add(chunk.len());
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    })
+    .await;
 }
 
 async fn next_field_with_timeout<'a>(

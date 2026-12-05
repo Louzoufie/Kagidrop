@@ -33,11 +33,18 @@ kagidrop/
 | Settlement Chain & Faucet | **Fiber Forge Devnet** | Underlying `ckb-devnet` ledger and test UDT liquidity (`Fibt` currency enforced at startup) |
 | Buyer Payment Trigger | **Demo-Assisted** | 1-click Demo Buyer Wallet invoice payment (`send_payment` with `max_fee_rate: "0x10"` on hosted `Buyer fnn`) |
 
-## Quickstart (Epic 1 Foundation)
+## Quickstart (Epic 1 & 2)
 
 ```bash
-# Backend checks
+# Backend checks & local API server (Rust API listens on 127.0.0.1:3001 by default)
 cargo test --manifest-path apps/api/Cargo.toml
+# Configure apps/api runtime environment:
+#   DATABASE_URL=sqlite://./data/kagidrop.db
+#   STORAGE_BACKEND=local
+#   LOCAL_STORAGE_DIR=./data/blobs
+#   FNN_BUYER_RPC_URL / FNN_LSP_RPC_URL / FNN_SELLER_RPC_URL
+#   WORKER_ED25519_PRIVKEY / EXPECTED_WORKER_PUBKEY_ED25519
+cargo run --manifest-path apps/api/Cargo.toml --bin kagidrop-api
 
 # Infra gate checks (unit tests locally; live 3-node Fiber trio on Linux/VPS)
 node --test infra/scripts/day1-rpc-gate.test.mjs
@@ -46,6 +53,7 @@ bash infra/scripts/bootstrap-fiber-trio.sh
 bash infra/scripts/day1-rpc-gate.sh
 
 # Frontend checks (from apps/web; set matching NEXT_PUBLIC_WORKER_PUBKEY_ED25519 & EXPECTED_WORKER_PUBKEY_ED25519)
+# Place Next.js + kagidrop-api behind a reverse proxy routing /api/* to kagidrop-api (same origin for SSE + uploads)
 cp .env.example .env.local
 npm install
 npm run typecheck

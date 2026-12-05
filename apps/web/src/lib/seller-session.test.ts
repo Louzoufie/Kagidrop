@@ -79,6 +79,24 @@ test("seller session roundtrips strictly via StorageLike and rejects corrupt pay
   );
   assert.equal(loadSellerDropSession("kd_bad", session), null);
 
+  session.setItem(
+    "kagidrop:seller:drop:kd_blank_id",
+    JSON.stringify({ ...SAMPLE_RECORD, drop_id: "   " })
+  );
+  assert.equal(loadSellerDropSession("kd_blank_id", session), null);
+
+  session.setItem(
+    "kagidrop:seller:drop:kd_empty_invoice",
+    JSON.stringify({ ...SAMPLE_RECORD, hold_invoice: "  " })
+  );
+  assert.equal(loadSellerDropSession("kd_empty_invoice", session), null);
+
+  session.setItem(
+    "kagidrop:seller:drop:kd_bad_salt",
+    JSON.stringify({ ...SAMPLE_RECORD, salt_b64url: "invalid==" })
+  );
+  assert.equal(loadSellerDropSession("kd_bad_salt", session), null);
+
   assert.equal(isValidDropStatus("Settled"), true);
   assert.equal(isValidDropStatus("UnknownState"), false);
 });

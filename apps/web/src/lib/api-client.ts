@@ -81,6 +81,60 @@ export type FetchLike = (
 ) => Promise<Response>;
 
 const CONFIG_TIMEOUT_MS = 8_000;
+const UPLOAD_TIMEOUT_MS = 120_000;
+const ACTION_TIMEOUT_MS = 15_000;
+const STATUS_TIMEOUT_MS = 10_000;
+const SALT_B64URL_RE = /^[A-Za-z0-9_-]{22}$/;
+const VALID_DROP_STATUSES = new Set<DropStatus>([
+  "Pending",
+  "Held",
+  "Settled",
+  "Cancelled",
+  "Expired",
+]);
+
+function createTimeoutSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
+function isValidManifestSummary(raw: unknown): raw is AttestationManifest {
+  if (!raw || typeof raw !== "object") {
+    return false;
+  }
+  const obj = raw as Partial<AttestationManifest>;
+  return (
+    typeof obj.drop_id === "string" &&
+    obj.drop_id.trim().length > 0 &&
+    typeof obj.filename === "string" &&
+    obj.filename.trim().length > 0
+  );
+}
 
 export class SellerApiError extends Error {
   readonly status: number;
@@ -142,13 +196,15 @@ async function parseErrorResponse(
   }
 
   if (res.status === 413) {
-    const capNote =
-      typeof ctx.maxUploadBytes === "number" &&
-      Number.isFinite(ctx.maxUploadBytes) &&
-      ctx.maxUploadBytes > 0
-        ? ` up to ${formatByteLimit(ctx.maxUploadBytes)}`
-        : "";
-    message = `Payload exceeds the active upload limit${capNote}. Accepted types: ${ACCEPTED_TYPES_LABEL}${capNote}.`;
+    if (!hasServerMessage) {
+      const capNote =
+        typeof ctx.maxUploadBytes === "number" &&
+        Number.isFinite(ctx.maxUploadBytes) &&
+        ctx.maxUploadBytes > 0
+          ? ` up to ${formatByteLimit(ctx.maxUploadBytes)}`
+          : "";
+      message = `Payload exceeds the active upload limit${capNote}. Accepted types: ${ACCEPTED_TYPES_LABEL}${capNote}.`;
+    }
   } else if ((res.status === 429 || res.status === 503) && retryAfterSecs) {
     message = `${message} Retry after ${retryAfterSecs} seconds.`;
   } else if (res.status === 502) {
@@ -166,7 +222,7 @@ function validatePublicConfigDto(raw: unknown): PublicConfigDto {
   const obj = raw as Partial<PublicConfigDto>;
   if (
     typeof obj.max_upload_bytes !== "number" ||
-    !Number.isFinite(obj.max_upload_bytes) ||
+    !Number.isSafeInteger(obj.max_upload_bytes) ||
     obj.max_upload_bytes <= 0 ||
     (obj.rebalancer_mode !== "auto" && obj.rebalancer_mode !== "manual") ||
     typeof obj.can_reissue_enabled !== "boolean" ||
@@ -194,21 +250,59 @@ function validateCreateDropResponse(raw: unknown): CreateDropResponseDto {
   const obj = raw as Partial<CreateDropResponseDto>;
   if (
     typeof obj.drop_id !== "string" ||
-    obj.drop_id.length === 0 ||
+    obj.drop_id.trim().length === 0 ||
     typeof obj.hold_invoice !== "string" ||
-    obj.hold_invoice.length === 0 ||
+    obj.hold_invoice.trim().length === 0 ||
     typeof obj.seller_token !== "string" ||
-    obj.seller_token.length === 0 ||
+    obj.seller_token.trim().length === 0 ||
     typeof obj.salt_b64url !== "string" ||
-    obj.salt_b64url.length === 0 ||
+    !SALT_B64URL_RE.test(obj.salt_b64url) ||
     typeof obj.expires_at !== "number" ||
     !Number.isFinite(obj.expires_at) ||
-    !obj.manifest ||
-    typeof obj.manifest.filename !== "string"
+    !isValidManifestSummary(obj.manifest)
   ) {
     throw new SellerApiError(502, "INVALID_RESPONSE", "Drop creation response was incomplete.");
   }
   return obj as CreateDropResponseDto;
+}
+
+function validateCancelDropResponse(raw: unknown): CancelDropResponseDto {
+  if (!raw || typeof raw !== "object") {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response cancelling drop.");
+  }
+  const obj = raw as Partial<CancelDropResponseDto>;
+  if (typeof obj.status !== "string" || !VALID_DROP_STATUSES.has(obj.status)) {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Cancellation response returned an invalid status.");
+  }
+  return { status: obj.status };
+}
+
+function validateReissueDropResponse(raw: unknown): ReissueDropResponseDto {
+  if (!raw || typeof raw !== "object") {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response reissuing invoice.");
+  }
+  const obj = raw as Partial<ReissueDropResponseDto>;
+  if (
+    typeof obj.hold_invoice !== "string" ||
+    obj.hold_invoice.trim().length === 0 ||
+    typeof obj.expires_at !== "number" ||
+    !Number.isFinite(obj.expires_at) ||
+    !isValidManifestSummary(obj.manifest)
+  ) {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Invoice reissue response was incomplete.");
+  }
+  return obj as ReissueDropResponseDto;
+}
+
+function validateDropStatusResponse(raw: unknown): { status: DropStatus } {
+  if (!raw || typeof raw !== "object") {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response checking drop status.");
+  }
+  const obj = raw as { status?: unknown };
+  if (typeof obj.status !== "string" || !VALID_DROP_STATUSES.has(obj.status as DropStatus)) {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Drop status response returned an invalid status.");
+  }
+  return { status: obj.status as DropStatus };
 }
 
 /**
@@ -240,29 +334,67 @@ export async function fetchPublicConfig(
  */
 export async function createAtomicDrop({
   file,
+  cleanName,
   netUdtBase,
   maxUploadBytes,
+  signal,
   fetchImpl = fetch,
 }: {
   file: File;
+  cleanName?: string;
   netUdtBase: bigint;
   maxUploadBytes?: number;
+  signal?: AbortSignal;
   fetchImpl?: FetchLike;
 }): Promise<CreateDropResponseDto> {
   const formData = new FormData();
   formData.append("net_udt_base", netUdtBase.toString());
-  formData.append("file", file, file.name);
+  formData.append("file", file, cleanName ?? file.name);
 
-  const res = await fetchImpl("/api/drops", {
-    method: "POST",
-    body: formData,
-    cache: "no-store",
-  });
+  const timeout = createTimeoutSignal(UPLOAD_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchImpl("/api/drops", {
+      method: "POST",
+      body: formData,
+      cache: "no-store",
+      signal: timeout.signal,
+    });
 
-  if (!res.ok) {
-    throw await parseErrorResponse(res, { maxUploadBytes });
+    if (!res.ok) {
+      throw await parseErrorResponse(res, { maxUploadBytes });
+    }
+    return validateCreateDropResponse(await res.json());
+  } finally {
+    timeout.cleanup();
   }
-  return validateCreateDropResponse(await res.json());
+}
+
+/**
+ * Fetches current non-secret lifecycle status via `GET /api/drops/:id/status`.
+ */
+export async function fetchDropStatus({
+  dropId,
+  signal,
+  fetchImpl = fetch,
+}: {
+  dropId: string;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<{ status: DropStatus }> {
+  const timeout = createTimeoutSignal(STATUS_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchImpl(`/api/drops/${encodeURIComponent(dropId)}/status`, {
+      method: "GET",
+      cache: "no-store",
+      signal: timeout.signal,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return validateDropStatusResponse(await res.json());
+  } finally {
+    timeout.cleanup();
+  }
 }
 
 /**
@@ -277,22 +409,28 @@ export async function cancelAtomicDrop({
   sellerToken: string;
   fetchImpl?: FetchLike;
 }): Promise<CancelDropResponseDto> {
-  const res = await fetchImpl(
-    `/api/drops/${encodeURIComponent(dropId)}/cancel`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Seller-Token": sellerToken,
-      },
-      body: "{}",
-      cache: "no-store",
+  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS);
+  try {
+    const res = await fetchImpl(
+      `/api/drops/${encodeURIComponent(dropId)}/cancel`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Seller-Token": sellerToken,
+        },
+        body: "{}",
+        cache: "no-store",
+        signal: timeout.signal,
+      }
+    );
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
     }
-  );
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
+    return validateCancelDropResponse(await res.json());
+  } finally {
+    timeout.cleanup();
   }
-  return (await res.json()) as CancelDropResponseDto;
 }
 
 /**
@@ -307,20 +445,26 @@ export async function reissueAtomicDrop({
   sellerToken: string;
   fetchImpl?: FetchLike;
 }): Promise<ReissueDropResponseDto> {
-  const res = await fetchImpl(
-    `/api/drops/${encodeURIComponent(dropId)}/reissue`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Seller-Token": sellerToken,
-      },
-      body: "{}",
-      cache: "no-store",
+  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS);
+  try {
+    const res = await fetchImpl(
+      `/api/drops/${encodeURIComponent(dropId)}/reissue`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Seller-Token": sellerToken,
+        },
+        body: "{}",
+        cache: "no-store",
+        signal: timeout.signal,
+      }
+    );
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
     }
-  );
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
+    return validateReissueDropResponse(await res.json());
+  } finally {
+    timeout.cleanup();
   }
-  return (await res.json()) as ReissueDropResponseDto;
 }

@@ -10,15 +10,24 @@ pub const SENSITIVE_HEADER_NAMES: [&str; 2] = ["x-seller-token", "authorization"
 
 const MAX_SCRUB_BUFFER_BYTES: usize = 16_384;
 
-const KV_MARKERS: [&str; 15] = [
+const KV_MARKERS: [&str; 24] = [
     "#s=",
     "%23s=",
     "%23s%3d",
     "salt=",
+    "salt%3d",
     "salt_b64url=",
+    "salt_b64url%3d",
     "preimage_hex=",
+    "preimage_hex%3d",
+    "preimage_k=",
+    "preimage_k%3d",
     "payment_preimage=",
+    "payment_preimage%3d",
+    "k_aes=",
+    "k_aes%3d",
     "seller_token=",
+    "seller_token%3d",
     "x-seller-token=",
     "authorization=",
     "worker_ed25519_privkey=",
@@ -28,12 +37,23 @@ const KV_MARKERS: [&str; 15] = [
     "aws_secret_access_key=",
 ];
 
-const JSON_SECRET_KEYS: [&str; 12] = [
+const EXTRA_QUERY_AUTH_MARKERS: [&str; 6] = [
+    "x-amz-signature=",
+    "x-amz-signature%3d",
+    "x-amz-security-token=",
+    "x-amz-security-token%3d",
+    "x-amz-credential=",
+    "x-amz-credential%3d",
+];
+
+const JSON_SECRET_KEYS: [&str; 17] = [
     "seller_token",
     "x-seller-token",
     "authorization",
     "preimage_hex",
+    "preimage_k",
     "payment_preimage",
+    "k_aes",
     "salt_b64url",
     "salt",
     "worker_ed25519_privkey",
@@ -41,14 +61,19 @@ const JSON_SECRET_KEYS: [&str; 12] = [
     "r2_secret_access_key",
     "aws_access_key_id",
     "aws_secret_access_key",
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
 ];
 
-const HEADER_COLON_MARKERS: [&str; 12] = [
+const HEADER_COLON_MARKERS: [&str; 17] = [
     "x-seller-token:",
     "authorization:",
     "seller_token:",
     "preimage_hex:",
+    "preimage_k:",
     "payment_preimage:",
+    "k_aes:",
     "salt_b64url:",
     "salt:",
     "worker_ed25519_privkey:",
@@ -56,6 +81,9 @@ const HEADER_COLON_MARKERS: [&str; 12] = [
     "r2_secret_access_key:",
     "aws_access_key_id:",
     "aws_secret_access_key:",
+    "x-amz-signature:",
+    "x-amz-security-token:",
+    "x-amz-credential:",
 ];
 
 /// `tracing_subscriber` writer factory that scrubs sensitive fields before writing to stdout.
@@ -145,7 +173,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         out = redact_json_field(&out, key);
         out = redact_escaped_json_field(&out, key);
     }
-    for marker in KV_MARKERS {
+    for marker in KV_MARKERS.into_iter().chain(EXTRA_QUERY_AUTH_MARKERS) {
         out = redact_kv_marker(&out, marker);
     }
     for marker in HEADER_COLON_MARKERS {
@@ -212,9 +240,8 @@ fn redact_kv_marker(input: &str, marker_lower: &str) -> String {
         let end_of_marker = idx + marker_lower.len();
         result.push_str(&rest[..end_of_marker]);
         let after = &rest[end_of_marker..];
-        if after.starts_with(r#"\""#) {
+        if let Some(inner) = after.strip_prefix(r#"\""#) {
             result.push_str(r#"\""#);
-            let inner = &after[2..];
             result.push_str("[REDACTED]");
             if let Some(close_idx) = find_closing_escaped_json_quote(inner) {
                 rest = &inner[close_idx..];
@@ -262,9 +289,8 @@ fn redact_header_marker(input: &str, marker_lower: &str) -> String {
             .unwrap_or(after.len());
         result.push_str(&after[..ws_len]);
         let value_part = &after[ws_len..];
-        if value_part.starts_with(r#"\""#) {
+        if let Some(inner) = value_part.strip_prefix(r#"\""#) {
             result.push_str(r#"\""#);
-            let inner = &value_part[2..];
             result.push_str("[REDACTED]");
             if let Some(close_idx) = find_closing_escaped_json_quote(inner) {
                 rest = &inner[close_idx..];
@@ -384,8 +410,19 @@ fn redact_escaped_json_field(input: &str, key_lower: &str) -> String {
                 rest = "";
             }
         } else {
-            result.push_str(&rest[..after_key_idx]);
-            rest = after_key;
+            // Scrub unquoted escaped-JSON scalar values (numbers/booleans/null) consistently
+            let prefix_len = after_key_idx + ws1 + 1 + ws2;
+            result.push_str(&rest[..prefix_len]);
+            let val_and_rest = &rest[prefix_len..];
+            let stop = val_and_rest
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '}' | ']' | '\\'))
+                .unwrap_or(val_and_rest.len());
+            if stop > 0 {
+                result.push_str(r#"\"[REDACTED]\""#);
+                rest = &val_and_rest[stop..];
+            } else {
+                rest = val_and_rest;
+            }
         }
     }
     result.push_str(rest);

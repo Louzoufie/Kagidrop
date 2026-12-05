@@ -79,6 +79,10 @@ assert.ok(
   home1.body.includes('data-testid="export-compliance-notice"'),
   "/ missing export-compliance-notice"
 );
+assert.ok(
+  home1.body.includes("Seller Studio"),
+  "/ missing Seller Studio SSR heading"
+);
 
 const buyer = await fetchHtmlCheck("/d/demo-drop", 200);
 assert.ok(

@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 use zip::{ZipArchive, ZipReadOptions};
 
+use crate::domain::attest::is_disallowed_filename_char;
 use crate::domain::error::DomainError;
 use crate::domain::models::{FileType, ZipEntryMeta};
 
@@ -204,9 +205,9 @@ pub fn inspect_zip_streaming(bytes: &[u8]) -> Result<(Vec<ZipEntryMeta>, u64), D
                 })?
                 .into_owned();
 
-            if name.contains('\0') || name.contains('\\') {
+            if name.contains('\\') || name.chars().any(is_disallowed_filename_char) {
                 return Err(DomainError::AntiBombRejected(format!(
-                    "ZIP entry at index {idx} contains disallowed path characters"
+                    "ZIP entry at index {idx} contains disallowed path, control, or bidi characters"
                 )));
             }
 

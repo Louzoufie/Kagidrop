@@ -31,9 +31,12 @@ use kagidrop_api::application::config::{
 };
 use kagidrop_api::domain::error::DomainError;
 use kagidrop_api::domain::models::{
-    DropId, DropRecord, DropStatus, StorageBackend, StoredBlobRef,
+    DropId, DropRecord, DropStatus, HoldInvoiceCreated, HoldInvoiceParams, InvoiceState,
+    NodeHealth, PaymentResult, StorageBackend, StoredBlobRef,
 };
-use kagidrop_api::domain::ports::{BlobStore, BlobStream, CounterDelta, DropRepository, PreimageVault};
+use kagidrop_api::domain::ports::{
+    BlobStore, BlobStream, CounterDelta, DropRepository, FiberGateway, PreimageVault,
+};
 use kagidrop_api::workers::ttl_sweeper::TtlSweeper;
 
 const TEST_SEED_HEX: &str = "0101010101010101010101010101010101010101010101010101010101010101";
@@ -1649,7 +1652,7 @@ async fn ttl_sweeper_purges_expired_drops_local_blobs_and_vault_preserving_telem
     .unwrap();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let handle = TtlSweeper::new(repo.clone(), local_store, StorageBackend::Local, ttl_secs)
+    let handle = TtlSweeper::new(repo.clone(), local_store.clone(), StorageBackend::Local, ttl_secs)
         .with_sweep_interval(Duration::from_millis(20))
         .spawn(shutdown_rx);
 
@@ -1657,6 +1660,85 @@ async fn ttl_sweeper_purges_expired_drops_local_blobs_and_vault_preserving_telem
     let _ = shutdown_tx.send(true);
     handle.await.expect("TtlSweeper task should join cleanly");
     assert!(repo.get_drop(&live_expired).await.unwrap().is_none());
+
+    // Verify TtlSweeper cancels active Pending/Held Hold Invoices via FiberGateway before DB/vault purge
+    struct RecordingCancelGateway {
+        cancelled_hashes: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl FiberGateway for RecordingCancelGateway {
+        async fn seller_new_hold_invoice(&self, _: HoldInvoiceParams) -> Result<HoldInvoiceCreated, DomainError> {
+            Err(DomainError::NotImplemented("unused".to_string()))
+        }
+        async fn seller_get_invoice(&self, _: &str) -> Result<InvoiceState, DomainError> {
+            Err(DomainError::NotImplemented("unused".to_string()))
+        }
+        async fn seller_settle_invoice(&self, _: &str, _: &Zeroizing<[u8; 32]>) -> Result<(), DomainError> {
+            Err(DomainError::NotImplemented("unused".to_string()))
+        }
+        async fn seller_cancel_invoice(&self, payment_hash_hex: &str) -> Result<(), DomainError> {
+            self.cancelled_hashes
+                .lock()
+                .unwrap()
+                .push(payment_hash_hex.to_string());
+            Ok(())
+        }
+        async fn buyer_send_payment(&self, _: &str, _: u64, _: u64) -> Result<PaymentResult, DomainError> {
+            Err(DomainError::NotImplemented("unused".to_string()))
+        }
+        async fn buyer_get_payment(&self, _: &str) -> Result<PaymentResult, DomainError> {
+            Err(DomainError::NotImplemented("unused".to_string()))
+        }
+        async fn node_health(&self) -> Vec<NodeHealth> {
+            Vec::new()
+        }
+        async fn execute_reverse_rebalance(&self, _: u64) -> Result<(), DomainError> {
+            Err(DomainError::NotImplemented("unused".to_string()))
+        }
+    }
+
+    let cancelled_hashes = Arc::new(Mutex::new(Vec::new()));
+    let gateway = Arc::new(RecordingCancelGateway {
+        cancelled_hashes: Arc::clone(&cancelled_hashes),
+    });
+
+    let active_pending = DropId::new();
+    let active_held = DropId::new();
+    let terminal_settled = DropId::new();
+    let cancel_now = 1_750_000_000i64;
+    for (id, status, byte) in [
+        (&active_pending, DropStatus::Pending, 0xE1u8),
+        (&active_held, DropStatus::Held, 0xE2u8),
+        (&terminal_settled, DropStatus::Settled, 0xE3u8),
+    ] {
+        local_store.put_preview(id, b"pv".to_vec(), "image/png").await.unwrap();
+        local_store.put_ciphertext(id, b"ct".to_vec()).await.unwrap();
+        repo.insert_drop(&sample_drop_record(
+            id.clone(),
+            status,
+            byte,
+            "image/png",
+            cancel_now - 120,
+            cancel_now + 3600,
+        ))
+        .await
+        .unwrap();
+        vault.insert(id, Zeroizing::new([byte; 32])).await;
+    }
+
+    let gw_sweeper = TtlSweeper::new(repo.clone(), local_store.clone(), StorageBackend::Local, ttl_secs)
+        .with_vault(vault.clone())
+        .with_fiber_gateway(gateway);
+    let gw_report = gw_sweeper.sweep_once(cancel_now).await.unwrap();
+    assert_eq!(gw_report.purged_drop_ids.len(), 3);
+    assert_eq!(gw_report.blobs_deleted, 3);
+    assert_eq!(gw_report.vault_entries_purged, 3);
+    let recorded_cancels = cancelled_hashes.lock().unwrap();
+    assert_eq!(recorded_cancels.len(), 2);
+    assert!(recorded_cancels.contains(&"e1".repeat(32)));
+    assert!(recorded_cancels.contains(&"e2".repeat(32)));
+    assert!(!recorded_cancels.contains(&"e3".repeat(32)));
 }
 
 #[test]

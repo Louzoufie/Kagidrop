@@ -64,10 +64,13 @@ export function SellerStudio() {
   const [confirmedDrop, setConfirmedDrop] =
     useState<SellerDropSessionRecord | null>(null);
 
+  const mountedRef = useRef(true);
   const submittingRef = useRef(false);
   const fileSelectSeqRef = useRef(0);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
 
     // Restore active or URL-referenced sessionStorage confirmation state immediately without waiting for /api/config.
@@ -95,9 +98,9 @@ export function SellerStudio() {
       } catch {
         if (!active) return;
         setConfigWarning(
-          `Runtime configuration endpoint is unreachable; enforcing safe ${formatByteLimit(
+          `Runtime configuration endpoint is unreachable; using ${formatByteLimit(
             DEFAULT_MAX_UPLOAD_BYTES
-          )} fallback limit.`
+          )} local fallback cap (hosted Cut #3 deployments cap uploads at 50 MB).`
         );
       } finally {
         if (active) {
@@ -109,6 +112,9 @@ export function SellerStudio() {
     void loadRuntimeConfig();
     return () => {
       active = false;
+      mountedRef.current = false;
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
     };
   }, []);
 
@@ -142,7 +148,11 @@ export function SellerStudio() {
           config.max_upload_bytes
         );
 
-        if (seq !== fileSelectSeqRef.current || submittingRef.current) {
+        if (
+          !mountedRef.current ||
+          seq !== fileSelectSeqRef.current ||
+          submittingRef.current
+        ) {
           return;
         }
 
@@ -160,7 +170,7 @@ export function SellerStudio() {
         });
         announce(`Selected ${validation.cleanName}`);
       } catch {
-        if (seq === fileSelectSeqRef.current) {
+        if (mountedRef.current && seq === fileSelectSeqRef.current) {
           setSelectedFile(null);
           setFileError(
             `Unable to read selected item. Accepted types: ${ACCEPTED_TYPES_LABEL} up to ${formatByteLimit(config.max_upload_bytes)}.`
@@ -204,12 +214,20 @@ export function SellerStudio() {
     setSubmitError(null);
     announce("Attesting in RAM and issuing Hold Invoice");
 
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+
     try {
       const response = await createAtomicDrop({
         file: selectedFile.file,
+        cleanName: selectedFile.cleanName,
         netUdtBase: parsedPrice.pricing.netUdtBase,
         maxUploadBytes: config.max_upload_bytes,
+        signal: controller.signal,
       });
+      if (!mountedRef.current) {
+        return;
+      }
 
       const sessionRecord: SellerDropSessionRecord = {
         drop_id: response.drop_id,
@@ -241,6 +259,9 @@ export function SellerStudio() {
 
       announce("Atomic Drop created. Copy your zero-knowledge delivery link");
     } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
       if (err instanceof SellerApiError) {
         setSubmitError(err.message);
       } else {
@@ -249,8 +270,13 @@ export function SellerStudio() {
         );
       }
     } finally {
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+      }
       submittingRef.current = false;
-      setIsSubmitting(false);
+      if (mountedRef.current) {
+        setIsSubmitting(false);
+      }
     }
   }
 
@@ -309,7 +335,6 @@ export function SellerStudio() {
         </div>
         <div className="space-y-5 bg-bg-deep p-5 sm:p-6">
           <Skeleton className="h-[232px] w-full" />
-          <Skeleton className="h-24 w-full" />
         </div>
       </div>
     );
@@ -332,6 +357,9 @@ export function SellerStudio() {
       <div className="grid grid-cols-1 overflow-hidden rounded-[12px] border border-border-hairline bg-bg-canvas lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
         {/* Left Creation Column */}
         <div className="flex flex-col gap-5 border-b border-border-hairline p-5 sm:p-6 lg:border-r lg:border-b-0">
+          <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
+            Package &amp; pricing
+          </h2>
           <Dropzone
             maxUploadBytes={config.max_upload_bytes}
             disabled={isSubmitting}
@@ -398,41 +426,15 @@ export function SellerStudio() {
           </PrimaryButton>
         </div>
 
-        {/* Right Hardware Visual + Active Guardrails */}
+        {/* Right Hardware Visual */}
         <aside
-          aria-label="Studio hardware and zero-retention limits"
+          aria-label="Key-Capsule studio hardware"
           className="flex flex-col gap-5 bg-bg-deep p-5 sm:p-6"
         >
+          <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
+            Key-Capsule hardware
+          </h2>
           <BlenderHeroSlot />
-
-          <div className="flex flex-col gap-2 rounded-[12px] border border-border-hairline bg-bg-surface p-4 text-[13px]">
-            <div className="flex items-center justify-between gap-2 border-b border-border-hairline pb-2">
-              <span className="font-medium text-text-primary">
-                Active attestation profile
-              </span>
-              <span className="font-mono text-[12px] text-accent-brass">
-                {formatByteLimit(config.max_upload_bytes)} cap
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2 text-text-secondary">
-              <span>Encryption</span>
-              <span className="font-mono text-[12px] text-text-primary">
-                HKDF-SHA256 + AES-256-GCM
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2 text-text-secondary">
-              <span>Server retention</span>
-              <span className="font-mono text-[12px] text-status-positive">
-                0 bytes plaintext or #s
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2 text-text-secondary">
-              <span>Network currency</span>
-              <span className="font-mono text-[12px] text-text-primary">
-                {config.network_currency} (Devnet)
-              </span>
-            </div>
-          </div>
         </aside>
       </div>
     </div>

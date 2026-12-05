@@ -271,7 +271,7 @@ impl FiberGateway for FnnRpcClient {
             ));
         }
         if params.final_expiry_delta_ms < DEFAULT_FINAL_EXPIRY_DELTA_MS {
-            return Err(DomainError::InvalidInput(format!(
+            return Err(DomainError::Internal(format!(
                 "Hold Invoice final_expiry_delta_ms must be >= {DEFAULT_FINAL_EXPIRY_DELTA_MS} ms (16h min)"
             )));
         }
@@ -510,6 +510,22 @@ impl FiberGateway for FnnRpcClient {
                 let _ = self
                     .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
                     .await;
+                if let Ok(final_resp) = self
+                    .call_rpc::<_, Value>(
+                        "fnn-seller",
+                        &self.seller_rpc_url,
+                        "get_payment",
+                        vec![PaymentHashRequest {
+                            payment_hash: &payment_hash,
+                        }],
+                        DEFAULT_RPC_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    && let Ok(final_parsed) = parse_payment_result(&final_resp)
+                    && final_parsed.status == FiberPaymentStatus::Success
+                {
+                    return Ok(());
+                }
                 return Err(DomainError::UpstreamRpc(
                     "[fnn-seller] circular reverse rebalance timed out while payment still inflight"
                         .to_string(),

@@ -33,11 +33,16 @@ test("sniffMagicFileType detects PNG, JPEG, WebP, and ZIP and rejects unknown by
 test("validateFilename enforces 255-byte limit and rejects traversal, control, and bidi characters", () => {
   assert.equal(validateFilename("bali-kit.zip"), "bali-kit.zip");
   assert.equal(validateFilename(".."), null);
+  assert.equal(validateFilename(".png"), null);
+  assert.equal(validateFilename(".env"), null);
+  assert.equal(validateFilename("file.png."), null);
   assert.equal(validateFilename("dir/file.png"), null);
   assert.equal(validateFilename("dir\\file.png"), null);
   assert.equal(validateFilename("bad\u0000name.png"), null);
   assert.equal(validateFilename("spoof\u202Egnp.zip"), null);
   assert.equal(validateFilename(`${"a".repeat(252)}.zip`), null); // 256 bytes
+  assert.equal(validateFilename(`a${"é".repeat(125)}.zip`), `a${"é".repeat(125)}.zip`); // 1 + 250 + 4 = 255 UTF-8 bytes
+  assert.equal(validateFilename(`${"é".repeat(126)}.zip`), null); // 252 + 4 = 256 UTF-8 bytes
 });
 
 test("validateSelectedFileMetadata enforces magic bytes, extension parity, filename safety, and fail-closed cap", () => {

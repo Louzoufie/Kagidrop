@@ -84,46 +84,41 @@ fn evict_stale_or_oldest(buckets: &mut HashMap<IpAddr, Bucket>, now: Instant) {
     }
 }
 
-/// Extracts client IP while resisting `X-Forwarded-For` spoofing from direct untrusted peers.
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// Extracts client IP while resisting header spoofing.
 ///
-/// Only trusts `X-Forwarded-For` / `X-Real-IP` when `connect_info` is absent (in-process tests)
-/// or comes from a local/private reverse proxy (Caddy/Docker network, including IPv4-mapped IPv6).
-/// Inspects strictly the rightmost non-empty `X-Forwarded-For` entry so malformed trailing entries
-/// never fall back leftward into attacker-controlled values.
+/// Trusts `X-Forwarded-For` rightmost valid entry only when `connect_info` is absent (in-process
+/// tests) or comes from a local/private reverse proxy (Caddy/Docker network, including IPv4-mapped
+/// IPv6). Ignores unauthenticated `X-Real-IP` headers because Caddy does not strip them by default.
 #[must_use]
 pub fn extract_client_ip(headers: &HeaderMap, connect_info: Option<SocketAddr>) -> IpAddr {
-    let peer_ip = connect_info.map(|addr| addr.ip());
+    let peer_ip = connect_info.map(|addr| canonicalize_ip(addr.ip()));
     let trust_forwarded = peer_ip.is_none_or(is_trusted_proxy_ip);
 
-    if trust_forwarded {
-        if let Some(last_xff) = headers
+    if trust_forwarded
+        && let Some(last_xff) = headers
             .get_all("x-forwarded-for")
             .iter()
             .rev()
             .filter_map(|v| v.to_str().ok())
             .find(|s| !s.trim().is_empty())
-            && let Some(rightmost) = last_xff.rsplit(',').map(str::trim).find(|s| !s.is_empty())
-            && let Ok(parsed) = rightmost.parse::<IpAddr>()
-        {
-            return parsed;
-        }
-        if let Some(real_ip) = headers
-            .get_all("x-real-ip")
-            .iter()
-            .rev()
-            .filter_map(|v| v.to_str().ok())
-            .find(|s| !s.trim().is_empty())
-            && let Ok(parsed) = real_ip.trim().parse::<IpAddr>()
-        {
-            return parsed;
-        }
+        && let Some(rightmost) = last_xff.rsplit(',').map(str::trim).find(|s| !s.is_empty())
+        && let Ok(parsed) = rightmost.parse::<IpAddr>()
+    {
+        return canonicalize_ip(parsed);
     }
 
     peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
-    match ip {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => {
             v4.is_loopback()
                 || v4.is_private()
@@ -131,9 +126,6 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_trusted_proxy_ip(IpAddr::V4(mapped_v4));
-            }
             v6.is_loopback()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80

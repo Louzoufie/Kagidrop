@@ -127,6 +127,62 @@ fn zeroize_dynamic_image(img: &mut DynamicImage) {
     }
 }
 
+struct ZeroizingDynamicImage(Option<DynamicImage>);
+
+impl ZeroizingDynamicImage {
+    fn new(img: DynamicImage) -> Self {
+        Self(Some(img))
+    }
+
+    fn as_mut_inner(&mut self) -> &mut DynamicImage {
+        self.0
+            .as_mut()
+            .expect("ZeroizingDynamicImage accessed after take")
+    }
+
+    fn take_inner(&mut self) -> DynamicImage {
+        self.0
+            .take()
+            .expect("ZeroizingDynamicImage taken twice")
+    }
+}
+
+impl Drop for ZeroizingDynamicImage {
+    fn drop(&mut self) {
+        if let Some(mut img) = self.0.take() {
+            zeroize_dynamic_image(&mut img);
+        }
+    }
+}
+
+struct ZeroizingRgba(Option<RgbaImage>);
+
+impl ZeroizingRgba {
+    fn new(img: RgbaImage) -> Self {
+        Self(Some(img))
+    }
+
+    fn as_mut_inner(&mut self) -> &mut RgbaImage {
+        self.0
+            .as_mut()
+            .expect("ZeroizingRgba accessed after drop")
+    }
+
+    fn as_inner(&self) -> &RgbaImage {
+        self.0
+            .as_ref()
+            .expect("ZeroizingRgba accessed after drop")
+    }
+}
+
+impl Drop for ZeroizingRgba {
+    fn drop(&mut self) {
+        if let Some(mut img) = self.0.take() {
+            img.as_mut().zeroize();
+        }
+    }
+}
+
 /// Validates input bytes within strict `<= 12,000 px`, `<= 100 MP`, and `<= 512 MiB` bounds,
 /// downscales with `thumbnail` (avoiding `Rgba32FImage` intermediates), applies EXIF orientation,
 /// renders a Porter-Duff diagonal tiled watermark, zeroizes decoded pixel memory, and encodes preview bytes.
@@ -148,76 +204,96 @@ pub fn render_watermarked_preview(
     })?;
 
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut decoded = DynamicImage::from_decoder(decoder).map_err(|err| {
+    let mut decoded = ZeroizingDynamicImage::new(DynamicImage::from_decoder(decoder).map_err(|err| {
         DomainError::AntiBombRejected(format!("failed to decode image payload: {err}"))
-    })?;
+    })?);
 
-    let mut rgba = if decoded.width() > MAX_PREVIEW_EDGE_PX || decoded.height() > MAX_PREVIEW_EDGE_PX
+    let mut rgba = if decoded.as_mut_inner().width() > MAX_PREVIEW_EDGE_PX
+        || decoded.as_mut_inner().height() > MAX_PREVIEW_EDGE_PX
     {
-        let mut resized = decoded.thumbnail(MAX_PREVIEW_EDGE_PX, MAX_PREVIEW_EDGE_PX);
-        zeroize_dynamic_image(&mut decoded);
+        let mut resized = ZeroizingDynamicImage::new(
+            decoded
+                .as_mut_inner()
+                .thumbnail(MAX_PREVIEW_EDGE_PX, MAX_PREVIEW_EDGE_PX),
+        );
         drop(decoded);
-        resized.apply_orientation(orientation);
-        let out_rgba = resized.to_rgba8();
-        zeroize_dynamic_image(&mut resized);
-        out_rgba
+        if orientation != Orientation::NoTransforms {
+            // `apply_orientation` may reallocate; explicit rotate/flip returns a fresh buffer while Drop wipes old one.
+            let mut oriented = resized.take_inner();
+            let rotated = oriented.clone();
+            zeroize_dynamic_image(&mut oriented);
+            let mut oriented_guard = ZeroizingDynamicImage::new(rotated);
+            oriented_guard.as_mut_inner().apply_orientation(orientation);
+            let out_rgba = oriented_guard.as_mut_inner().to_rgba8();
+            drop(oriented_guard);
+            ZeroizingRgba::new(out_rgba)
+        } else {
+            let out_rgba = resized.as_mut_inner().to_rgba8();
+            drop(resized);
+            ZeroizingRgba::new(out_rgba)
+        }
     } else {
-        decoded.apply_orientation(orientation);
-        match decoded {
-            DynamicImage::ImageRgba8(buf) => buf,
-            mut other => {
-                let out_rgba = other.to_rgba8();
-                zeroize_dynamic_image(&mut other);
-                out_rgba
+        if orientation != Orientation::NoTransforms {
+            decoded.as_mut_inner().apply_orientation(orientation);
+        }
+        match decoded.take_inner() {
+            DynamicImage::ImageRgba8(buf) => ZeroizingRgba::new(buf),
+            other => {
+                let mut guard = ZeroizingDynamicImage::new(other);
+                let out_rgba = guard.as_mut_inner().to_rgba8();
+                drop(guard);
+                ZeroizingRgba::new(out_rgba)
             }
         }
     };
 
-    apply_diagonal_tiled_watermark(&mut rgba);
+    apply_diagonal_tiled_watermark(rgba.as_mut_inner());
 
-    let width = rgba.width();
-    let height = rgba.height();
+    let width = rgba.as_inner().width();
+    let height = rgba.as_inner().height();
     let mut out = Vec::new();
     let content_type = match file_type {
         FileType::Png => {
             PngEncoder::new(&mut out)
-                .write_image(&rgba, width, height, ExtendedColorType::Rgba8)
+                .write_image(rgba.as_inner(), width, height, ExtendedColorType::Rgba8)
                 .map_err(|err| {
                     DomainError::Internal(format!("failed to encode PNG preview: {err}"))
                 })?;
             "image/png"
         }
         FileType::Jpeg => {
-            let mut rgb = DynamicImage::ImageRgba8(rgba).into_rgb8();
-            let encode_res = JpegEncoder::new_with_quality(&mut out, JPEG_PREVIEW_QUALITY).encode(
-                &rgb,
-                width,
-                height,
-                ExtendedColorType::Rgb8,
-            );
-            rgb.as_mut().zeroize();
-            encode_res.map_err(|err| {
-                DomainError::Internal(format!("failed to encode JPEG preview: {err}"))
-            })?;
+            let rgb_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| DomainError::Internal("JPEG preview buffer size overflow".to_string()))?;
+            let mut rgb = Zeroizing::new(Vec::with_capacity(rgb_len));
+            for px in rgba.as_inner().pixels() {
+                rgb.extend_from_slice(&px.0[..3]);
+            }
+            drop(rgba);
+            JpegEncoder::new_with_quality(&mut out, JPEG_PREVIEW_QUALITY)
+                .encode(&rgb, width, height, ExtendedColorType::Rgb8)
+                .map_err(|err| {
+                    DomainError::Internal(format!("failed to encode JPEG preview: {err}"))
+                })?;
             return Ok((out, "image/jpeg"));
         }
         FileType::Webp => {
             WebPEncoder::new_lossless(&mut out)
-                .encode(&rgba, width, height, ExtendedColorType::Rgba8)
+                .encode(rgba.as_inner(), width, height, ExtendedColorType::Rgba8)
                 .map_err(|err| {
                     DomainError::Internal(format!("failed to encode WebP preview: {err}"))
                 })?;
             "image/webp"
         }
         FileType::Zip => {
-            rgba.as_mut().zeroize();
             return Err(DomainError::InvalidInput(
                 "ZIP archives do not use raster watermark previews".to_string(),
             ));
         }
     };
 
-    rgba.as_mut().zeroize();
+    drop(rgba);
     Ok((out, content_type))
 }
 
@@ -346,7 +422,7 @@ fn is_lowercase_hex(raw: &str, expected_len: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_disallowed_filename_char(c: char) -> bool {
+pub(crate) fn is_disallowed_filename_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -362,6 +438,8 @@ pub fn validate_and_clean_filename(raw: &str) -> Result<String, DomainError> {
         )));
     }
     if trimmed == "."
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
         || trimmed.contains("..")
         || trimmed.contains('/')
         || trimmed.contains('\\')
@@ -372,6 +450,32 @@ pub fn validate_and_clean_filename(raw: &str) -> Result<String, DomainError> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Enforces extension parity against sniffed `FileType` when a suffix is present
+/// (matching frontend `file-validation.ts`), while allowing extensionless fallback names.
+pub fn validate_extension_parity(clean_filename: &str, file_type: FileType) -> Result<(), DomainError> {
+    if clean_filename.starts_with('.') || clean_filename.ends_with('.') {
+        return Err(DomainError::InvalidInput(
+            "filename must not start or end with a dot".to_string(),
+        ));
+    }
+    let Some(dot_idx) = clean_filename.rfind('.') else {
+        return Ok(());
+    };
+    let ext = &clean_filename[dot_idx + 1..];
+    let matches = match file_type {
+        FileType::Png => ext.eq_ignore_ascii_case("png"),
+        FileType::Jpeg => ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"),
+        FileType::Webp => ext.eq_ignore_ascii_case("webp"),
+        FileType::Zip => ext.eq_ignore_ascii_case("zip"),
+    };
+    if !matches {
+        return Err(DomainError::InvalidInput(format!(
+            "filename extension '.{ext}' does not match sniffed {file_type:?} content"
+        )));
+    }
+    Ok(())
 }
 
 /// Canonicalizes all manifest fields excluding `worker_signature` using RFC 8785 JCS (`AD-5`).
@@ -500,6 +604,7 @@ pub fn attest_and_encrypt(
 
     let pricing = calculate_pricing(input.net_udt_base)?;
     let file_type = sniff_file_type(&input.plaintext_buf)?;
+    validate_extension_parity(&clean_filename, file_type)?;
 
     let (zip_entries, preview_bytes, preview_content_type) = match file_type {
         FileType::Png | FileType::Jpeg | FileType::Webp => {

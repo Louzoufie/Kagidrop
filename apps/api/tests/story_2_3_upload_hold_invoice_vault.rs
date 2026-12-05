@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
 use tower::ServiceExt;
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::{MakeWriter, format::FmtSpan};
 use zeroize::Zeroizing;
 use zip::write::SimpleFileOptions;
 
@@ -450,15 +450,37 @@ async fn post_api_drops_png_jpeg_webp_zip_zero_retention_logs_and_roundtrip_decr
     let webp_bytes = make_sample_webp_bytes();
     let zip_bytes = make_sample_zip_bytes();
 
+    static GLOBAL_TRACING_INIT: std::sync::Once = std::sync::Once::new();
+    GLOBAL_TRACING_INIT.call_once(|| {
+        struct AlwaysEnabledNoopSubscriber;
+        impl tracing::Subscriber for AlwaysEnabledNoopSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, _event: &tracing::Event<'_>) {}
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+        let _ = tracing::subscriber::set_global_default(AlwaysEnabledNoopSubscriber);
+    });
+
     let log_buf = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .json()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_span_events(FmtSpan::CLOSE)
         .with_current_span(false)
         .with_writer(SharedScrubbingMakeWriter {
             buf: Arc::clone(&log_buf),
         })
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
 
     let mut captured_secrets: Vec<(String, String, Vec<u8>, Vec<u8>)> = Vec::new();
 
@@ -637,8 +659,16 @@ async fn post_api_drops_png_jpeg_webp_zip_zero_retention_logs_and_roundtrip_decr
         ));
     }
 
-    // Verify captured tracing JSON logs never contain any secret strings.
+    // Verify captured tracing JSON logs were emitted and never contain any secret strings.
     let logs = String::from_utf8_lossy(&log_buf.lock().unwrap()).to_string();
+    assert!(
+        !logs.trim().is_empty(),
+        "expected tracing JSON log output from POST /api/drops"
+    );
+    assert!(
+        logs.contains("/api/drops"),
+        "expected /api/drops route log line in captured tracing output: {logs}"
+    );
     for (seller_token, salt_b64url, k_raw, _) in &captured_secrets {
         let k_hex = hex::encode(k_raw);
         assert!(!logs.contains(seller_token), "seller_token leaked in tracing logs");
@@ -667,7 +697,16 @@ async fn post_api_drops_png_jpeg_webp_zip_zero_retention_logs_and_roundtrip_decr
         assert_eq!(p0["currency"], "Fibt");
         assert_eq!(p0["hash_algorithm"], "sha256");
         assert_eq!(p0["amount"], expected_amount_hex);
-        assert_eq!(p0["expiry"], "0x15180"); // default 86400s
+        let expiry_hex = p0["expiry"].as_str().expect("expiry hex");
+        let expiry_secs = u64::from_str_radix(
+            expiry_hex.strip_prefix("0x").expect("0x prefix"),
+            16,
+        )
+        .expect("valid hex expiry");
+        assert!(
+            (86_395..=86_400).contains(&expiry_secs),
+            "expected default expiry near 86400s (0x15180), got {expiry_hex} ({expiry_secs}s)"
+        );
         assert_eq!(p0["final_expiry_delta"], "0x36ee800");
         assert!(p0["payment_hash"].as_str().unwrap().starts_with("0x"));
         assert_eq!(p0["payment_hash"].as_str().unwrap().len(), 66);
@@ -762,10 +801,18 @@ async fn post_api_drops_streams_over_2mib_payload_and_rejects_multichunk_overflo
     assert_eq!(sha256_hex(&decrypted), manifest.plaintext_sha256);
     assert_eq!(decrypted.as_slice(), big_zip.as_slice());
 
-    // Verify custom BLK-2 DEFAULT_INVOICE_EXPIRY_SECS=7200 -> "0x1c20".
+    // Verify custom BLK-2 DEFAULT_INVOICE_EXPIRY_SECS=7200 alignment (`expiry` ~= 7200s, allowing clock tick across attestation).
     {
         let calls = rpc_state.calls.lock().unwrap();
-        assert_eq!(calls[0]["params"][0]["expiry"], "0x1c20");
+        let expiry_hex = calls[0]["params"][0]["expiry"]
+            .as_str()
+            .expect("expiry hex string");
+        let stripped = expiry_hex.strip_prefix("0x").expect("0x prefix");
+        let expiry_secs = u64::from_str_radix(stripped, 16).expect("valid hex expiry");
+        assert!(
+            (7190..=7200).contains(&expiry_secs),
+            "expected invoice expiry close to 7200s (0x1c20), got {expiry_hex} ({expiry_secs}s)"
+        );
     }
 
     // Multi-chunk stream exceeding MAX_UPLOAD_BYTES (3_000_001 bytes across 64 KiB chunks) -> 413.
@@ -1207,7 +1254,7 @@ async fn post_api_drops_enforces_single_slot_semaphore_prebody_429_connect_info_
     let (status, _, _) = read_body_json(app.oneshot(proxied_req).await.unwrap()).await;
     assert_eq!(status, StatusCode::CREATED);
 
-    // 4. Unit checks for extract_client_ip edge cases (malformed rightmost entry does NOT fall back leftward).
+    // 4. Unit checks for extract_client_ip edge cases (malformed rightmost entry does NOT fall back leftward; x-real-ip is ignored).
     let mut bad_tail_headers = HeaderMap::new();
     bad_tail_headers.append(
         "x-forwarded-for",
@@ -1216,7 +1263,7 @@ async fn post_api_drops_enforces_single_slot_semaphore_prebody_429_connect_info_
     bad_tail_headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.77"));
     assert_eq!(
         extract_client_ip(&bad_tail_headers, Some(mapped_proxy)),
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))
+        IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2))
     );
 
     let mut ipv6_headers = HeaderMap::new();
@@ -1227,6 +1274,13 @@ async fn post_api_drops_enforces_single_slot_semaphore_prebody_429_connect_info_
     );
     assert_eq!(
         extract_client_ip(&ipv6_headers, Some(ula_proxy)),
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2))
+    );
+
+    let mut ula_xff_headers = HeaderMap::new();
+    ula_xff_headers.insert("x-forwarded-for", HeaderValue::from_static("2001:db8::42"));
+    assert_eq!(
+        extract_client_ip(&ula_xff_headers, Some(ula_proxy)),
         IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x42))
     );
 
@@ -1262,6 +1316,61 @@ impl BlobStore for FailingPreviewBlobStore {
         _content_type: &str,
     ) -> Result<StoredBlobRef, DomainError> {
         Err(DomainError::Storage("simulated R2 put_preview failure".to_string()))
+    }
+
+    async fn open_preview(
+        &self,
+        drop_id: &DropId,
+        object_key: &str,
+        content_type: &str,
+    ) -> Result<BlobStream, DomainError> {
+        self.inner.open_preview(drop_id, object_key, content_type).await
+    }
+
+    async fn open_ciphertext(
+        &self,
+        drop_id: &DropId,
+        object_key: &str,
+    ) -> Result<BlobStream, DomainError> {
+        self.inner.open_ciphertext(drop_id, object_key).await
+    }
+
+    async fn delete_drop_blobs(&self, drop_id: &DropId) -> Result<(), DomainError> {
+        self.deleted_drops.lock().unwrap().push(drop_id.clone());
+        self.inner.delete_drop_blobs(drop_id).await
+    }
+
+    fn public_preview_url(&self, drop_id: &DropId, object_key: &str) -> String {
+        self.inner.public_preview_url(drop_id, object_key)
+    }
+
+    fn public_ciphertext_url(&self, drop_id: &DropId, object_key: &str) -> String {
+        self.inner.public_ciphertext_url(drop_id, object_key)
+    }
+}
+
+struct FailingCiphertextBlobStore {
+    inner: Arc<LocalBlobStore>,
+    deleted_drops: Arc<Mutex<Vec<DropId>>>,
+}
+
+#[async_trait]
+impl BlobStore for FailingCiphertextBlobStore {
+    async fn put_ciphertext(
+        &self,
+        _drop_id: &DropId,
+        _bytes: Vec<u8>,
+    ) -> Result<StoredBlobRef, DomainError> {
+        Err(DomainError::Storage("simulated R2 put_ciphertext failure".to_string()))
+    }
+
+    async fn put_preview(
+        &self,
+        drop_id: &DropId,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<StoredBlobRef, DomainError> {
+        self.inner.put_preview(drop_id, bytes, content_type).await
     }
 
     async fn open_preview(
@@ -1449,6 +1558,57 @@ async fn post_api_drops_zero_orphan_rollback_on_rpc_storage_and_db_failures() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(json["error"]["code"], "STORAGE_ERROR");
     assert_eq!(deleted_drops.lock().unwrap().len(), 1);
+    assert!(vault.is_empty().await);
+    assert!(repo.list_recent_drops(10).await.unwrap().is_empty());
+    {
+        let calls = rpc_state.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["method"], "new_invoice");
+        assert_eq!(calls[1]["method"], "cancel_invoice");
+        assert_eq!(
+            calls[1]["params"][0]["payment_hash"],
+            calls[0]["params"][0]["payment_hash"]
+        );
+    }
+
+    // Case B2: BlobStore fails on put_ciphertext AFTER preview was written -> 502 + delete_drop_blobs removes preview/dir + cancel_invoice.
+    rpc_state.calls.lock().unwrap().clear();
+    let deleted_drops_ct = Arc::new(Mutex::new(Vec::new()));
+    let failing_ct_store: Arc<dyn BlobStore> = Arc::new(FailingCiphertextBlobStore {
+        inner: local_store.clone(),
+        deleted_drops: Arc::clone(&deleted_drops_ct),
+    });
+    let app_ct_fail = build_router_with_services(
+        Arc::clone(&config),
+        failing_ct_store,
+        repo.clone(),
+        Arc::clone(&gateway),
+        vault.clone(),
+    );
+    let body_b2 = build_multipart_body(
+        "----blobct",
+        vec![
+            ("net_udt_base", None, b"10000000"),
+            ("file", Some("ct-fail.png"), &png),
+        ],
+    );
+    let (status, _, json) = read_body_json(
+        app_ct_fail
+            .oneshot(build_post_drop_request("----blobct", body_b2, &[]))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(json["error"]["code"], "STORAGE_ERROR");
+    assert_eq!(deleted_drops_ct.lock().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_dir(temp.path().join("blobs").join("drops"))
+            .map(|d| d.count())
+            .unwrap_or(0),
+        0,
+        "partial preview/drop directory must be deleted when put_ciphertext fails"
+    );
     assert!(vault.is_empty().await);
     assert!(repo.list_recent_drops(10).await.unwrap().is_empty());
     {
@@ -1836,7 +1996,7 @@ async fn ram_vault_fnn_rpc_client_and_udt_hex_validation_work_end_to_end() {
                 udt_type_script: udt.clone(),
             })
             .await,
-        Err(DomainError::InvalidInput(_))
+        Err(DomainError::Internal(_))
     ));
 
     // Happy hold invoice + get_invoice + settle_invoice (result: null) + cancel_invoice (result: null).
@@ -2098,4 +2258,283 @@ async fn binary_wires_post_api_drops_connect_info_and_serves_cut1_blobs() {
     assert_eq!(salt_b64url.len(), 22);
 
     rpc_handle.abort();
+}
+
+#[tokio::test]
+async fn post_api_drops_tcp_connect_info_concurrent_worker_busy_and_aborted_request_safety() {
+    let temp = TempDirGuard::new("story23_tcp_busy");
+    let gate_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_release = Arc::new(tokio::sync::Notify::new());
+    let gate_enabled = Arc::new(Mutex::new(true));
+
+    let entered_clone = Arc::clone(&gate_entered);
+    let release_clone = Arc::clone(&gate_release);
+    let enabled_clone = Arc::clone(&gate_enabled);
+
+    let rpc_app = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let entered = Arc::clone(&entered_clone);
+            let release = Arc::clone(&release_clone);
+            let enabled = Arc::clone(&enabled_clone);
+            async move {
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "new_invoice" => {
+                        let should_gate = {
+                            let mut guard = enabled.lock().unwrap();
+                            let active = *guard;
+                            *guard = false;
+                            active
+                        };
+                        if should_gate {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "invoice_address": "fib1tcpgated01" }
+                        }))
+                    }
+                    "cancel_invoice" => Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": Value::Null
+                    })),
+                    _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                }
+            }
+        }),
+    );
+
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_handle = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_app).await;
+    });
+    let rpc_url = format!("http://{rpc_addr}");
+
+    let config = build_test_config(temp.path(), &rpc_url, &rpc_url, &rpc_url, &[]);
+    let repo = Arc::new(SqliteDropRepository::connect(&config.database_url).await.unwrap());
+    let local_store = Arc::new(LocalBlobStore::new(&config.local_storage_dir));
+    local_store.ensure_root_dir().await.unwrap();
+    let gateway: Arc<dyn FiberGateway> = Arc::new(FnnRpcClient::from_app_config(&config).unwrap());
+    let vault = Arc::new(RamPreimageVault::new());
+
+    let app = build_router_with_services(
+        Arc::clone(&config),
+        local_store.clone(),
+        repo.clone(),
+        gateway,
+        vault.clone(),
+    );
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            api_listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let base_url = format!("http://{api_addr}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let png = make_sample_png_bytes();
+
+    // Start request #1 (which will enter new_invoice and hold the single-slot semaphore permit).
+    let client1 = http.clone();
+    let url1 = format!("{base_url}/api/drops");
+    let body1 = build_multipart_body(
+        "----tcpbusy1",
+        vec![
+            ("net_udt_base", None, b"10000000"),
+            ("file", Some("gated.png"), &png),
+        ],
+    );
+    let req1_task = tokio::spawn(async move {
+        client1
+            .post(url1)
+            .header("content-type", "multipart/form-data; boundary=----tcpbusy1")
+            .body(body1)
+            .send()
+            .await
+    });
+
+    gate_entered.notified().await;
+
+    // Concurrent request #2 arrives while #1 holds the attestation/commit slot -> 429 WORKER_BUSY.
+    let body2 = build_multipart_body(
+        "----tcpbusy2",
+        vec![
+            ("net_udt_base", None, b"10000000"),
+            ("file", Some("concurrent.png"), &png),
+        ],
+    );
+    let resp2 = http
+        .post(format!("{base_url}/api/drops"))
+        .header("content-type", "multipart/form-data; boundary=----tcpbusy2")
+        .body(body2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let json2: Value = resp2.json().await.unwrap();
+    assert_eq!(json2["error"]["code"], "WORKER_BUSY");
+
+    // Abort client #1 future mid-flight and release mock RPC; verify permit is released cleanly.
+    req1_task.abort();
+    gate_release.notify_waiters();
+
+    // Give the server a brief tick to finish or unwind request #1 so semaphore permit is free.
+    let mut created_after_abort = None;
+    for _ in 0..40 {
+        let body3 = build_multipart_body(
+            "----tcpbusy3",
+            vec![
+                ("net_udt_base", None, b"10000000"),
+                ("file", Some("after-abort.png"), &png),
+            ],
+        );
+        let resp3 = http
+            .post(format!("{base_url}/api/drops"))
+            .header("content-type", "multipart/form-data; boundary=----tcpbusy3")
+            .body(body3)
+            .send()
+            .await
+            .unwrap();
+        if resp3.status() == reqwest::StatusCode::CREATED {
+            created_after_abort = Some(resp3.json::<Value>().await.unwrap());
+            break;
+        }
+        assert_eq!(resp3.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let created = created_after_abort.expect("semaphore permit must be released after request #1");
+    assert!(!created["drop_id"].as_str().unwrap_or("").is_empty());
+
+    api_handle.abort();
+    rpc_handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn execute_reverse_rebalance_deadline_recovers_if_final_get_payment_succeeds() {
+    let temp = TempDirGuard::new("story23_rebal_deadline");
+    let cancel_count = Arc::new(Mutex::new(0usize));
+    let succeed_after_cancel = Arc::new(Mutex::new(true));
+
+    let seller_cancel = Arc::clone(&cancel_count);
+    let seller_succeed = Arc::clone(&succeed_after_cancel);
+    let seller_app = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let cancel_count = Arc::clone(&seller_cancel);
+            let succeed_flag = Arc::clone(&seller_succeed);
+            async move {
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let result = match method {
+                    "list_channels" => json!({
+                        "channels": [{
+                            "channel_id": "0xch_seller",
+                            "state": "ChannelReady",
+                            "local_balance": "0x100",
+                            "remote_balance": "0x200",
+                            "pending_tlcs": [],
+                            "funding_udt_type_script": {
+                                "code_hash": "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "hash_type": "type",
+                                "args": "0x1234"
+                            }
+                        }]
+                    }),
+                    "send_payment" => json!({ "status": "Inflight", "fee": "0x3a98" }),
+                    "get_payment" => {
+                        let cancelled = *cancel_count.lock().unwrap() > 0;
+                        let recover = *succeed_flag.lock().unwrap();
+                        if cancelled && recover {
+                            json!({ "status": "Success", "fee": "0x3a98" })
+                        } else {
+                            json!({ "status": "Inflight", "fee": "0x3a98" })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }
+        }),
+    );
+
+    let buyer_cancel = Arc::clone(&cancel_count);
+    let buyer_app = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let cancel_count = Arc::clone(&buyer_cancel);
+            async move {
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let result = match method {
+                    "list_channels" => json!({
+                        "channels": [{
+                            "channel_id": "0xch_ready_udt",
+                            "state": "ChannelReady",
+                            "local_balance": "0x100",
+                            "remote_balance": "0x999",
+                            "udt_type_script": {
+                                "code_hash": "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                "hash_type": "type",
+                                "args": "0x1234"
+                            }
+                        }]
+                    }),
+                    "new_invoice" => json!({ "invoice_address": "fib1rebalance01" }),
+                    "cancel_invoice" => {
+                        *cancel_count.lock().unwrap() += 1;
+                        Value::Null
+                    }
+                    _ => json!({}),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }
+        }),
+    );
+
+    let seller_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let seller_addr = seller_listener.local_addr().unwrap();
+    let seller_handle = tokio::spawn(async move {
+        let _ = axum::serve(seller_listener, seller_app).await;
+    });
+
+    let buyer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let buyer_addr = buyer_listener.local_addr().unwrap();
+    let buyer_handle = tokio::spawn(async move {
+        let _ = axum::serve(buyer_listener, buyer_app).await;
+    });
+
+    let cfg = build_test_config(
+        temp.path(),
+        &format!("http://{buyer_addr}"),
+        &format!("http://{seller_addr}"),
+        &format!("http://{seller_addr}"),
+        &[],
+    );
+    let client = FnnRpcClient::from_app_config(&cfg).unwrap();
+
+    // Case 1: payment hits Success right as deadline cancel executes -> returns Ok(()).
+    client.execute_reverse_rebalance(1_000_000).await.unwrap();
+    assert_eq!(*cancel_count.lock().unwrap(), 1);
+
+    // Case 2: payment remains Inflight even after deadline cancel -> returns Err(UpstreamRpc).
+    *cancel_count.lock().unwrap() = 0;
+    *succeed_after_cancel.lock().unwrap() = false;
+    assert!(matches!(
+        client.execute_reverse_rebalance(1_000_000).await,
+        Err(DomainError::UpstreamRpc(_))
+    ));
+    assert_eq!(*cancel_count.lock().unwrap(), 1);
+
+    seller_handle.abort();
+    buyer_handle.abort();
 }

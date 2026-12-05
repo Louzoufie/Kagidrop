@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use ed25519_dalek::SigningKey;
 use tower::ServiceExt;
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::FmtSpan;
 
 use kagidrop_api::adapters::http::build_router;
 use kagidrop_api::adapters::http::error::ApiError;
@@ -771,8 +772,8 @@ fn debug_format_and_log_scrubber_never_expose_secrets() {
     assert!(scrubbed.contains("salt: [REDACTED]"));
     assert!(scrubbed.contains("Authorization: [REDACTED], ok=1"));
 
-    // Escaped quotes inside JSON strings must remain valid JSON and redact escaped JSON fields
-    let json_log = r#"{"msg":"seller_token=foo\"bar","seller_token":"tok_abc","preimage_hex":"cafebabe","X-Seller-Token":"hdr_secret","nested":"{\"seller_token\":\"escapedtok\",\"payment_preimage\":\"escapedk\"}","level":"info"}"#;
+    // Escaped quotes inside JSON strings must remain valid JSON and redact escaped JSON fields (both quoted and unquoted scalars)
+    let json_log = r#"{"msg":"seller_token=foo\"bar","seller_token":"tok_abc","preimage_hex":"cafebabe","X-Seller-Token":"hdr_secret","nested":"{\"seller_token\":\"escapedtok\",\"payment_preimage\":\"escapedk\",\"preimage_k\":123456}","level":"info"}"#;
     let scrubbed_json_str = redact_sensitive_text(json_log);
     let parsed: serde_json::Value =
         serde_json::from_str(&scrubbed_json_str).expect("scrubbed JSON log must remain valid JSON");
@@ -782,6 +783,30 @@ fn debug_format_and_log_scrubber_never_expose_secrets() {
     assert!(!scrubbed_json_str.contains("foo"));
     assert!(!scrubbed_json_str.contains("escapedtok"));
     assert!(!scrubbed_json_str.contains("escapedk"));
+    assert!(!scrubbed_json_str.contains("123456"));
+
+    // Scrub preimage_k, k_aes, %3d-encoded query markers, and S3 presigned x-amz-* params
+    let s3_and_key_log = concat!(
+        "GET https://bucket.r2.cloudflarestorage.com/obj?X-Amz-Signature=sigsecret99&X-Amz-Security-Token=toksec88&X-Amz-Credential=cred77 ",
+        "salt_b64url%3Dsaltenc66&seller_token%3Dtokenc55&preimage_hex%3Dprehex44 ",
+        "preimage_k=rawk33 k_aes: aeshex22"
+    );
+    let scrubbed_s3 = redact_sensitive_text(s3_and_key_log);
+    for secret in [
+        "sigsecret99",
+        "toksec88",
+        "cred77",
+        "saltenc66",
+        "tokenc55",
+        "prehex44",
+        "rawk33",
+        "aeshex22",
+    ] {
+        assert!(
+            !scrubbed_s3.contains(secret),
+            "scrubbed log leaked '{secret}': {scrubbed_s3}"
+        );
+    }
 
     // Verify ScrubbingWriter flushes >16 KiB non-newline writes without unbounded growth
     let sink = SharedBuf::default();
@@ -799,17 +824,40 @@ fn debug_format_and_log_scrubber_never_expose_secrets() {
     }
 }
 
+struct AlwaysEnabledNoopSubscriber;
+
+impl tracing::Subscriber for AlwaysEnabledNoopSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, _event: &tracing::Event<'_>) {}
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
 #[tokio::test]
 async fn tracing_json_layer_scrubs_router_spans_and_api_errors_end_to_end() {
+    static GLOBAL_TRACING_INIT: std::sync::Once = std::sync::Once::new();
+    GLOBAL_TRACING_INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(AlwaysEnabledNoopSubscriber);
+    });
+
     let sink = SharedBuf::default();
     let make_writer = SharedScrubbingMakeWriter(sink.clone());
     let subscriber = tracing_subscriber::fmt()
         .json()
         .with_current_span(false)
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_span_events(FmtSpan::CLOSE)
         .with_writer(make_writer)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
 
     let cfg = Arc::new(AppConfig::from_map(&base_valid_env()).unwrap());
     let app = build_router(cfg);
@@ -824,6 +872,20 @@ async fn tracing_json_layer_scrubs_router_spans_and_api_errors_end_to_end() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let router_logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !router_logged.trim().is_empty(),
+        "TraceLayer must emit JSON span/request logs at DEBUG"
+    );
+    assert!(
+        router_logged.contains("/api/does-not-exist"),
+        "expected scrubbed request URI in router log: {router_logged}"
+    );
+    assert!(
+        router_logged.contains("[REDACTED]"),
+        "expected URI query secrets redacted in router log: {router_logged}"
+    );
 
     let err_resp = ApiError::from(DomainError::UpstreamRpc(
         r#"rpc body: {"seller_token":"secret_json_tok","payment_preimage":"deadbeef_k"}"#.into(),

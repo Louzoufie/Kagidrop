@@ -10,7 +10,7 @@ use tokio::time::MissedTickBehavior;
 use crate::adapters::logging::redact_sensitive_text;
 use crate::domain::error::DomainError;
 use crate::domain::models::{DropId, StorageBackend};
-use crate::domain::ports::{BlobStore, DropRepository, PreimageVault};
+use crate::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 
 pub const DEFAULT_TTL_SWEEP_INTERVAL_SECS: u64 = 3_600;
 
@@ -34,6 +34,7 @@ pub struct TtlSweeper {
     repo: Arc<dyn DropRepository>,
     blob_store: Arc<dyn BlobStore>,
     vault: Option<Arc<dyn PreimageVault>>,
+    fiber_gateway: Option<Arc<dyn FiberGateway>>,
     storage_backend: StorageBackend,
     blob_ttl_secs: u64,
     sweep_interval: Duration,
@@ -55,6 +56,7 @@ impl TtlSweeper {
             repo,
             blob_store,
             vault: None,
+            fiber_gateway: None,
             storage_backend,
             blob_ttl_secs,
             sweep_interval: Duration::from_secs(interval_secs),
@@ -75,6 +77,13 @@ impl TtlSweeper {
         self
     }
 
+    /// Attaches a `FiberGateway` so active `Pending`/`Held` Hold Invoices are cancelled before purge.
+    #[must_use]
+    pub fn with_fiber_gateway(mut self, fiber_gateway: Arc<dyn FiberGateway>) -> Self {
+        self.fiber_gateway = Some(fiber_gateway);
+        self
+    }
+
     /// Overrides the periodic sweep cadence (useful for deterministic worker tests).
     #[must_use]
     pub fn with_sweep_interval(mut self, sweep_interval: Duration) -> Self {
@@ -86,6 +95,24 @@ impl TtlSweeper {
     pub async fn sweep_once(&self, now_unix: i64) -> Result<SweepReport, DomainError> {
         let ttl_secs = i64::try_from(self.blob_ttl_secs).unwrap_or(i64::MAX);
         let cutoff_created_at = now_unix.saturating_sub(ttl_secs);
+
+        if let Some(gateway) = &self.fiber_gateway {
+            let active_drops = self.repo.list_active_drops().await?;
+            for drop_rec in active_drops
+                .into_iter()
+                .filter(|d| d.created_at <= cutoff_created_at)
+            {
+                if let Err(err) = gateway.seller_cancel_invoice(&drop_rec.payment_hash).await {
+                    let scrubbed = redact_sensitive_text(&err.to_string());
+                    tracing::warn!(
+                        drop_id = %drop_rec.drop_id,
+                        error = %scrubbed,
+                        "ttl_sweeper best-effort cancel_invoice failed before purge"
+                    );
+                }
+            }
+        }
+
         let purged_drop_ids = self.repo.purge_expired_drops(cutoff_created_at).await?;
 
         let mut blobs_deleted = 0usize;

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   cancelAtomicDrop,
   createAtomicDrop,
+  fetchDropStatus,
   fetchPublicConfig,
   reissueAtomicDrop,
   SellerApiError,
@@ -40,6 +41,23 @@ test("fetchPublicConfig requests /api/config with cache no-store and validates p
         new Response(JSON.stringify({ max_upload_bytes: 0 }), { status: 200 })
       ),
     (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_CONFIG"
+  );
+
+  assert.equal(
+    (await assert.rejects(() =>
+      fetchPublicConfig(async () =>
+        new Response(
+          JSON.stringify({
+            max_upload_bytes: 52_428_800.5,
+            rebalancer_mode: "auto",
+            can_reissue_enabled: false,
+            network_currency: "Fibt",
+          }),
+          { status: 200 }
+        )
+      )
+    )) ?? undefined,
+    undefined
   );
 
   await assert.rejects(
@@ -310,5 +328,136 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
       }),
     (err: unknown) =>
       err instanceof SellerApiError && err.status === 501 && err.code === "NOT_IMPLEMENTED"
+  );
+});
+
+test("api-client validates cleanName override, JSON 413 messages, malformed responses, and fetchDropStatus", async () => {
+  const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "raw..weird.png", {
+    type: "image/png",
+  });
+
+  let capturedForm: FormData | undefined;
+  let receivedSignal: AbortSignal | undefined;
+  await createAtomicDrop({
+    file,
+    cleanName: "clean-hero.png",
+    netUdtBase: 150_000_000n,
+    fetchImpl: async (_url, init) => {
+      capturedForm = init?.body as FormData;
+      receivedSignal = init?.signal ?? undefined;
+      return new Response(
+        JSON.stringify({
+          drop_id: "kd_01JE0ABC1234567890XYZ123",
+          hold_invoice: "fib1example",
+          seller_token: "token123",
+          salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAA",
+          expires_at: 1_800_000_000,
+          manifest: {
+            drop_id: "kd_01JE0ABC1234567890XYZ123",
+            filename: "clean-hero.png",
+          },
+        }),
+        { status: 201 }
+      );
+    },
+  });
+  assert.equal((capturedForm?.get("file") as File | null)?.name, "clean-hero.png");
+  assert.ok(receivedSignal instanceof AbortSignal);
+
+  // JSON 413 from backend preserves backend error.message
+  await assert.rejects(
+    () =>
+      createAtomicDrop({
+        file,
+        netUdtBase: 150_000_000n,
+        maxUploadBytes: 52_428_800,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "PAYLOAD_TOO_LARGE",
+                message: "Uploaded file exceeds server 250 MB cap",
+              },
+            }),
+            { status: 413 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError &&
+      err.status === 413 &&
+      err.message === "Uploaded file exceeds server 250 MB cap"
+  );
+
+  // Malformed 201 (bad salt_b64url) throws INVALID_RESPONSE
+  await assert.rejects(
+    () =>
+      createAtomicDrop({
+        file,
+        netUdtBase: 150_000_000n,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              drop_id: "kd_01JE0ABC1234567890XYZ123",
+              hold_invoice: "fib1example",
+              seller_token: "token123",
+              salt_b64url: "short-salt",
+              expires_at: 1_800_000_000,
+              manifest: { drop_id: "kd_01JE0ABC1234567890XYZ123", filename: "clean-hero.png" },
+            }),
+            { status: 201 }
+          ),
+      }),
+    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+  );
+
+  // Malformed /cancel & /reissue payloads throw INVALID_RESPONSE
+  await assert.rejects(
+    () =>
+      cancelAtomicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        sellerToken: "tok_abc",
+        fetchImpl: async () => new Response(JSON.stringify({ status: "Bogus" }), { status: 200 }),
+      }),
+    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+  );
+  await assert.rejects(
+    () =>
+      reissueAtomicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        sellerToken: "tok_abc",
+        fetchImpl: async () => new Response(JSON.stringify({ hold_invoice: "" }), { status: 200 }),
+      }),
+    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+  );
+
+  // fetchDropStatus validates status and propagates 404
+  const st = await fetchDropStatus({
+    dropId: "kd_01JE0ABC1234567890XYZ123",
+    fetchImpl: async (url) => {
+      assert.equal(url, "/api/drops/kd_01JE0ABC1234567890XYZ123/status");
+      return new Response(JSON.stringify({ status: "Held" }), { status: 200 });
+    },
+  });
+  assert.equal(st.status, "Held");
+
+  await assert.rejects(
+    () =>
+      fetchDropStatus({
+        dropId: "kd_missing",
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: { code: "NOT_FOUND", message: "Drop not found" } }), {
+            status: 404,
+          }),
+      }),
+    (err: unknown) => err instanceof SellerApiError && err.status === 404 && err.code === "NOT_FOUND"
+  );
+
+  await assert.rejects(
+    () =>
+      fetchDropStatus({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () => new Response(JSON.stringify({ status: "BadState" }), { status: 200 }),
+      }),
+    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
   );
 });

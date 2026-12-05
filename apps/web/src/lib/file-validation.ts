@@ -84,6 +84,8 @@ export function validateFilename(rawName: string): string | null {
   }
   if (
     trimmed === "." ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith(".") ||
     trimmed.includes("..") ||
     trimmed.includes("/") ||
     trimmed.includes("\\")

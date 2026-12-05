@@ -527,6 +527,33 @@ fn anti_bomb_zip_validates_bounds_headers_overlap_symlinks_and_rejects_bombs() {
         Err(DomainError::AntiBombRejected(_))
     ));
 
+    // Non-empty directory record ('dir/' claiming payload) rejected
+    let mut dirty_dir_zip = build_zip(&[("dir/placeholder.txt", b"payload", CompressionMethod::Stored)]);
+    if let Some(local_pos) = dirty_dir_zip.windows(19).position(|w| w == b"dir/placeholder.txt") {
+        dirty_dir_zip[local_pos..local_pos + 19].copy_from_slice(b"dir/\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    }
+    // Use zip::ZipWriter raw directory name with non-zero uncompressed size in headers:
+    let mut non_empty_dir_zip = build_zip(&[("dir/", b"", CompressionMethod::Stored)]);
+    for sig in [b"PK\x03\x04", b"PK\x01\x02"] {
+        if let Some(pos) = non_empty_dir_zip.windows(4).position(|w| w == sig) {
+            let size_offset = if sig == b"PK\x03\x04" { pos + 22 } else { pos + 24 };
+            non_empty_dir_zip[size_offset..size_offset + 4].copy_from_slice(&5u32.to_le_bytes());
+        }
+    }
+    assert!(matches!(
+        inspect_zip_streaming(&non_empty_dir_zip),
+        Err(DomainError::AntiBombRejected(_))
+    ));
+
+    // Control and Unicode bidi characters in ZIP entry names rejected
+    for bad_entry in ["ctrl\x07.txt", "bidi\u{202E}txt.exe"] {
+        let bad_char_zip = build_zip(&[(bad_entry, b"x", CompressionMethod::Stored)]);
+        assert!(
+            matches!(inspect_zip_streaming(&bad_char_zip), Err(DomainError::AntiBombRejected(_))),
+            "expected ZIP entry '{bad_entry}' to be rejected"
+        );
+    }
+
     // Spoofed local & central header uncompressed size claiming 10 bytes for a 10 KB stream
     let payload = vec![b'A'; 10_000];
     let mut spoof_zip = build_zip(&[("spoof.txt", &payload, CompressionMethod::Deflated)]);
@@ -879,6 +906,11 @@ fn end_to_end_attest_and_encrypt_jcs_vector_and_validation_guards() {
         "bad\0.png",
         "line\nbreak.png",
         "bidi\u{202E}png.exe",
+        ".png",
+        "file.png.",
+        "payload.html",
+        "drop.exe",
+        "photo.jpg",
         long_name.as_str(),
     ] {
         let res = attest_and_encrypt(
@@ -896,6 +928,20 @@ fn end_to_end_attest_and_encrypt_jcs_vector_and_validation_guards() {
             "expected filename '{bad_filename}' to be rejected"
         );
     }
+
+    // Extensionless fallback name ("deliverable") remains accepted for valid sniffed bytes
+    let extensionless = attest_and_encrypt(
+        AttestInput {
+            drop_id: DropId::new(),
+            filename: "deliverable".to_string(),
+            plaintext_buf: Zeroizing::new(encode_png(4, 4, [1, 2, 3, 255])),
+            net_udt_base: MIN_NET_UDT_BASE,
+            expiry_unix: expiry,
+        },
+        &key,
+    )
+    .unwrap();
+    assert_eq!(extensionless.manifest.filename, "deliverable");
 
     for bad_expiry in [0, -100, 9_007_199_254_740_992] {
         let res = attest_and_encrypt(

@@ -85,6 +85,7 @@ async fn main() -> ExitCode {
         config.blob_ttl_secs,
     )
     .with_vault(Arc::clone(&preimage_vault))
+    .with_fiber_gateway(Arc::clone(&fiber_gateway))
     .spawn(shutdown_rx);
 
     let bind_addr = config.bind_addr.clone();

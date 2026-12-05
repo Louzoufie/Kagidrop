@@ -15,6 +15,7 @@ const VALID_DROP_STATUSES = new Set<DropStatus>([
   "Expired",
 ]);
 const UNSIGNED_DIGITS_RE = /^\d+$/;
+const SALT_B64URL_RE = /^[A-Za-z0-9_-]{22}$/;
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -63,11 +64,12 @@ function isValidSellerDropSessionRecord(
   const rec = value as Partial<SellerDropSessionRecord>;
   return (
     typeof rec.drop_id === "string" &&
-    rec.drop_id.length > 0 &&
+    rec.drop_id.trim().length > 0 &&
     typeof rec.hold_invoice === "string" &&
+    rec.hold_invoice.trim().length > 0 &&
     typeof rec.seller_token === "string" &&
     typeof rec.salt_b64url === "string" &&
-    rec.salt_b64url.length > 0 &&
+    SALT_B64URL_RE.test(rec.salt_b64url) &&
     typeof rec.expires_at === "number" &&
     Number.isFinite(rec.expires_at) &&
     isValidDropStatus(rec.status) &&
@@ -78,7 +80,8 @@ function isValidSellerDropSessionRecord(
     typeof rec.buyer_total_base === "string" &&
     UNSIGNED_DIGITS_RE.test(rec.buyer_total_base) &&
     Boolean(rec.manifest) &&
-    typeof rec.manifest?.filename === "string"
+    typeof rec.manifest?.filename === "string" &&
+    rec.manifest.filename.trim().length > 0
   );
 }
 

@@ -11,9 +11,6 @@ export function BlenderHeroSlot() {
       className="flex flex-col gap-3 rounded-[12px] border border-border-hairline bg-bg-surface p-4"
     >
       <div className="relative flex h-[184px] items-center justify-center overflow-hidden rounded-[8px] border border-border-hairline bg-bg-canvas">
-        <span className="absolute top-3 right-3 z-10 rounded-[4px] border border-border-hairline bg-bg-raised px-2 py-1 font-mono text-[12px] text-text-muted">
-          Hardware preview
-        </span>
         <picture className="h-full w-full">
           <source
             media="(prefers-reduced-motion: reduce)"
@@ -30,10 +27,9 @@ export function BlenderHeroSlot() {
           />
         </picture>
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-text-secondary">
-        <span>Machined Key-Capsule escrow hardware</span>
-        <span className="font-mono text-text-muted">Zero 3D GPU overhead</span>
-      </div>
+      <p className="text-[12px] text-text-secondary">
+        Machined Key-Capsule escrow hardware
+      </p>
     </section>
   );
 }
