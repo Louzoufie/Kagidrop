@@ -22,13 +22,13 @@ kagidrop/
 
 - **Backend (`apps/api`):** Rust (`Axum 0.8.9`, `Tokio 1.54.1`, `SQLx 0.9.1` SQLite WAL, `reqwest 0.13.5`, `sha2 0.11.3`, `hkdf 0.13.0`, `aes-gcm 0.11.1`, `ed25519-dalek 3.0.0`, `serde_jcs 0.2.0`, `image 0.25.10`, `zip 9.0.5`, `zeroize 1.9.2`, `subtle 2.6.1`, `ulid 3.0.0`, `aws-sdk-s3 1.161.0`)
 - **Frontend (`apps/web`):** Next.js `16.4.6`, React `19.3.1`, TypeScript `7.0.2` (`moduleResolution: "bundler"`), Tailwind CSS `4.3.5`, `motion 14.14.0`, `lucide-react 1.84.0`, `@noble/ed25519 3.2.0`, `@noble/hashes 2.4.0`, `canonicalize 5.1.0`, `qrcode.react 4.2.0`
-- **Fiber Network:** `nervos/fiber:0.10.1` (`sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab`) via active `AD-2` Compose fallback (`infra/docker-compose.fiber.yml`; `@truthixify/fiber-forge@0.4.1` currently pins `nervos/fiber:0.9.0-rc7`)
+- **Fiber Network:** **`nervos/fiber:0.11.0-rc1`** hackathon target (Channel V2-only + Hosted LSP track; `infra/docker-compose.fiber.yml` and `.env.example` currently retain the locally verified `0.10.1` `sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab` digest until live VPS image pull & RPC gate verification bump the pin; `@truthixify/fiber-forge@0.4.1` currently pins `nervos/fiber:0.9.0-rc7`)
 
 ## Live vs. Devnet Matrix (MVP)
 
 | Component | Status | Notes |
 | --- | --- | --- |
-| Fiber Payment Network (`Buyer -> KagiDrop_LSP -> Seller`) | **Live RPC** | 3 `nervos/fiber:0.10.1` (`fnn`) nodes, UDT Hold Invoices (`new_invoice` with `final_expiry_delta: "0x36ee800"`, `settle_invoice`, `cancel_invoice`), `15,000 ppm` proportional LSP fee (`update_channel` omits `tlc_fee_flat`) |
+| Fiber Payment Network (`Buyer -> KagiDrop_LSP -> Seller`) | **Live RPC** | 3 `fnn` nodes (`nervos/fiber:0.11.0-rc1` target; local Compose baseline `0.10.1` pending VPS pull), UDT Hold Invoices (`new_invoice` with `final_expiry_delta: "0x36ee800"`, `settle_invoice`, `cancel_invoice`), `15,000 ppm` proportional LSP fee (`update_channel` omits `tlc_fee_flat`) |
 | Attestation & Encryption | **Live Crypto** | Zero-Retention RAM worker (`Zeroizing<Vec<u8>>`), Ed25519 JCS manifest, browser WebCrypto (`HKDF` + `AES-256-GCM` + `SHA-256`), `#s` kept in URL fragment |
 | Settlement Chain & Faucet | **Fiber Forge Devnet** | Underlying `ckb-devnet` ledger and test UDT liquidity (`Fibt` currency enforced at startup) |
 | Buyer Payment Trigger | **Demo-Assisted** | 1-click Demo Buyer Wallet invoice payment (`send_payment` with `max_fee_rate: "0x10"` on hosted `Buyer fnn`) |

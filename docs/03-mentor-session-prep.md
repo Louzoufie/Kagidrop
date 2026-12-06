@@ -1,7 +1,7 @@
 # KagiDrop — Mentor Session Playbook (Nov 30 – Dec 4)
 
-> **Target Mentors**: **MDI Ventures** (Telkom Indonesia), **BRI Ventures** (Bank Rakyat Indonesia), **Nervos Community Catalyst (NCC)** & **BlockDev**  
-> **Session Objectives**: Validate SEA/Indonesian regulatory boundaries before coding, stress-test LSP monetization, confirm Fiber `fnn` technical assumptions, and align demo UX with jury expectations.
+> **Target Mentors**: **Alvin Evander (MDI Ventures)**, **BRI Ventures** (Bank Rakyat Indonesia), **JJy (CKB Dev — Fiber & Hosted LSP)**, **Retric (DevRel — CKB / CCC)** & **Nervos Community Catalyst (NCC)**  
+> **Session Objectives**: Validate SEA/Indonesian regulatory boundaries before mainnet, align investor readiness (market sizing, CAC/retention, moat, funding), confirm Fiber `v0.11.0-rc1` & Hosted LSP technical assumptions, and align demo UX with jury expectations.
 
 ---
 
@@ -27,7 +27,7 @@
 
 ---
 
-## 2. Eight High-Impact Mentor Questions
+## 2. Nine High-Impact Mentor Questions
 
 ### A. For BRI Ventures (Banking, Compliance & Cross-Border FX)
 
@@ -53,19 +53,23 @@
    - *Question*: "For Indonesian studios billing $300–$1,500 per project, is a **1%–1.5% pay-as-you-go transaction fee** with **$0 fixed monthly cost** far stronger for initial adoption than pushing a **$19/month Studio subscription** early?"
    - *Decision unlocked*: Tunes pricing hierarchy on landing page and pitch deck.
 
-### C. For NCC & BlockDev (Fiber Protocol & Hackathon Jury Standards)
+6. **Investor Readiness, Solo-Founder Risk & Pre-Seed Milestones (Alvin Evander — MDI Ventures)**
+   - *Question*: "For a solo technical founder shipping non-custodial cross-border export tooling on Fiber, what post-hackathon traction metrics (active SEA export studios, repeat drop retention, or blended CAC) and key initial hires make the project genuinely investable at Pre-Seed?"
+   - *Decision unlocked*: Focuses 90-day post-hackathon KPIs (`SM-5`) and Stage 1 Grant → Stage 2 Pre-Seed roadmap in `01-product-brief-gtm.md`.
 
-6. **LSP Route Hints & `tlc_fee_proportional_millionths` Economics**
-   - *Question*: "On public Fiber gossip, a `15,000 ppm` (1.5%) routing fee could be routed around or hit wallet `max_fee_amount` defaults. Does `fnn` currently support reliable **private-channel Route Hints** in `new_invoice` so KagiDrop can operate as an inbound-liquidity LSP for sellers?"
-   - *Decision unlocked*: Validates whether LSP fee alone works in production or must be paired with an attestation micro-fee.
+### C. For JJy, Retric & NCC (Fiber `v0.11.0-rc1`, Hosted LSP & CKB DevRel)
 
-7. **Hosted `Fiber Forge` 3-Node Demo vs. Public Testnet Expectations**
-   - *Question*: "To guarantee zero faucet failures and sub-second UX for all judges, we plan to host a live **3-node `Fiber Forge` UDT topology** on our VPS with a 1-click demo Buyer button, alongside full transparency in Deliverable #6. Will the technical jury view a live hosted `Fiber Forge` trio favorably compared to relying on public testnet liquidity?"
-   - *Decision unlocked*: De-risks Deliverable #4 & #6 architecture before Day 1.
+7. **Hosted LSP + Hold Invoices (`nervos/fiber:0.11.0-rc1`) & Private Route Hints**
+   - *Question*: "On **`nervos/fiber:0.11.0-rc1`**, how does the **Hosted LSP** pattern interact with **Hold Invoices** (`new_invoice` with `payment_hash` only + `settle_invoice`), and does `new_invoice` support reliable **private-channel Route Hints** so KagiDrop LSP can supply inbound UDT liquidity without a `15,000 ppm` fee being routed around?"
+   - *Decision unlocked*: Confirms Mode A / Hosted LSP upgrade path from `0.10.1` and validates LSP fee sustainability.
 
-8. **Cross-Chain Hub (CCH) Readiness for V2 GTM**
-   - *Question*: "Our Phase 2 GTM relies on **Fiber CCH** so buyers can pay from standard Bitcoin Lightning wallets while sellers receive UDT on Fiber. What is the realistic timeline and maturity of CCH on Fiber mainnet/testnet today?"
-   - *Decision unlocked*: Calibrates credible Phase 2 timeline claims in our Roadmap (Deliverable #7).
+8. **Expired `payment_hash` Reissue & Canonical `ckb-devnet` xUDT Minting**
+   - *Question*: "In `v0.11.0-rc1`, does `new_invoice` permit reissuing a fresh Hold Invoice on a previously expired `payment_hash`, and what is the cleanest `@ckb-ccc/core` workflow on `ckb-devnet` to mint test `xUDT` tokens for Fiber channels?"
+   - *Decision unlocked*: Resolves `SPEC.md` `Q1` (`ENABLE_HOLD_INVOICE_REISSUE`) and `epic-1-retro-item-5` live Docker/VPS devnet minting.
+
+9. **Hosted `Fiber Forge` 3-Node Demo & Cross-Chain Hub (CCH) Readiness**
+   - *Question*: "To guarantee zero faucet failures and sub-second UX for all judges, we host a live 3-node Fiber UDT topology with a 1-click demo Buyer button alongside full transparency in Deliverable #6, and plan **Fiber CCH** in Phase 2 so Bitcoin Lightning wallets can pay Fiber UDT invoices. How does the jury view hosted devnet trios, and what is the realistic CCH timeline on mainnet/testnet?"
+   - *Decision unlocked*: De-risks Deliverable #4/#6 architecture and calibrates Phase 2 GTM claims.
 
 ---
 
@@ -79,6 +83,9 @@
 | **"A 1.5% routing fee gets bypassed on Lightning/Fiber!"** | "Agreed—on public gossip alone, it would be bypassed. KagiDrop acts as the seller's **LSP** providing scarce inbound UDT liquidity over private channels with invoice Route Hints, bundled with optional Zero-Retention attestation and R2 CDN delivery." |
 | **"Isn't stablecoin payment illegal in Indonesia?"** | "Domestically in IDR, yes—Bank Indonesia forbids crypto for local retail payments. KagiDrop is non-custodial escrow software strictly targeting **cross-border digital exports** to foreign clients, with sellers liquidating proceeds to IDR via OJK-licensed domestic exchanges." |
 | **"Can a solo founder really ship Rust + Fiber + Next.js in 14 days?"** | "Yes, because we cut every non-essential surface: only HD watermarked images + ZIP trees (no heavy PDF rendering, no OAuth/user accounts, no ZK in MVP) and `Fiber Forge` gives us a reproducible 3-node UDT environment in under 60 seconds." |
+| **"What are your tokenomics / why is there no KagiDrop token?"** | "We deliberately avoid an extraneous token: KagiDrop captures real-yield revenue in **stablecoin xUDT** (`1%–1.5%` LSP + attestation fees) and **`$19/mo` Pro SaaS**, while driving organic demand for Fiber xUDT channel liquidity and CKB L1 cell capacity / V2 CKB-VM ZK verification." |
+| **"What is your moat if someone clones the upload UI?"** | "The UI is the surface; the moat is the **funded Hosted LSP UDT liquidity + automated rebalancing**, the **viral buyer-side delivery footer**, **OJK/BI-compliant SEA export workflow & tax receipts**, and **V2 Fiber CCH** bridging Bitcoin Lightning buyers into Fiber UDT." |
+| **"Is this a one-shot utility or is there real retention and low CAC?"** | "Export studios deliver **3–8 paid milestones per month**, making repeat drop fees and `$19/mo` Pro sticky, while every `/d/[id]` buyer page acts as a zero-CAC acquisition funnel converting paying clients and peer agencies at peak delight." |
 
 ---
 
@@ -87,6 +94,6 @@
 | Date | Mentor / Org | Key Feedback Received | Spec / GTM Adjustment | Status |
 | :--- | :--- | :--- | :--- | :---: |
 | | BRI Ventures | | | ☐ |
-| | MDI Ventures | | | ☐ |
-| | NCC / BlockDev | | | ☐ |
+| | Alvin Evander (MDI Ventures) | | | ☐ |
+| | JJy / Retric (CKB Dev & DevRel) | | | ☐ |
 | | UX / PMF Clinic | | | ☐ |

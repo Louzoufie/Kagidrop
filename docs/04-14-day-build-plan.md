@@ -54,7 +54,7 @@
 | **0:20–0:50** | **Seller Drop & Attestation** | Drag-and-drop HD brand asset / ZIP → set 150 UDT → click Create → show manifest hashes & `#s` link | "Our Zero-Retention Rust worker builds a verifiable watermarked preview in RAM, binds `SHA256(K)` to a Fiber Hold Invoice, and wipes memory." |
 | **0:50–1:40** | **Atomic Payment & Instant Decrypt** | Buyer opens link → inspects preview → clicks **Pay 150 UDT** → live HTLC stepper (`Locked` → `Settled` in <1s) → instant decrypted HD download + `SHA-256` match | "Payment and key release are one atomic HTLC step. WebCrypto decrypts 100% locally in the browser—our server never sees the `#s` salt." |
 | **1:40–2:05** | **Routing Fees & Cancel Proof** | Dashboard showing real `1.5%` LSP fee earned on `KagiDrop_LSP` + 10-sec clip of `cancel_invoice` auto-refund | "KagiDrop earns non-custodial LSP routing fees without custody, and buyers are automatically refunded if a drop expires." |
-| **2:05–2:35** | **Transparency & Vision** | Clean summary slide: 3-node `Fiber Forge` live breakdown + Business Model + V2 ZK RISC-V / CCH Lightning | "Everything you saw ran on 3 real `fnn` nodes with UDT channels on Fiber Forge devnet. Next: BTC Lightning via CCH and CKB-VM ZK proofs." |
+| **2:05–2:35** | **Transparency & Vision** | Clean summary slide: 3-node Fiber live breakdown + Real-Yield Business Model + V2 Hosted LSP / ZK RISC-V / CCH | "Everything you saw ran on 3 real `fnn` nodes with UDT channels on devnet—sustainable real-yield fees with no extraneous token. Next: Mode A Hosted LSP (`v0.11+`), BTC Lightning via CCH, and CKB-VM ZK proofs." |
 
 ---
 
@@ -72,20 +72,20 @@ If behind schedule at **Day 8 (Dec 11)** or **Day 10 (Dec 13)**, cut in this exa
 
 ### 8 Mandatory CKBoost Deliverables
 - [ ] **1. Project Summary** (adapted from `docs/01-product-brief-gtm.md`)
-- [ ] **2. Target Audience, Market Research, PMF & User Acquisition Plan**
-- [ ] **3. Team Information** (Solo builder profile & links)
+- [ ] **2. Target Audience, Market Research, PMF & User Acquisition Plan** (includes TAM/SAM/SOM, CAC/LTV/retention, 4-layer moat, no-token real-yield tokenomics, solo-founder funding path & Build–Measure–Learn)
+- [ ] **3. Team Information** (Solo builder profile, founder–market fit, initial SEA BD & Protocol hires)
 - [ ] **4. Hosted Product Interface** (Public HTTPS URL tested before submission)
 - [ ] **5. Video Demonstration** (2–3 min max, clear audio + captions)
-- [ ] **6. Technical Breakdown of Fiber Network Usage** (Explicit Live vs. Devnet/Demo table)
-- [ ] **7. Future Roadmap & Go-To-Market** (CCH, ZK RISC-V/CKB-VM, SEA compliance path)
+- [ ] **6. Technical Breakdown of Fiber Network Usage** (Explicit Live vs. Devnet/Demo table, `v0.11.0-rc1` target vs. local baseline)
+- [ ] **7. Future Roadmap & Go-To-Market** (Hosted LSP Mode A alignment on `v0.11.0-rc1+`, CCH, ZK RISC-V/CKB-VM, SEA compliance & Grant → Pre-Seed path)
 - [ ] **8. AI Tooling Allowance Claim** (Receipts/invoices up to $20 from Dec 4–18)
 
 ### 8 Jury Evaluation Criteria Self-Audit
 - [ ] **Functional completeness**: Upload → preview → Hold Invoice → settle/cancel → client decrypt all work end-to-end.
-- [ ] **User flow & UX**: Judge can complete a full atomic trade in **< 45 seconds** with 1-click demo wallet.
-- [ ] **Relevance to Fiber & CKB**: Uses Hold Invoices (`sha256`), UDT channels, multi-hop LSP routing fees, and CKB-VM ZK roadmap.
+- [ ] **User flow & UX**: Judge can complete a full atomic trade in **< 45 seconds** (`SM-1`) with 1-click demo wallet.
+- [ ] **Relevance to Fiber & CKB**: Uses Hold Invoices (`sha256`), UDT channels, multi-hop LSP routing fees, Hosted LSP (`v0.11.0-rc1` track), and CKB-VM ZK roadmap.
 - [ ] **Technical soundness**: `#s` URL-fragment defense, `zeroize` RAM worker, signed manifest, real `fnn` RPCs.
 - [ ] **User friendliness**: Clean WeTransfer-grade interface hiding hex complexity behind a live HTLC progress bar.
-- [ ] **Market viability**: Addresses SEA cross-border exports respectfully under OJK/BI rules; clear LSP + Pro + API revenue.
-- [ ] **Documentation quality**: Architecture diagram, exact RPC payloads, reproducible `fiber-forge` setup.
-- [ ] **Potential for further development**: Clear path to BTC Lightning CCH + client-side RISC-V ZK proofs on CKB-VM.
+- [ ] **Market viability**: Quantified TAM/SAM/SOM, `< $15` CAC & `> 4x–15x` LTV/CAC, 4-layer moat, no-token real-yield economics, OJK/BI-compliant SEA cross-border exports, and measured Build–Measure–Learn metrics (`SM-1`..`SM-4`).
+- [ ] **Documentation quality**: Architecture diagram, exact RPC payloads, reproducible `fiber-forge` / Compose setup.
+- [ ] **Potential for further development**: Clear path to Mode A Hosted LSP (`v0.11+`), BTC Lightning CCH, client-side RISC-V ZK proofs on CKB-VM, and Grant → Pre-Seed milestones.

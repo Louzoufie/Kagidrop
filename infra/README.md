@@ -10,9 +10,12 @@ Container orchestration, systemd units, reverse proxy, and Fiber Forge verificat
 - `scripts/day1-rpc-gate.test.mjs` — Zero-dependency `node --test` suite validating all 8 checks, bootstrapper RPCs, and static infra configs locally against a deterministic localhost HTTP mock trio
 - `Caddyfile` & `docker-compose.yml` — Production VPS reverse proxy and service envelope (Story 5.4)
 
-## AD-2 Fallback Trigger (`nervos/fiber:0.10.1` Parity)
+## AD-2 Fallback Trigger (`nervos/fiber:0.10.1` Baseline -> `v0.11.0-rc1` Upgrade Track)
 
-`@truthixify/fiber-forge@0.4.1` validates `infra/fiber-forge.yaml`, but pins `nervos/fiber:0.9.0-rc7`. Because KagiDrop requires uniform `nervos/fiber:0.10.1` Channel V2 semantics across all three nodes, `infra/systemd/fiber-forge.service` activates the `AD-2` fallback (`infra/docker-compose.fiber.yml`).
+`@truthixify/fiber-forge@0.4.1` validates `infra/fiber-forge.yaml`, but pins `nervos/fiber:0.9.0-rc7`. Because KagiDrop requires uniform Channel V2 semantics across all three nodes, `infra/systemd/fiber-forge.service` activates the `AD-2` fallback (`infra/docker-compose.fiber.yml`).
+
+- **Current local baseline:** `docker-compose.fiber.yml`, `.env.example`, and `day1-rpc-gate.mjs` currently pin `nervos/fiber:0.10.1` (`sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab`) for deterministic mock tests.
+- **`v0.11.0-rc1` Upgrade Track (Hackathon Organizer Recommendation):** On the live Linux/Docker VPS provisioning run (`epic-1-retro-item-5`), bump `.env.example`, `infra/docker-compose.fiber.yml`, and `infra/scripts/day1-rpc-gate.mjs` (`EXPECTED_FIBER_VERSION` + `EXPECTED_FIBER_IMAGE_DIGEST`) together to the verified **`nervos/fiber:0.11.0-rc1`** digest (Channel V2-only + Hosted LSP hardening) and confirm `day1-rpc-gate.sh` + Hosted LSP / `@ckb-ccc/core` `xUDT` minting end-to-end.
 
 ### Verified `nervos/fiber:0.10.1` RPC Wire Alignment
 

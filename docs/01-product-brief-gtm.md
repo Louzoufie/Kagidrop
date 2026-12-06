@@ -40,7 +40,7 @@ Instead of trusting centralized platforms that extract **10%–20%** in fees and
 
 ### 3.2 MVP vs. V2 Scope Boundary (14-Day Solo Discipline)
 - **MVP (Dec 4–18)**: HD watermarked images + ZIP archive trees; Fiber Hold Invoices (`sha256`); 3-node `Fiber Forge` hosted topology (`Buyer -> KagiDrop LSP -> Seller`); instant WebCrypto browser decryption; `cancel_invoice` / expiry auto-refund; simple routing-fee & drop status dashboard.
-- **V2 Roadmap (Post-Hackathon)**: PDF first-page previews & CSV/JSON dataset schema previews; Fiber **Cross-Chain Hub (CCH)** for Bitcoin Lightning payers; client-side **RISC-V / SP1 ZK proof** verified on **CKB-VM** (removing even the RAM attestation worker); custom domains; B2B SDK; OJK-licensed fiat off-ramp integrations.
+- **V2 Roadmap (Post-Hackathon)**: PDF first-page previews & CSV/JSON dataset schema previews; Fiber **Cross-Chain Hub (CCH)** for Bitcoin Lightning payers; **Mode A** self-sovereign settlement aligned with Fiber's **Hosted LSP** architecture (`v0.11.0-rc1` track), where sellers retain signing keys and fund control while KagiDrop LSP manages connectivity, inbound UDT liquidity, and route hints; client-side **RISC-V / SP1 ZK proof** verified on **CKB-VM** (removing even the RAM attestation worker); custom domains; B2B SDK; OJK-licensed fiat off-ramp integrations.
 
 ---
 
@@ -54,7 +54,15 @@ Instead of trusting centralized platforms that extract **10%–20%** in fees and
    - *Persona*: Photographers, UI kit makers, audio/SFX producers, security auditors, and AI fine-tuning dataset/LoRA creators selling direct over X, Discord, and Telegram.
    - *Need*: Zero-signup checkout link with verifiable proof-of-contents before payment.
 
-### 4.2 Indonesian Regulatory Positioning (Critical for BRI Ventures & MDI Ventures)
+### 4.2 Market Sizing (TAM / SAM / SOM)
+
+| Tier | Scope & Methodology | Estimated Scale |
+| :--- | :--- | :--- |
+| **TAM** *(Global Freelance & Digital Delivery)* | Direct global freelance platform revenue (**$6.4B–$7.2B** in 2025, projected **$7.3B–$8.9B** in 2026 at **~15%–19% CAGR**) within the broader multi-hundred-billion digital creator & freelance economy. **Southeast Asia's** digital economy surpassed **$300B** in 2025 (*Google / Temasek / Bain e-Conomy SEA*; Indonesia **~$90B+**), with **APAC** the fastest-growing freelance platform region (**~18% CAGR**). | **$7.3B–$8.9B** platform revenue (2026E) / **$300B+** SEA digital economy |
+| **SAM** *(Bottom-Up Cross-Border Digital Deliverable Exports)* | ~**250,000** active cross-border creative/dev micro-studios & indie digital sellers (SEA export hubs + global Web3/indie creators) delivering **$12,000–$25,000/yr** in direct off-platform milestones (`$150–$2,500` per drop). | **$3.0B–$6.0B** annual GMV (**$30M–$90M/yr** fee pool at `1.0%–1.5%`) |
+| **SOM** *(12–24 Month Obtainable Wedge)* | Year-1 target (`M12`) of **1,800 active sellers** + **10 B2B API partners** scaling post-CCH in Year 2. | **$10.2M** annualized GMV (`$850k/mo`) / **~$168k ARR** (`~$14k MRR`) at M12 |
+
+### 4.3 Indonesian Regulatory Positioning (Critical for BRI Ventures & MDI Ventures)
 Indonesia represents a massive freelance export hub, but operates under strict dual financial regulation that KagiDrop respects by design:
 - **OJK Oversight (*POJK No. 27/2024*)**: Crypto oversight transitioned from Bappebti to the Financial Services Authority (**OJK**), classifying crypto assets as regulated *Digital Financial Assets*.
 - **Bank Indonesia (BI) Currency Law**: Bank Indonesia strictly **prohibits using crypto or stablecoins (USDT/USDC) for domestic Indonesian payments**; the Indonesian Rupiah (IDR) is the sole legal tender within Indonesia.
@@ -63,7 +71,7 @@ Indonesia represents a massive freelance export hub, but operates under strict d
   - Target positioning in Indonesia is strictly **B2B/freelance cross-border digital exports** (Indonesian creative/dev studios billing overseas buyers in US/EU/JP).
   - Local IDR conversion happens strictly off-platform via **OJK-licensed Indonesian exchanges** (e.g., Indodax, Tokocrypto, Pintu) or future licensed off-ramp API partners—never as domestic retail crypto checkout.
 
-### 4.3 Realistic 3-Phase Go-To-Market Adoption Wedge (Solving Cold-Start Liquidity)
+### 4.4 Realistic 3-Phase Go-To-Market Adoption Wedge (Solving Cold-Start Liquidity)
 A common trap for Layer-2 startups is assuming mainstream freelancers already run payment-channel nodes. KagiDrop solves the chicken-and-egg problem in three pragmatic stages:
 1. **Phase 1 — Crypto-Native Creative & Dev Beachhead (Months 1–3)**: Target freelancers, Web3 UI designers, smart-contract/security auditors, and AI asset creators who already accept crypto/Lightning on Discord/Telegram and suffer directly from escrow scams.
 2. **Phase 2 — Cross-Chain Demand Multiplier via Fiber CCH (Months 3–6)**: Integrate **Fiber Cross-Chain Hub (CCH)** so **buyers pay from any existing Bitcoin Lightning wallet** (Phoenix, Alby, Strike, Wallet of Satoshi) while **sellers settle in stablecoin UDT on Fiber**—expanding addressable buyer wallets by 100x without forcing buyers to onboard to CKB first.
@@ -110,6 +118,27 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
   - *M6 (post-CCH)*: 450 active sellers • $180k monthly GMV • ~$3,200 MRR (fees + 40 Pro studios).
   - *M12*: 1,800 sellers + 10 B2B API partners • $850k monthly GMV • ~$14,000 MRR.
 
+### 6.3 CAC, Retention, LTV/CAC & Defensibility (Moat)
+- **Customer Acquisition Cost (CAC)**: Year-1 blended target **< $15 per active seller**, anchored by direct ecosystem demos (Sellers 1–25), SEA creative export community outreach with 5 fee-free starter drops (Sellers 25–85), and a **near-$0 viral loop** built into every `/d/[id]` buyer delivery footer—converting satisfied international clients and freelance peers at the moment of instant WebCrypto decryption.
+- **Retention & Recurring Revenue**: Digital export studios ship **3–8 milestone deliverables per month** (repeat HTLC flow fees), compounded by the **$19/month Pro Studio** subscription (10 GB cap, custom domains/watermarks, export receipts) and **B2B Atomic Paywall SDK** integrations that embed KagiDrop into partner storefronts.
+- **Illustrative LTV / CAC**: At an average active seller sending `$1,500/mo` across `6` months (`~$112` flow revenue at `1.25%`) or upgrading to Pro (`$19/mo` + flow fees = `~$225+`), LTV/CAC targets **> 7x–15x** (`> 4x` conservative floor) with minimal support overhead.
+- **Four-Layer Defensibility (Moat)**:
+  1. **Hosted LSP Inbound UDT Liquidity & Route Hints**: Unlike naive UI clones, reliable `< 1s` atomic settlement requires funded, balanced Fiber UDT channels (`Buyer -> LSP -> Seller`) and automated circular rebalancing.
+  2. **Viral Buyer-to-Seller Loop**: Every delivery link showcases zero-signup inspection + instant decryption to high-intent creative buyers and agencies.
+  3. **SEA Cross-Border Compliance & Workflow Tooling**: Purpose-built non-custodial export framing (OJK/BI compliant) and V2 automated export/tax receipts tailored to Indonesian and SEA agencies.
+  4. **Cross-Chain Reach (V2 Fiber CCH)**: Bridging Bitcoin Lightning payers directly into Fiber UDT seller settlement locks in two-sided liquidity network effects.
+
+### 6.4 Tokenomics, Solo-Founder Readiness & Funding Path
+- **Tokenomics ("No Extraneous Token" Discipline)**: KagiDrop intentionally launches with **no native KagiDrop token**. Value accrues directly as **real-yield protocol/SaaS revenue** (`1.0%–1.5%` LSP routing + attestation fees in **stablecoin xUDT**, plus `$19/mo` Pro subscriptions), eliminating speculative token dilution while generating organic ecosystem demand for **Fiber xUDT channel liquidity** and **CKB L1 cell capacity** (plus V2 **CKB-VM** ZK proof verification).
+- **Solo-Founder Execution & First Hires**: Built solo across Rust (`Axum`), Next.js (`WebCrypto`), and Fiber ops (`100%` of MVP spec delivered within the 14-day build window) with deep product-security focus on SEA digital exports. Post-hackathon scaling explicitly addresses solo-founder bandwidth by prioritizing two hires on initial capital: (1) a **SEA Growth & Agency BD Lead** (Indonesia/Vietnam/Philippines partnerships + OJK off-ramp integrations) and (2) a **Protocol & Security Engineer** (Fiber `v0.11+` / CCH / ZK verification).
+- **Staged Funding Roadmap**:
+  - **Stage 1 — Nervos / CKBoost Grant**: Fund external smart-contract/crypto security audit, formal **Japan FSA (PSA/FIEA)** + Indonesian OJK legal opinion for Mode A mainnet, and a 25–50 studio SEA export pilot.
+  - **Stage 2 — Pre-Seed Round**: Scale **Hosted LSP UDT liquidity float** (owned balance-sheet capital recycled via circular rebalancing), complete **Fiber CCH** Bitcoin Lightning bridge, and fund the SEA BD + Protocol hires.
+
+### 6.5 Iterative Validation (Build–Measure–Learn)
+- **Measured Devnet Benchmarks**: Every build sprint is gated by automated telemetry targets—**`< 45s` Judge end-to-end trade time (`SM-1`)**, **`15/15` consecutive atomic settlements (`SM-2`)**, **`100%` cancel/expiry refund fidelity (`SM-3`)**, and **`0`-byte secret retention (`SM-4`)**.
+- **Mentor & User Feedback Loops**: Architecture, compliance framing, and pricing hierarchy are calibrated iteratively against **MDI Ventures**, **BRI Ventures**, and **CKB DevRel / NCC** mentor clinics (`03-mentor-session-prep.md`), followed by live usability tests with target Indonesian/SEA freelance studios prior to any mainnet pilot.
+
 ---
 
 ## 7. Acquisition Plan: First 100 Freelancers (90 Days)
@@ -131,5 +160,5 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
 | **4. Hosted Product Interface** | `02-fiber-architecture-spec.md` §5 | Deploy live VPS URL by Dec 15 |
 | **5. Video Demonstration (2–3 min)** | `04-14-day-build-plan.md` §3 | Record & upload Dec 16–17 |
 | **6. Technical Breakdown (Live vs Simulated)** | `02-fiber-architecture-spec.md` §5 | Include exact table in README + CKBoost |
-| **7. Future Roadmap & GTM** | Sections 3.2, 4.3, 6 (`01-product-brief-gtm.md`) & ZK §6 (`02`) | Highlight CCH + RISC-V/CKB-VM ZK |
+| **7. Future Roadmap & GTM** | Sections 3.2, 4.4, 6 (`01-product-brief-gtm.md`) & ZK §6 (`02`) | Highlight CCH + RISC-V/CKB-VM ZK |
 | **8. AI Tooling Allowance Claim (up to $20)** | Track AI IDE/API receipts incurred Dec 4–18 | Attach invoice/receipts in CKBoost submission |

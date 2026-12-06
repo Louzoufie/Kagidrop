@@ -2,7 +2,7 @@
 
 > **Hackathon Track**: *Show Me the Use Case: Fiber Network Product Hackathon* (Nervos CKB / CKBoost)  
 > **Compliance Status**: Pre-Build Architecture Spec (Created prior to Dec 4 Build Window — **Zero Application Code**)  
-> **Primary Reference**: `nervosnetwork/fiber` JSON-RPC + `@truthixify/fiber-forge`
+> **Primary Reference**: `nervosnetwork/fiber` JSON-RPC (`v0.11.0-rc1` target — Channel V2-only + Hosted LSP track) + `@truthixify/fiber-forge`
 
 ---
 
@@ -146,9 +146,9 @@ sequenceDiagram
 
 ## 4. Fiber (`fnn`) JSON-RPC Contracts & Day-1 Verification Gate
 
-### 4.1 Target JSON-RPC Payloads (`nervosnetwork/fiber`)
+### 4.1 Target JSON-RPC Payloads (`nervosnetwork/fiber:v0.11.0-rc1` target)
 
-**1. Create Hold Invoice (`new_invoice`)** — Supply `payment_hash` (without `payment_preimage`) and force `"hash_algorithm": "sha256"`:
+**1. Create Hold Invoice (`new_invoice`)** — Supply `payment_hash` (without `payment_preimage`), set `"final_expiry_delta": "0x36ee800"` (`57,600,000 ms` = `16h` min), and force `"hash_algorithm": "sha256"`:
 ```json
 {
   "id": 1,
@@ -158,8 +158,8 @@ sequenceDiagram
     "amount": "0x8f0d180",
     "currency": "Fibt",
     "description": "KagiDrop #kd_01J",
-    "expiry": "0xe10",
-    "final_cltv": "0x28",
+    "expiry": "0x15180",
+    "final_expiry_delta": "0x36ee800",
     "payment_hash": "0x6d831ded841c73a62d057a6279f64aa20c3a290130bb86259e846cc13bc942b0",
     "hash_algorithm": "sha256",
     "udt_type_script": { "code_hash": "0x...", "hash_type": "type", "args": "0x..." }
@@ -193,9 +193,9 @@ sequenceDiagram
 ```
 
 **4. Send & Track Payment (`send_payment` / `get_payment`)** & **Channel Fee (`update_channel`)**:
-- `send_payment`: `{ "invoice": "fib1...", "max_fee_amount": "0x..." }`
+- `send_payment`: `{ "invoice": "fib1...", "max_fee_amount": "0x...", "max_fee_rate": "0x10" }`
 - `get_payment`: `{ "payment_hash": "0x..." }` → returns `status` (`Inflight` | `Success` | `Failed`), `fee`, and `payment_preimage`.
-- `update_channel`: sets `tlc_fee_proportional_millionths` (e.g., `"0x3a98"` for `15,000` ppm = `1.5%`, or `"0x2710"` for `10,000` ppm = `1.0%`).
+- `update_channel`: sets proportional-only `tlc_fee_proportional_millionths` (e.g., `"0x3a98"` for `15,000` ppm = `1.5%`, or `"0x2710"` for `10,000` ppm = `1.0%`), omitting `tlc_fee_flat` (`0` flat fee is implicit in Channel V2).
 
 ### 4.2 Mandatory Day-1 Verification Checklist (Dec 4, First 3 Hours)
 Before writing domain logic, run `npx @truthixify/fiber-forge up trio` and verify these 5 exact behaviors on the pinned `fnn` binary:
@@ -204,7 +204,7 @@ Before writing domain logic, run `npx @truthixify/fiber-forge up trio` and verif
 3. **LSP Fee & `max_fee_amount` Ceiling**: Confirm `send_payment` does not reject `15,000` ppm (`1.5%`) by default, or pass explicit `max_fee_amount` and document private-channel LSP Route Hints for production.
 4. **Routing Telemetry**: Verify how KagiDrop LSP node reports earned routing fees (`list_channels` balance delta vs node event/logs) so the Routing Fee Dashboard shows real `fnn` numbers.
 5. **Production vs. Demo Settlement Split**:
-   - *Mode A (Self-Sovereign Seller — Production)*: Seller's own wallet/node holds `K` (or calls `settle_invoice` via seller browser/CLI) so KagiDrop never controls invoice settlement.
+   - *Mode A (Self-Sovereign Seller — Production V2, Aligned with Fiber Hosted LSP)*: Follows Fiber's **Hosted LSP** architecture (`v0.11.0-rc1+`), where the Seller's own wallet/node retains signing keys, fund control, and `K` (`settle_invoice`) while KagiDrop LSP manages connectivity, inbound UDT liquidity, and private Route Hints without ever controlling settlement.
    - *Mode B (Hosted Hackathon Demo — 1-Click Judge UX)*: KagiDrop's orchestrator coordinates `Buyer fnn`, `KagiDrop LSP fnn`, and `Seller fnn` on the VPS so any judge can complete the full atomic lifecycle in <30 seconds.
 
 ---
@@ -225,7 +225,7 @@ If 20 judges test the demo sequentially, `Buyer -> KagiDrop -> Seller` outbound 
 
 | Component | Status in Hosted Demo | Technical Detail |
 | :--- | :---: | :--- |
-| **3-Node Fiber Network (`fnn`)** | **100% LIVE** | Real `nervosnetwork/fiber` Rust nodes running via `fiber-forge` |
+| **3-Node Fiber Network (`fnn`)** | **100% LIVE** | Target **`nervos/fiber:0.11.0-rc1`** (Channel V2-only + Hosted LSP track; current local Compose fallback pinned on `0.10.1` pending live VPS digest verification) |
 | **UDT Payment Channels & Multi-Hop HTLC** | **100% LIVE** | Real `Buyer -> KagiDrop LSP -> Seller` UDT channel locking & settlement |
 | **Hold Invoice (`new_invoice` / `settle` / `cancel`)** | **100% LIVE** | Real `sha256` Hold Invoices & TLC preimage reveal / cancellation |
 | **LSP Routing Fee Capture** | **100% LIVE** | Real `tlc_fee_proportional_millionths` fee deducted on `KagiDrop_LSP` |
