@@ -6,8 +6,10 @@ import {
   fetchDropStatus,
   fetchPublicConfig,
   fetchPublicDrop,
+  isSafeDropResourceUrl,
   reissueAtomicDrop,
   SellerApiError,
+  triggerDemoPay,
 } from "./api-client.ts";
 
 test("fetchPublicConfig requests /api/config with cache no-store and validates payload", async () => {
@@ -738,6 +740,198 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
         dropId: "kd_01JE0ABC1234567890XYZ123",
         fetchImpl: async () =>
           new Response("<html><body>Bad Gateway</body></html>", { status: 200 }),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError && err.status === 502 && err.code === "INVALID_RESPONSE"
+  );
+
+  // HTTP 502 on Buyer fetchPublicDrop preserves #s link guidance rather than Seller form copy
+  await assert.rejects(
+    () =>
+      fetchPublicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "FIBER_RPC_ERROR",
+                message: "Upstream Fiber node error",
+              },
+            }),
+            { status: 502 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError &&
+      err.status === 502 &&
+      err.message.includes("#s decryption link is preserved")
+  );
+});
+
+
+test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight, and maps 404/409/429/502/503 errors", async () => {
+  let capturedUrl = "";
+  let capturedInit: RequestInit | undefined;
+
+  const okRes = await triggerDemoPay({
+    dropId: "kd_01JE0ABC1234567890XYZ123",
+    fetchImpl: async (input, init) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return new Response(JSON.stringify({ status: "Inflight" }), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  assert.equal(capturedUrl, "/api/drops/kd_01JE0ABC1234567890XYZ123/demo-pay");
+  assert.equal(capturedInit?.method, "POST");
+  assert.equal(capturedInit?.body, "{}");
+  assert.equal(capturedInit?.cache, "no-store");
+  assert.equal(new Headers(capturedInit?.headers).get("Content-Type"), "application/json");
+  assert.equal(okRes.status, "Inflight");
+
+  assert.equal(isSafeDropResourceUrl("/api/drops/kd_123/ciphertext"), true);
+  assert.equal(isSafeDropResourceUrl("https://cdn.kagidrop.example/drops/1/ciphertext.bin"), true);
+  assert.equal(isSafeDropResourceUrl("javascript:alert(1)"), false);
+
+  // 409 ALREADY_INFLIGHT and STATE_CONFLICT
+  await assert.rejects(
+    () =>
+      triggerDemoPay({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "ALREADY_INFLIGHT",
+                message: "Payment already in flight",
+              },
+            }),
+            { status: 409 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError &&
+      err.status === 409 &&
+      err.code === "ALREADY_INFLIGHT"
+  );
+
+  await assert.rejects(
+    () =>
+      triggerDemoPay({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "STATE_CONFLICT",
+                message: "Drop is already Held",
+              },
+            }),
+            { status: 409 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError &&
+      err.status === 409 &&
+      err.code === "STATE_CONFLICT"
+  );
+
+  // 429 RATE_LIMITED with Retry-After
+  await assert.rejects(
+    () =>
+      triggerDemoPay({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "RATE_LIMITED",
+                message: "Too many requests; retry after backoff",
+                retry_after_secs: 6,
+              },
+            }),
+            { status: 429, headers: { "Retry-After": "6" } }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError &&
+      err.status === 429 &&
+      err.code === "RATE_LIMITED" &&
+      err.retryAfterSecs === 6 &&
+      err.message.includes("Retry after 6 seconds.")
+  );
+
+  // 502 FIBER_RPC_ERROR preserves #s guidance for Buyer
+  await assert.rejects(
+    () =>
+      triggerDemoPay({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "FIBER_RPC_ERROR",
+                message: "Upstream Fiber node RPC error",
+              },
+            }),
+            { status: 502 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError &&
+      err.status === 502 &&
+      err.code === "FIBER_RPC_ERROR" &&
+      err.message.includes("#s")
+  );
+
+  // 503 SERVICE_UNAVAILABLE
+  await assert.rejects(
+    () =>
+      triggerDemoPay({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Service temporarily unavailable; retry shortly",
+                retry_after_secs: 5,
+              },
+            }),
+            { status: 503, headers: { "Retry-After": "5" } }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError &&
+      err.status === 503 &&
+      err.code === "SERVICE_UNAVAILABLE" &&
+      err.retryAfterSecs === 5
+  );
+
+  // 404 NOT_FOUND
+  await assert.rejects(
+    () =>
+      triggerDemoPay({
+        dropId: "kd_missing",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ error: { code: "NOT_FOUND", message: "Drop not found" } }),
+            { status: 404 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError && err.status === 404 && err.code === "NOT_FOUND"
+  );
+
+  // Invalid 202 payload throws 502 INVALID_RESPONSE
+  await assert.rejects(
+    () =>
+      triggerDemoPay({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () => new Response(JSON.stringify({ status: "Pending" }), { status: 202 }),
       }),
     (err: unknown) =>
       err instanceof SellerApiError && err.status === 502 && err.code === "INVALID_RESPONSE"

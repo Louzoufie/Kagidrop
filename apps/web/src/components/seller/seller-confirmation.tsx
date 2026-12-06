@@ -19,7 +19,6 @@ import {
 } from "@/components/ui/primitives";
 import {
   cancelAtomicDrop,
-  fetchDropStatus,
   reissueAtomicDrop,
   SellerApiError,
   type DropStatus,
@@ -32,6 +31,7 @@ import {
   saveSellerDropSession,
   type SellerDropSessionRecord,
 } from "@/lib/seller-session";
+import { subscribeDropEvents } from "@/lib/sse";
 import { BlenderStateVignette } from "./blender-assets";
 
 export interface SellerConfirmationProps {
@@ -95,6 +95,7 @@ export function SellerConfirmation({
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [sseDisconnected, setSseDisconnected] = useState(false);
+  const [notFoundNotice, setNotFoundNotice] = useState(false);
   const [lastHeldDropId, setLastHeldDropId] = useState<string | null>(
     record.status === "Held" || record.status === "Settled"
       ? record.drop_id
@@ -106,6 +107,7 @@ export function SellerConfirmation({
   latestRecordRef.current = record;
 
   useEffect(() => {
+    setNotFoundNotice(false);
     if (record.status === "Held" || record.status === "Settled") {
       setLastHeldDropId(record.drop_id);
     } else if (record.status === "Pending") {
@@ -151,135 +153,38 @@ export function SellerConfirmation({
     return () => window.clearInterval(timer);
   }, [shouldStream]);
 
-  // Resilient SSE subscription wired to Story 3.1 `GET /api/drops/:id/events`.
+  // Resilient SSE subscription wired via shared `lib/sse.ts` (`GET /api/drops/:id/events`).
   // Does not tear down on Pending -> Held transitions and keeps bounded exponential backoff.
   useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof EventSource === "undefined" ||
-      !shouldStream
-    ) {
+    if (!shouldStream) {
       setSseDisconnected(false);
       return;
     }
 
-    let closed = false;
-    let source: EventSource | null = null;
-    let retryTimer: number | null = null;
-    let pollAbort: AbortController | null = null;
-    let attempts = 0;
-
-    const scheduleReconnect = () => {
-      if (closed) return;
-      attempts += 1;
-      if (attempts >= 2) {
-        setSseDisconnected(true);
-      }
-      const backoffMs = Math.min(15_000, 1000 * 2 ** Math.min(attempts, 4));
-      retryTimer = window.setTimeout(connect, backoffMs);
-    };
-
-    const reconcileOnStreamError = async () => {
-      pollAbort?.abort();
-      const controller = new AbortController();
-      pollAbort = controller;
-
-      try {
-        const res = await fetchDropStatus({
-          dropId: record.drop_id,
-          signal: controller.signal,
-        });
-        if (closed || controller.signal.aborted) return;
-
+    return subscribeDropEvents({
+      dropId: record.drop_id,
+      initialStatus: latestRecordRef.current.status,
+      requireSettledPreimage: false,
+      onStatus: ({ status: nextStatus }) => {
         const current = latestRecordRef.current;
-        if (res.status !== current.status) {
+        if (nextStatus !== current.status) {
           const updated: SellerDropSessionRecord = {
             ...current,
-            status: res.status,
+            status: nextStatus,
           };
           saveSellerDropSession(updated);
           onRecordUpdated(updated);
-          announce(`Atomic Drop status updated to ${res.status}`);
+          announce(`Atomic Drop status updated to ${nextStatus}`);
         }
-
-        if (
-          res.status === "Settled" ||
-          res.status === "Cancelled" ||
-          res.status === "Expired"
-        ) {
-          closed = true;
-          setSseDisconnected(false);
-          return;
-        }
-        scheduleReconnect();
-      } catch (err) {
-        if (closed || controller.signal.aborted) return;
-        if (err instanceof SellerApiError && err.status === 404) {
-          closed = true;
-          setSseDisconnected(false);
-          return;
-        }
-        scheduleReconnect();
-      }
-    };
-
-    const connect = () => {
-      if (closed) return;
-      source = new EventSource(
-        `/api/drops/${encodeURIComponent(record.drop_id)}/events`
-      );
-
-      source.onopen = () => {
-        attempts = 0;
-        if (!closed) {
-          setSseDisconnected(false);
-        }
-      };
-
-      source.addEventListener("status", (event) => {
-        attempts = 0;
+      },
+      onConnectionChange: ({ paused }) => {
+        setSseDisconnected(paused);
+      },
+      onNotFound: () => {
         setSseDisconnected(false);
-        try {
-          const payload = JSON.parse((event as MessageEvent).data) as {
-            status?: unknown;
-          };
-          const current = latestRecordRef.current;
-          if (
-            isValidDropStatus(payload.status) &&
-            payload.status !== current.status
-          ) {
-            const updated: SellerDropSessionRecord = {
-              ...current,
-              status: payload.status,
-            };
-            saveSellerDropSession(updated);
-            onRecordUpdated(updated);
-            announce(`Atomic Drop status updated to ${payload.status}`);
-          }
-        } catch {
-          // Ignore malformed SSE payload frames.
-        }
-      });
-
-      source.onerror = () => {
-        source?.close();
-        source = null;
-        if (closed) return;
-        void reconcileOnStreamError();
-      };
-    };
-
-    connect();
-
-    return () => {
-      closed = true;
-      pollAbort?.abort();
-      pollAbort = null;
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-      }
-      source?.close();
-    };
+        setNotFoundNotice(true);
+      },
+    });
   }, [record.drop_id, shouldStream, onRecordUpdated, announce]);
 
   const deliveryLink = useMemo(
@@ -660,6 +565,14 @@ export function SellerConfirmation({
             <StatusBanner variant="warning" role="status">
               <p className="text-[12px]">
                 Live stream paused — reconnecting...
+              </p>
+            </StatusBanner>
+          ) : null}
+
+          {notFoundNotice ? (
+            <StatusBanner variant="warning" role="status">
+              <p className="text-[12px]">
+                Drop metadata is no longer available on the server (expired retention TTL or purged).
               </p>
             </StatusBanner>
           ) : null}

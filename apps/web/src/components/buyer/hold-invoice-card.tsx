@@ -23,8 +23,10 @@ export interface HoldInvoiceCardProps {
   status: DropStatus;
   manifestVerified: boolean;
   saltValid: boolean;
+  isPaying?: boolean;
   onDemoPay: () => void;
-  demoPayNotice?: string | null;
+  payError?: string | null;
+  payNotice?: string | null;
 }
 
 export function formatBuyerExpiryLabel(
@@ -49,7 +51,12 @@ export function formatBuyerExpiryLabel(
   return `Expires in ${hours}h ${mins}m`;
 }
 
-function getPayCtaLabel(status: DropStatus, isLocallyExpired: boolean): string {
+function getPayCtaLabel(
+  status: DropStatus,
+  isLocallyExpired: boolean,
+  isPaying: boolean
+): string {
+  if (isPaying && status === "Pending") return "Submitting payment...";
   if (status === "Held") return "Payment locked in flight";
   if (status === "Settled") return "Invoice settled";
   if (status === "Cancelled") return "Drop cancelled";
@@ -72,8 +79,10 @@ export function HoldInvoiceCard({
   status,
   manifestVerified,
   saltValid,
+  isPaying = false,
   onDemoPay,
-  demoPayNotice,
+  payError,
+  payNotice,
 }: HoldInvoiceCardProps) {
   const { announce } = useLiveAnnouncer();
   const [copied, setCopied] = useState(false);
@@ -99,7 +108,11 @@ export function HoldInvoiceCard({
     new TextEncoder().encode(holdInvoice).length <= 2953;
   const expiryLabel = formatBuyerExpiryLabel(status, expiresAt, nowSec);
   const canPay =
-    manifestVerified && saltValid && status === "Pending" && !isLocallyExpired;
+    manifestVerified &&
+    saltValid &&
+    status === "Pending" &&
+    !isLocallyExpired &&
+    !isPaying;
 
   async function handleCopyInvoice() {
     if (!manifestVerified || isClosedDrop) {
@@ -265,16 +278,23 @@ export function HoldInvoiceCard({
       <PrimaryButton
         data-testid="demo-pay-btn"
         disabled={!canPay}
+        aria-busy={isPaying ? "true" : undefined}
         onClick={onDemoPay}
         className="w-full"
       >
         <Lock size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span>{getPayCtaLabel(status, isLocallyExpired)}</span>
+        <span>{getPayCtaLabel(status, isLocallyExpired, isPaying)}</span>
       </PrimaryButton>
 
-      {demoPayNotice ? (
+      {payNotice ? (
         <StatusBanner variant="warning" role="status">
-          <p className="text-[13px] leading-[1.45]">{demoPayNotice}</p>
+          <p className="text-[13px] leading-[1.45]">{payNotice}</p>
+        </StatusBanner>
+      ) : null}
+
+      {payError ? (
+        <StatusBanner variant="destructive" role="alert">
+          <p className="text-[13px] leading-[1.45]">{payError}</p>
         </StatusBanner>
       ) : null}
     </section>

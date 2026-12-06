@@ -1,6 +1,6 @@
 /**
  * Typed HTTP client for KagiDrop Studio & Buyer Delivery (`GET /api/config`, `POST /api/drops`,
- * `GET /api/drops/:id`, and lifecycle endpoints `/cancel`, `/reissue`).
+ * `GET /api/drops/:id`, `POST /api/drops/:id/demo-pay`, and lifecycle endpoints `/cancel`, `/reissue`).
  */
 
 import {
@@ -67,6 +67,10 @@ export interface ReissueDropResponseDto {
   hold_invoice: string;
   expires_at: number;
   manifest: AttestationManifest;
+}
+
+export interface DemoPayResponseDto {
+  status: "Inflight";
 }
 
 export interface PublicDropMetadataDto {
@@ -162,7 +166,11 @@ function isValidManifestSummary(raw: unknown): raw is AttestationManifest {
   );
 }
 
-function isSafeDropResourceUrl(raw: string): boolean {
+export function isValidDropStatus(value: unknown): value is DropStatus {
+  return typeof value === "string" && VALID_DROP_STATUSES.has(value as DropStatus);
+}
+
+export function isSafeDropResourceUrl(raw: string): boolean {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return false;
@@ -274,6 +282,7 @@ export class SellerApiError extends Error {
 
 interface ParseErrorContext {
   maxUploadBytes?: number;
+  surface?: "seller" | "buyer";
 }
 
 async function parseErrorResponse(
@@ -326,7 +335,11 @@ async function parseErrorResponse(
     message = `${message} Retry after ${retryAfterSecs} seconds.`;
   } else if (res.status === 502) {
     const detail = hasServerMessage ? `${message} (${code})` : "Upstream Fiber node or blob storage error";
-    message = `${detail}. Your selected file and price are preserved — retry shortly.`;
+    const preserveHint =
+      ctx.surface === "buyer"
+        ? "Your #s decryption link is preserved — retry shortly."
+        : "Your selected file and price are preserved — retry shortly.";
+    message = `${detail}. ${preserveHint}`;
   }
 
   return new SellerApiError(res.status, code, message, retryAfterSecs);
@@ -409,6 +422,21 @@ function validateReissueDropResponse(raw: unknown): ReissueDropResponseDto {
     throw new SellerApiError(502, "INVALID_RESPONSE", "Invoice reissue response was incomplete.");
   }
   return obj as ReissueDropResponseDto;
+}
+
+function validateDemoPayResponse(raw: unknown): DemoPayResponseDto {
+  if (!raw || typeof raw !== "object") {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response starting demo payment.");
+  }
+  const obj = raw as { status?: unknown };
+  if (obj.status !== "Inflight") {
+    throw new SellerApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Demo payment response did not confirm Inflight status."
+    );
+  }
+  return { status: "Inflight" };
 }
 
 function validateDropStatusResponse(raw: unknown): { status: DropStatus } {
@@ -539,10 +567,12 @@ export async function createAtomicDrop({
 export async function fetchPublicDrop({
   dropId,
   signal,
+  surface = "buyer",
   fetchImpl = fetch,
 }: {
   dropId: string;
   signal?: AbortSignal;
+  surface?: "seller" | "buyer";
   fetchImpl?: FetchLike;
 }): Promise<PublicDropMetadataDto> {
   const timeout = createTimeoutSignal(STATUS_TIMEOUT_MS, signal);
@@ -553,7 +583,7 @@ export async function fetchPublicDrop({
       signal: timeout.signal,
     });
     if (!res.ok) {
-      throw await parseErrorResponse(res);
+      throw await parseErrorResponse(res, { surface });
     }
     return validatePublicDropMetadataDto(
       await parseJsonPayload(res, "Unexpected server response loading drop metadata.")
@@ -663,6 +693,43 @@ export async function reissueAtomicDrop({
     }
     return validateReissueDropResponse(
       await parseJsonPayload(res, "Unexpected server response reissuing invoice.")
+    );
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+/**
+ * Initiates a Mode B single-flight demo payment via `POST /api/drops/:id/demo-pay`.
+ */
+export async function triggerDemoPay({
+  dropId,
+  signal,
+  fetchImpl = fetch,
+}: {
+  dropId: string;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<DemoPayResponseDto> {
+  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchImpl(
+      `/api/drops/${encodeURIComponent(dropId)}/demo-pay`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+        cache: "no-store",
+        signal: timeout.signal,
+      }
+    );
+    if (!res.ok) {
+      throw await parseErrorResponse(res, { surface: "buyer" });
+    }
+    return validateDemoPayResponse(
+      await parseJsonPayload(res, "Unexpected server response starting demo payment.")
     );
   } finally {
     timeout.cleanup();

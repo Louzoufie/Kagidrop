@@ -39,10 +39,16 @@
   }
 
   html:has([data-route-scroll-padding="buyer"]) {
-    scroll-padding-top: 152px;
+    scroll-padding-top: 216px;
   }
 
   @media (min-width: 820px) {
+    html:has([data-route-scroll-padding="buyer"]) {
+      scroll-padding-top: 160px;
+    }
+  }
+
+  @media (min-width: 980px) {
     html:has([data-route-scroll-padding="buyer"]) {
       scroll-padding-top: 136px;
     }

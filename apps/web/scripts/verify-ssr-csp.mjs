@@ -97,6 +97,20 @@ assert.ok(
   buyer.body.includes("HTLC settlement stages"),
   "/d/[id] missing sticky HTLC settlement stages rail"
 );
+assert.ok(
+  buyer.body.includes('data-testid="htlc-progress-rail"'),
+  "/d/[id] missing data-testid=htlc-progress-rail"
+);
+for (const step of [1, 2, 3, 4]) {
+  assert.ok(
+    buyer.body.includes(`data-testid="htlc-step-${step}"`),
+    `/d/[id] missing data-testid=htlc-step-${step}`
+  );
+}
+assert.ok(
+  buyer.body.includes('aria-current="step"'),
+  "/d/[id] missing aria-current=step on active HTLC step"
+);
 assert.equal(
   buyer.body.includes("#s="),
   false,
