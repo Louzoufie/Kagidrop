@@ -2,3 +2,4 @@
 
 pub mod config;
 pub mod drop_service;
+pub mod state_coordinator;

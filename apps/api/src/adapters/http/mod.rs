@@ -3,6 +3,7 @@
 pub mod error;
 pub mod rate_limit;
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,11 +13,17 @@ use axum::{
     body::Body,
     extract::multipart::{Field, Multipart, MultipartError, MultipartRejection},
     extract::{ConnectInfo, DefaultBodyLimit, Path, State},
-    http::{HeaderMap, HeaderValue, Request, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, Sse},
+    },
     routing::{get, post},
 };
 use serde::Serialize;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::MissedTickBehavior;
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
 use zeroize::{Zeroize, Zeroizing};
@@ -25,10 +32,13 @@ use crate::adapters::blob_keys::validate_preview_content_type;
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::AppConfig;
 use crate::application::drop_service::{CreateDropInput, DropService};
+use crate::application::state_coordinator::{
+    DropStateCoordinator, DropStatusEvent, is_ttl_expired,
+};
 use crate::domain::attest::validate_and_clean_filename;
 use crate::domain::crypto::AES_GCM_OVERHEAD_BYTES;
 use crate::domain::error::DomainError;
-use crate::domain::models::{AttestationManifest, DropId, StorageBackend};
+use crate::domain::models::{AttestationManifest, DropId, DropStatus, StorageBackend};
 use crate::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 use crate::domain::pricing::parse_and_calculate_pricing;
 use error::ApiError;
@@ -43,6 +53,7 @@ const MULTIPART_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const OVERALL_MULTIPART_TIMEOUT: Duration = Duration::from_secs(60);
 const EARLY_ERROR_DRAIN_MAX_BYTES: usize = 64 * 1024;
 const EARLY_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const SSE_CLIENT_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -50,6 +61,7 @@ pub struct AppState {
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub drop_repo: Option<Arc<dyn DropRepository>>,
     pub drop_service: Option<Arc<DropService>>,
+    pub state_coordinator: Option<Arc<DropStateCoordinator>>,
     pub drops_rate_limiter: Arc<IpRateLimiter>,
 }
 
@@ -80,6 +92,7 @@ pub fn build_router(config: Arc<AppConfig>) -> Router {
         blob_store: None,
         drop_repo: None,
         drop_service: None,
+        state_coordinator: None,
         drops_rate_limiter,
     })
 }
@@ -99,6 +112,7 @@ pub fn build_router_with_storage(
         blob_store: Some(blob_store),
         drop_repo: Some(drop_repo),
         drop_service: None,
+        state_coordinator: None,
         drops_rate_limiter,
     })
 }
@@ -121,7 +135,7 @@ pub fn build_router_with_services(
     build_router_with_drop_service(config, blob_store, drop_repo, drop_service)
 }
 
-/// Builds the router using an externally constructed `DropService` (useful for testing shared semaphore permits).
+/// Builds the router using an externally constructed `DropService` (sharing its `DropStateCoordinator`).
 pub fn build_router_with_drop_service(
     config: Arc<AppConfig>,
     blob_store: Arc<dyn BlobStore>,
@@ -132,11 +146,35 @@ pub fn build_router_with_drop_service(
         config.rate_limit_drops_per_min,
         config.rate_limit_drops_burst,
     ));
+    let state_coordinator = Arc::clone(drop_service.state_coordinator());
     build_router_with_state(AppState {
         config,
         blob_store: Some(blob_store),
         drop_repo: Some(drop_repo),
         drop_service: Some(drop_service),
+        state_coordinator: Some(state_coordinator),
+        drops_rate_limiter,
+    })
+}
+
+/// Builds the router wired with `BlobStore`, `DropRepository`, and an explicit `DropStateCoordinator`
+/// (useful for SSE-focused integration tests without `FiberGateway`).
+pub fn build_router_with_coordinator(
+    config: Arc<AppConfig>,
+    blob_store: Arc<dyn BlobStore>,
+    drop_repo: Arc<dyn DropRepository>,
+    state_coordinator: Arc<DropStateCoordinator>,
+) -> Router {
+    let drops_rate_limiter = Arc::new(IpRateLimiter::new(
+        config.rate_limit_drops_per_min,
+        config.rate_limit_drops_burst,
+    ));
+    build_router_with_state(AppState {
+        config,
+        blob_store: Some(blob_store),
+        drop_repo: Some(drop_repo),
+        drop_service: None,
+        state_coordinator: Some(state_coordinator),
         drops_rate_limiter,
     })
 }
@@ -157,6 +195,8 @@ fn build_router_with_state(state: AppState) -> Router {
     Router::new()
         .route("/api/config", get(get_config))
         .route("/api/drops", post_drop_route)
+        .route("/api/drops/{id}", get(get_drop_metadata))
+        .route("/api/drops/{id}/events", get(get_drop_events))
         .route("/api/drops/{id}/preview", get(get_drop_preview))
         .route("/api/drops/{id}/ciphertext", get(get_drop_ciphertext))
         .fallback(not_found)
@@ -459,6 +499,221 @@ fn map_multipart_error(err: MultipartError) -> ApiError {
     }
 }
 
+async fn get_drop_metadata(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some(drop_service) = state.drop_service.as_ref() else {
+        return Err(ApiError::from(DomainError::ServiceUnavailable {
+            message: "Drop metadata service is not configured".to_string(),
+            retry_after_secs: Some(5),
+        }));
+    };
+
+    let metadata = drop_service.get_public_drop(&id).await?;
+    let headers = [
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    Ok((StatusCode::OK, headers, Json(metadata)).into_response())
+}
+
+async fn get_drop_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let (Some(drop_repo), Some(coordinator)) = (&state.drop_repo, &state.state_coordinator) else {
+        return Err(ApiError::from(DomainError::ServiceUnavailable {
+            message: "Drop events stream is not configured".to_string(),
+            retry_after_secs: Some(5),
+        }));
+    };
+
+    let drop_id = DropId::parse(&id)
+        .map_err(|_| ApiError::from(DomainError::NotFound("Requested drop was not found".to_string())))?;
+
+    // Subscribe BEFORE querying SQLite snapshot so connect-window transitions are never lost (`AD-7`),
+    // and capture the sequence cursor right before the read to discard pre-snapshot multi-transition history.
+    let (mut broadcast_rx, _) = coordinator.subscribe_sequenced(&drop_id).await;
+    let mut min_seq = coordinator.current_seq(&drop_id).await;
+
+    let record = drop_repo
+        .get_drop(&drop_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::from(DomainError::NotFound("Requested drop was not found".to_string()))
+        })?;
+
+    if is_ttl_expired(record.created_at, state.config.blob_ttl_secs, current_unix_secs()) {
+        return Err(ApiError::from(DomainError::NotFound(
+            "Requested drop has expired".to_string(),
+        )));
+    }
+
+    let initial_event = DropStatusEvent::from_record(&record).map_err(ApiError::from)?;
+    let initial_json = serde_json::to_string(&initial_event).map_err(|err| {
+        ApiError::from(DomainError::Internal(format!(
+            "failed to serialize initial SSE status event: {err}"
+        )))
+    })?;
+
+    let (mpsc_tx, mpsc_rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+    if mpsc_tx
+        .try_send(Ok(Event::default().event("status").data(initial_json)))
+        .is_err()
+    {
+        return Err(ApiError::from(DomainError::Internal(
+            "failed to enqueue initial SSE status snapshot".to_string(),
+        )));
+    }
+
+    let drop_repo = Arc::clone(drop_repo);
+    let coordinator = Arc::clone(coordinator);
+    let blob_ttl_secs = state.config.blob_ttl_secs;
+    let heartbeat_interval = coordinator.sse_heartbeat_interval();
+    let created_at = record.created_at;
+
+    tokio::spawn(async move {
+        let mut last_sent = initial_event;
+        let mut heartbeat = tokio::time::interval(heartbeat_interval);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+
+        let ttl_sleep = tokio::time::sleep(ttl_remaining_duration(created_at, blob_ttl_secs));
+        tokio::pin!(ttl_sleep);
+
+        loop {
+            tokio::select! {
+                biased;
+                () = mpsc_tx.closed() => {
+                    break;
+                }
+                _ = &mut ttl_sleep => {
+                    if is_ttl_expired(created_at, blob_ttl_secs, current_unix_secs()) {
+                        break;
+                    }
+                    let next = ttl_remaining_duration(created_at, blob_ttl_secs)
+                        .max(Duration::from_millis(50));
+                    ttl_sleep.as_mut().reset(tokio::time::Instant::now() + next);
+                }
+                recv_res = broadcast_rx.recv() => {
+                    match recv_res {
+                        Ok((seq, ev)) => {
+                            if seq <= min_seq || is_terminal_status(last_sent.status) || ev == last_sent {
+                                continue;
+                            }
+                            let Ok(json) = serde_json::to_string(&ev) else {
+                                tracing::error!(drop_id = %drop_id, "failed to serialize live SSE status event");
+                                break;
+                            };
+                            last_sent = ev;
+                            if !send_sse_event_bounded(
+                                &mpsc_tx,
+                                Event::default().event("status").data(json),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                drop_id = %drop_id,
+                                skipped,
+                                "SSE broadcast receiver lagged; resyncing from SQLite"
+                            );
+                            // Re-subscribe BEFORE querying SQLite so stale ring-buffer history is dropped
+                            // while any transitions concurrent with the resync read are captured.
+                            let (new_rx, resync_seq) = coordinator.subscribe_sequenced(&drop_id).await;
+                            broadcast_rx = new_rx;
+                            min_seq = resync_seq;
+
+                            match drop_repo.get_drop(&drop_id).await {
+                                Ok(Some(fresh)) => {
+                                    if is_ttl_expired(fresh.created_at, blob_ttl_secs, current_unix_secs()) {
+                                        break;
+                                    }
+                                    let resync_ev = match DropStatusEvent::from_record(&fresh) {
+                                        Ok(ev) => ev,
+                                        Err(err) => {
+                                            let detail = redact_sensitive_text(&err.to_string());
+                                            tracing::error!(
+                                                drop_id = %drop_id,
+                                                error = %detail,
+                                                "SSE resync encountered corrupt drop record"
+                                            );
+                                            break;
+                                        }
+                                    };
+                                    if !is_terminal_status(last_sent.status) && resync_ev != last_sent {
+                                        let Ok(json) = serde_json::to_string(&resync_ev) else {
+                                            tracing::error!(drop_id = %drop_id, "failed to serialize resynced SSE status event");
+                                            break;
+                                        };
+                                        last_sent = resync_ev;
+                                        if !send_sse_event_bounded(
+                                            &mpsc_tx,
+                                            Event::default().event("status").data(json),
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    break;
+                                }
+                                Err(err) => {
+                                    let detail = redact_sensitive_text(&err.to_string());
+                                    tracing::warn!(
+                                        drop_id = %drop_id,
+                                        error = %detail,
+                                        "SSE resync SQLite query failed"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            break;
+                        }
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if is_ttl_expired(created_at, blob_ttl_secs, current_unix_secs()) {
+                        break;
+                    }
+                    match mpsc_tx.try_send(Ok(Event::default().event("heartbeat").data("{}"))) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let mut resp = Sse::new(ReceiverStream::new(mpsc_rx)).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
 async fn get_drop_preview(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -501,9 +756,7 @@ async fn serve_local_blob(
             ApiError::from(DomainError::NotFound("Requested drop was not found".to_string()))
         })?;
 
-    let ttl_secs = i64::try_from(state.config.blob_ttl_secs).unwrap_or(i64::MAX);
-    let ttl_expires_at = record.created_at.saturating_add(ttl_secs);
-    if current_unix_secs() >= ttl_expires_at {
+    if is_ttl_expired(record.created_at, state.config.blob_ttl_secs, current_unix_secs()) {
         return Err(ApiError::from(DomainError::NotFound(
             "Requested drop has expired".to_string(),
         )));
@@ -562,6 +815,33 @@ fn map_persisted_blob_open_err(err: DomainError) -> ApiError {
     match err {
         DomainError::InvalidInput(msg) => ApiError::from(DomainError::Internal(msg)),
         other => ApiError::from(other),
+    }
+}
+
+fn is_terminal_status(status: DropStatus) -> bool {
+    matches!(status, DropStatus::Settled | DropStatus::Cancelled)
+}
+
+async fn send_sse_event_bounded(tx: &mpsc::Sender<Result<Event, Infallible>>, ev: Event) -> bool {
+    matches!(
+        tokio::time::timeout(SSE_CLIENT_SEND_TIMEOUT, tx.send(Ok(ev))).await,
+        Ok(Ok(()))
+    )
+}
+
+fn ttl_remaining_duration(created_at: i64, blob_ttl_secs: u64) -> Duration {
+    const MAX_SLEEP_SECS: u64 = 86_400 * 365;
+    let ttl_secs = i64::try_from(blob_ttl_secs).unwrap_or(i64::MAX);
+    let expires_at = created_at.saturating_add(ttl_secs);
+    let remaining_secs = expires_at.saturating_sub(current_unix_secs());
+    if remaining_secs <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(
+            u64::try_from(remaining_secs)
+                .unwrap_or(MAX_SLEEP_SECS)
+                .min(MAX_SLEEP_SECS),
+        )
     }
 }
 

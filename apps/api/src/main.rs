@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use kagidrop_api::adapters::{
     fnn_rpc::FnnRpcClient,
-    http::build_router_with_services,
+    http::build_router_with_drop_service,
     local_store::LocalBlobStore,
     logging::{init_json_tracing, redact_sensitive_text},
     r2_store::R2BlobStore,
@@ -14,6 +14,8 @@ use kagidrop_api::adapters::{
     sqlite::SqliteDropRepository,
 };
 use kagidrop_api::application::config::AppConfig;
+use kagidrop_api::application::drop_service::DropService;
+use kagidrop_api::application::state_coordinator::DropStateCoordinator;
 use kagidrop_api::domain::models::StorageBackend;
 use kagidrop_api::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 use kagidrop_api::workers::ttl_sweeper::TtlSweeper;
@@ -76,6 +78,19 @@ async fn main() -> ExitCode {
     };
 
     let preimage_vault: Arc<dyn PreimageVault> = Arc::new(RamPreimageVault::new());
+    let state_coordinator = Arc::new(DropStateCoordinator::new(
+        Arc::clone(&drop_repo),
+        Arc::clone(&preimage_vault),
+        config.can_reissue_enabled,
+    ));
+    let drop_service = Arc::new(DropService::new_with_coordinator(
+        Arc::clone(&config),
+        Arc::clone(&blob_store),
+        Arc::clone(&drop_repo),
+        Arc::clone(&fiber_gateway),
+        Arc::clone(&preimage_vault),
+        Arc::clone(&state_coordinator),
+    ));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let sweeper_handle = TtlSweeper::new(
@@ -89,12 +104,11 @@ async fn main() -> ExitCode {
     .spawn(shutdown_rx);
 
     let bind_addr = config.bind_addr.clone();
-    let app = build_router_with_services(
+    let app = build_router_with_drop_service(
         Arc::clone(&config),
         blob_store,
         drop_repo,
-        fiber_gateway,
-        preimage_vault,
+        drop_service,
     );
 
     let listener = match tokio::net::TcpListener::bind(&bind_addr).await {

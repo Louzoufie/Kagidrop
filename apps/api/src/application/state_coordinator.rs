@@ -1,0 +1,386 @@
+//! Single-writer Compare-And-Swap drop lifecycle coordinator (`AD-6`, `AD-7`, `FR-9`).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
+
+use crate::domain::error::DomainError;
+use crate::domain::models::{DropId, DropRecord, DropStatus};
+use crate::domain::ports::{CounterDelta, DropRepository, PreimageVault};
+
+pub const DEFAULT_SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const BROADCAST_CHANNEL_CAPACITY: usize = 32;
+const PRUNE_THRESHOLD: usize = 64;
+
+/// Returns `true` when `now_unix >= created_at + blob_ttl_secs` (`BLK-2`, `AD-10`).
+#[must_use]
+pub fn is_ttl_expired(created_at: i64, blob_ttl_secs: u64, now_unix: i64) -> bool {
+    let ttl_secs = i64::try_from(blob_ttl_secs).unwrap_or(i64::MAX);
+    now_unix >= created_at.saturating_add(ttl_secs)
+}
+
+/// Validates and normalizes a `64`-char hex `settled_preimage_hex`.
+pub fn normalize_preimage_hex(raw_hex: &str) -> Result<String, DomainError> {
+    if raw_hex.len() != 64 || !raw_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DomainError::Internal(
+            "Settled drop requires 64-char hex settled_preimage_hex".to_string(),
+        ));
+    }
+    Ok(raw_hex.to_ascii_lowercase())
+}
+
+/// Broadcast payload emitted on every committed drop status transition (`AD-7`, `FR-9`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropStatusEvent {
+    pub status: DropStatus,
+    pub preimage_hex: Option<String>,
+}
+
+impl DropStatusEvent {
+    /// Builds a validated [`DropStatusEvent`] from a persisted [`DropRecord`].
+    ///
+    /// Strictly gates `preimage_hex` on `DropStatus::Settled` and rejects corrupt `Settled`
+    /// records that are missing or carry malformed `settled_preimage_hex`.
+    pub fn from_record(record: &DropRecord) -> Result<Self, DomainError> {
+        let preimage_hex = if record.status == DropStatus::Settled {
+            let raw = record.settled_preimage_hex.as_deref().ok_or_else(|| {
+                DomainError::Internal(format!(
+                    "Settled drop {} is missing settled_preimage_hex",
+                    record.drop_id
+                ))
+            })?;
+            Some(normalize_preimage_hex(raw)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            status: record.status,
+            preimage_hex,
+        })
+    }
+}
+
+impl fmt::Debug for DropStatusEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DropStatusEvent")
+            .field("status", &self.status)
+            .field(
+                "preimage_hex",
+                &self.preimage_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Request describing an atomic drop lifecycle CAS transition.
+#[derive(Clone)]
+pub struct StateTransitionRequest {
+    pub drop_id: DropId,
+    pub expected_from: Vec<DropStatus>,
+    pub new_status: DropStatus,
+    pub settled_preimage_hex: Option<String>,
+    pub counter_delta: CounterDelta,
+    pub updated_at: i64,
+}
+
+impl fmt::Debug for StateTransitionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateTransitionRequest")
+            .field("drop_id", &self.drop_id)
+            .field("expected_from", &self.expected_from)
+            .field("new_status", &self.new_status)
+            .field(
+                "settled_preimage_hex",
+                &self.settled_preimage_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("counter_delta", &self.counter_delta)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+struct ChannelEntry {
+    tx: broadcast::Sender<DropStatusEvent>,
+    seq_tx: broadcast::Sender<(u64, DropStatusEvent)>,
+    latest_seq: u64,
+}
+
+impl ChannelEntry {
+    fn new() -> Self {
+        Self {
+            tx: broadcast::channel(BROADCAST_CHANNEL_CAPACITY).0,
+            seq_tx: broadcast::channel(BROADCAST_CHANNEL_CAPACITY).0,
+            latest_seq: 0,
+        }
+    }
+
+    fn has_receivers(&self) -> bool {
+        self.tx.receiver_count() > 0 || self.seq_tx.receiver_count() > 0
+    }
+}
+
+/// Single choke point owning per-drop `lifecycle_lock`s, SQLite CAS transitions,
+/// `PreimageVault` cleanup, and `tokio::sync::broadcast` SSE fan-out.
+pub struct DropStateCoordinator {
+    drop_repo: Arc<dyn DropRepository>,
+    preimage_vault: Arc<dyn PreimageVault>,
+    can_reissue_enabled: bool,
+    sse_heartbeat_interval: Duration,
+    lifecycle_locks: Mutex<HashMap<DropId, Weak<Mutex<()>>>>,
+    channels: Mutex<HashMap<DropId, ChannelEntry>>,
+}
+
+impl DropStateCoordinator {
+    /// Creates a new [`DropStateCoordinator`] with the default `15s` SSE heartbeat interval.
+    #[must_use]
+    pub fn new(
+        drop_repo: Arc<dyn DropRepository>,
+        preimage_vault: Arc<dyn PreimageVault>,
+        can_reissue_enabled: bool,
+    ) -> Self {
+        Self {
+            drop_repo,
+            preimage_vault,
+            can_reissue_enabled,
+            sse_heartbeat_interval: DEFAULT_SSE_HEARTBEAT_INTERVAL,
+            lifecycle_locks: Mutex::new(HashMap::new()),
+            channels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Overrides the SSE heartbeat interval (clamped to `>= 1ms`, useful for deterministic tests).
+    #[must_use]
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.sse_heartbeat_interval = interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Returns the configured SSE heartbeat emission interval.
+    #[must_use]
+    pub fn sse_heartbeat_interval(&self) -> Duration {
+        self.sse_heartbeat_interval
+    }
+
+    /// Returns the number of live per-drop lock entries currently tracked (primarily for tests).
+    pub async fn active_lock_count(&self) -> usize {
+        let mut guard = self.lifecycle_locks.lock().await;
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        guard.len()
+    }
+
+    /// Returns the number of active SSE broadcast channels currently tracked (primarily for tests).
+    pub async fn active_channel_count(&self) -> usize {
+        let mut guard = self.channels.lock().await;
+        guard.retain(|_, entry| entry.has_receivers());
+        guard.len()
+    }
+
+    async fn get_or_create_lock(&self, drop_id: &DropId) -> Arc<Mutex<()>> {
+        let mut guard = self.lifecycle_locks.lock().await;
+        if let Some(existing) = guard.get(drop_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() >= PRUNE_THRESHOLD {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let created = Arc::new(Mutex::new(()));
+        guard.insert(drop_id.clone(), Arc::downgrade(&created));
+        created
+    }
+
+    /// Acquires the exclusive per-drop `lifecycle_lock`, awaiting if another worker holds it.
+    pub async fn acquire_lifecycle_lock(&self, drop_id: &DropId) -> OwnedMutexGuard<()> {
+        self.get_or_create_lock(drop_id).await.lock_owned().await
+    }
+
+    /// Attempts non-blocking acquisition of the per-drop `lifecycle_lock` (`409` single-flight guard).
+    pub async fn try_acquire_lifecycle_lock(
+        &self,
+        drop_id: &DropId,
+    ) -> Result<OwnedMutexGuard<()>, DomainError> {
+        self.get_or_create_lock(drop_id)
+            .await
+            .try_lock_owned()
+            .map_err(|_| {
+                DomainError::Conflict(format!(
+                    "drop {drop_id} already has a lifecycle transition in flight"
+                ))
+            })
+    }
+
+    /// Commits a SQLite CAS transition under a caller-held per-drop `lifecycle_lock`.
+    ///
+    /// Mutates `PreimageVault` (`AD-6`) and broadcasts [`DropStatusEvent`] **if and only if**
+    /// `DropRepository::cas_transition` reports `Ok(true)` (`rows_affected == 1`).
+    pub async fn commit_transition_locked(
+        &self,
+        _lock: &OwnedMutexGuard<()>,
+        req: StateTransitionRequest,
+    ) -> Result<bool, DomainError> {
+        if req.expected_from.is_empty() {
+            return Err(DomainError::Internal(
+                "CAS transition requires at least one expected_from status".to_string(),
+            ));
+        }
+        if req
+            .expected_from
+            .iter()
+            .any(|s| matches!(s, DropStatus::Settled | DropStatus::Cancelled))
+        {
+            return Err(DomainError::Internal(
+                "cannot transition from terminal drop status (Settled/Cancelled)".to_string(),
+            ));
+        }
+        match req.counter_delta {
+            CounterDelta::None => {}
+            CounterDelta::Settled { .. } => {
+                if req.new_status != DropStatus::Settled {
+                    return Err(DomainError::Internal(
+                        "CounterDelta::Settled is only valid on Settled transitions".to_string(),
+                    ));
+                }
+            }
+            CounterDelta::AutoRefund => {
+                if !matches!(req.new_status, DropStatus::Cancelled | DropStatus::Expired) {
+                    return Err(DomainError::Internal(
+                        "CounterDelta::AutoRefund is only valid on Cancelled/Expired transitions"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        let normalized_preimage = match (req.new_status, req.settled_preimage_hex) {
+            (DropStatus::Settled, Some(raw_hex)) => Some(normalize_preimage_hex(&raw_hex)?),
+            (DropStatus::Settled, None) => {
+                return Err(DomainError::Internal(
+                    "Settled transition requires settled_preimage_hex".to_string(),
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(DomainError::Internal(
+                    "non-Settled transition must not provide settled_preimage_hex".to_string(),
+                ));
+            }
+            (_, None) => None,
+        };
+
+        let transitioned = self
+            .drop_repo
+            .cas_transition(
+                &req.drop_id,
+                &req.expected_from,
+                req.new_status,
+                normalized_preimage.as_deref(),
+                req.counter_delta,
+                req.updated_at,
+            )
+            .await?;
+
+        if !transitioned {
+            return Ok(false);
+        }
+
+        match req.new_status {
+            DropStatus::Settled | DropStatus::Cancelled => {
+                self.preimage_vault.remove(&req.drop_id).await;
+            }
+            DropStatus::Expired => {
+                if !self.can_reissue_enabled {
+                    self.preimage_vault.remove(&req.drop_id).await;
+                }
+            }
+            DropStatus::Pending | DropStatus::Held => {}
+        }
+
+        let event = DropStatusEvent {
+            status: req.new_status,
+            preimage_hex: if req.new_status == DropStatus::Settled {
+                normalized_preimage
+            } else {
+                None
+            },
+        };
+        self.publish_event(&req.drop_id, event).await;
+
+        tracing::info!(
+            drop_id = %req.drop_id,
+            status = ?req.new_status,
+            "committed drop lifecycle transition"
+        );
+
+        Ok(true)
+    }
+
+    /// Acquires the per-drop `lifecycle_lock` and executes [`Self::commit_transition_locked`].
+    pub async fn commit_transition(&self, req: StateTransitionRequest) -> Result<bool, DomainError> {
+        let lock = self.acquire_lifecycle_lock(&req.drop_id).await;
+        self.commit_transition_locked(&lock, req).await
+    }
+
+    /// Subscribes to live [`DropStatusEvent`] broadcasts for `drop_id` (`AD-7`).
+    ///
+    /// Callers MUST invoke this **before** reading the SQLite snapshot so connect-window transitions
+    /// cannot be missed.
+    pub async fn subscribe(&self, drop_id: &DropId) -> broadcast::Receiver<DropStatusEvent> {
+        let mut guard = self.channels.lock().await;
+        if let Some(entry) = guard.get(drop_id) {
+            return entry.tx.subscribe();
+        }
+        if guard.len() >= PRUNE_THRESHOLD {
+            guard.retain(|_, entry| entry.has_receivers());
+        }
+        guard
+            .entry(drop_id.clone())
+            .or_insert_with(ChannelEntry::new)
+            .tx
+            .subscribe()
+    }
+
+    /// Subscribes to sequenced [`DropStatusEvent`] broadcasts for `drop_id`, returning the
+    /// receiver along with the latest published sequence number at subscription time.
+    pub async fn subscribe_sequenced(
+        &self,
+        drop_id: &DropId,
+    ) -> (broadcast::Receiver<(u64, DropStatusEvent)>, u64) {
+        let mut guard = self.channels.lock().await;
+        if let Some(entry) = guard.get(drop_id) {
+            return (entry.seq_tx.subscribe(), entry.latest_seq);
+        }
+        if guard.len() >= PRUNE_THRESHOLD {
+            guard.retain(|_, entry| entry.has_receivers());
+        }
+        let entry = guard
+            .entry(drop_id.clone())
+            .or_insert_with(ChannelEntry::new);
+        (entry.seq_tx.subscribe(), entry.latest_seq)
+    }
+
+    /// Returns the latest published sequence number for `drop_id` (`0` if no active channel).
+    pub async fn current_seq(&self, drop_id: &DropId) -> u64 {
+        let guard = self.channels.lock().await;
+        guard.get(drop_id).map_or(0, |entry| entry.latest_seq)
+    }
+
+    async fn publish_event(&self, drop_id: &DropId, event: DropStatusEvent) {
+        let mut guard = self.channels.lock().await;
+        if let Some(entry) = guard.get_mut(drop_id) {
+            if !entry.has_receivers() {
+                guard.remove(drop_id);
+                return;
+            }
+            entry.latest_seq = entry.latest_seq.saturating_add(1);
+            let seq = entry.latest_seq;
+            if entry.tx.receiver_count() > 0 {
+                let _ = entry.tx.send(event.clone());
+            }
+            if entry.seq_tx.receiver_count() > 0 {
+                let _ = entry.seq_tx.send((seq, event));
+            }
+        }
+    }
+}
