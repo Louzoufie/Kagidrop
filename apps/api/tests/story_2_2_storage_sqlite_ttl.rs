@@ -1256,7 +1256,7 @@ async fn sqlite_cas_settled_autorefund_and_rebalance_status_transactions() {
     .execute(repo.pool())
     .await
     .unwrap();
-    sqlx::query("INSERT INTO telemetry_counters (id, updated_at) VALUES (1, 1700000000);")
+    sqlx::query("INSERT OR REPLACE INTO telemetry_counters (id, updated_at) VALUES (1, 1700000000);")
         .execute(repo.pool())
         .await
         .unwrap();
@@ -1456,7 +1456,7 @@ async fn ttl_sweeper_purges_expired_drops_local_blobs_and_vault_preserving_telem
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO telemetry_counters (id, cumulative_lsp_fees_base, settled_drops_count, auto_refunds_count, last_rebalance_unix, last_rebalance_status, updated_at)
+        "INSERT OR REPLACE INTO telemetry_counters (id, cumulative_lsp_fees_base, settled_drops_count, auto_refunds_count, last_rebalance_unix, last_rebalance_status, updated_at)
          VALUES (1, '450000', 3, 1, 1700000000, 'Healthy', 1700000000);",
     )
     .execute(repo.pool())

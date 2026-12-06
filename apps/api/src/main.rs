@@ -18,7 +18,7 @@ use kagidrop_api::application::drop_service::DropService;
 use kagidrop_api::application::state_coordinator::DropStateCoordinator;
 use kagidrop_api::domain::models::StorageBackend;
 use kagidrop_api::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
-use kagidrop_api::workers::ttl_sweeper::TtlSweeper;
+use kagidrop_api::workers::{settlement_watcher::SettlementWatcher, ttl_sweeper::TtlSweeper};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -78,21 +78,33 @@ async fn main() -> ExitCode {
     };
 
     let preimage_vault: Arc<dyn PreimageVault> = Arc::new(RamPreimageVault::new());
+    let rebalance_lock = Arc::new(tokio::sync::RwLock::new(()));
     let state_coordinator = Arc::new(DropStateCoordinator::new(
         Arc::clone(&drop_repo),
         Arc::clone(&preimage_vault),
         config.can_reissue_enabled,
     ));
-    let drop_service = Arc::new(DropService::new_with_coordinator(
+    let drop_service = Arc::new(
+        DropService::new_with_coordinator(
+            Arc::clone(&config),
+            Arc::clone(&blob_store),
+            Arc::clone(&drop_repo),
+            Arc::clone(&fiber_gateway),
+            Arc::clone(&preimage_vault),
+            Arc::clone(&state_coordinator),
+        )
+        .with_rebalance_lock(rebalance_lock),
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let watcher_handle = SettlementWatcher::new(
         Arc::clone(&config),
-        Arc::clone(&blob_store),
         Arc::clone(&drop_repo),
         Arc::clone(&fiber_gateway),
         Arc::clone(&preimage_vault),
         Arc::clone(&state_coordinator),
-    ));
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    )
+    .spawn(shutdown_rx.clone());
     let sweeper_handle = TtlSweeper::new(
         Arc::clone(&drop_repo),
         Arc::clone(&blob_store),
@@ -116,7 +128,7 @@ async fn main() -> ExitCode {
         Err(err) => {
             tracing::error!(bind_addr = %bind_addr, error = %err, "failed to bind TCP listener");
             let _ = shutdown_tx.send(true);
-            let _ = sweeper_handle.await;
+            let _ = tokio::join!(sweeper_handle, watcher_handle);
             return ExitCode::FAILURE;
         }
     };
@@ -140,11 +152,11 @@ async fn main() -> ExitCode {
     .await
     {
         tracing::error!(error = %err, "HTTP server terminated with error");
-        let _ = sweeper_handle.await;
+        let _ = tokio::join!(sweeper_handle, watcher_handle);
         return ExitCode::FAILURE;
     }
 
-    let _ = sweeper_handle.await;
+    let _ = tokio::join!(sweeper_handle, watcher_handle);
     tracing::info!("kagidrop-api shutdown complete");
     ExitCode::SUCCESS
 }

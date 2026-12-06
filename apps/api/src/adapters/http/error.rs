@@ -79,6 +79,9 @@ impl From<DomainError> for ApiError {
             DomainError::Conflict(msg) => {
                 Self::new(StatusCode::CONFLICT, "STATE_CONFLICT", msg, None)
             }
+            DomainError::AlreadyInflight(msg) => {
+                Self::new(StatusCode::CONFLICT, "ALREADY_INFLIGHT", msg, None)
+            }
             DomainError::RateLimited { retry_after_secs } => Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "RATE_LIMITED",

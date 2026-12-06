@@ -28,6 +28,9 @@ pub enum DomainError {
     #[error("state conflict: {0}")]
     Conflict(String),
 
+    #[error("payment already inflight: {0}")]
+    AlreadyInflight(String),
+
     #[error("rate limit exceeded")]
     RateLimited { retry_after_secs: u64 },
 

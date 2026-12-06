@@ -1,18 +1,19 @@
 //! Upload orchestration service coordinating RAM attestation, Hold Invoice issuance,
 //! blob persistence, volatile `PreimageVault`, and SQLite commit (`FR-1`..`FR-4`, `AD-4`..`AD-6`).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::{
-    AppConfig, DEFAULT_FINAL_EXPIRY_DELTA_MS, MAX_JS_SAFE_INTEGER,
+    AppConfig, DEFAULT_FINAL_EXPIRY_DELTA_MS, DEFAULT_MAX_FEE_RATE_PPM, MAX_JS_SAFE_INTEGER,
 };
 use crate::application::state_coordinator::{
     DropStateCoordinator, DropStatusEvent, is_ttl_expired,
@@ -22,12 +23,28 @@ use crate::domain::attest::{
 };
 use crate::domain::error::DomainError;
 use crate::domain::models::{
-    AttestationManifest, DropId, DropRecord, DropStatus, HoldInvoiceParams, UdtTypeScript,
+    AttestationManifest, DropId, DropRecord, DropStatus, FiberPaymentStatus, HoldInvoiceParams,
+    UdtTypeScript,
 };
 use crate::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 use crate::domain::pricing::calculate_pricing;
 
 const WORKER_BUSY_RETRY_AFTER_SECS: u64 = 5;
+const DEMO_PAY_MAX_FEE_OVERHEAD_BASE: u64 = 1_000;
+const DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD: usize = 64;
+const DEMO_PAY_PRUNE_COOLDOWN: Duration = Duration::from_secs(5);
+
+struct DemoPayInflightEntry {
+    expiry_unix: i64,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct DemoPayInflightMap {
+    entries: HashMap<DropId, DemoPayInflightEntry>,
+    next_seq: u64,
+    last_prune: Option<Instant>,
+}
 
 /// Input payload passed to [`DropService::create_drop_with_permit`].
 pub struct CreateDropInput {
@@ -114,6 +131,8 @@ pub struct DropService {
     preimage_vault: Arc<dyn PreimageVault>,
     state_coordinator: Arc<DropStateCoordinator>,
     attestation_semaphore: Arc<Semaphore>,
+    rebalance_lock: Arc<RwLock<()>>,
+    demo_pay_inflight: Arc<Mutex<DemoPayInflightMap>>,
 }
 
 impl DropService {
@@ -159,7 +178,23 @@ impl DropService {
             preimage_vault,
             state_coordinator,
             attestation_semaphore: Arc::new(Semaphore::new(1)),
+            rebalance_lock: Arc::new(RwLock::new(())),
+            demo_pay_inflight: Arc::new(Mutex::new(DemoPayInflightMap::default())),
         }
+    }
+
+    /// Attaches a shared `rebalance_lock` so `demo-pay` acquires `.read().await`
+    /// while circular auto-rebalance acquires `.write().await` (`AD-9`, `P1-020`).
+    #[must_use]
+    pub fn with_rebalance_lock(mut self, rebalance_lock: Arc<RwLock<()>>) -> Self {
+        self.rebalance_lock = rebalance_lock;
+        self
+    }
+
+    /// Returns the shared `rebalance_lock` wired into this service.
+    #[must_use]
+    pub fn rebalance_lock(&self) -> &Arc<RwLock<()>> {
+        &self.rebalance_lock
     }
 
     /// Returns the shared [`DropStateCoordinator`] wired into this service.
@@ -234,6 +269,198 @@ impl DropService {
             settled_preimage_hex,
             manifest,
         })
+    }
+
+    /// Initiates a Mode B single-flight `demo-pay` via `Buyer fnn` `send_payment` using the
+    /// current system Unix timestamp (`FR-10`, `AD-3`, `AD-7`, `P1-020`).
+    pub async fn demo_pay(&self, raw_id: &str) -> Result<(), DomainError> {
+        self.demo_pay_at(raw_id, current_unix_secs()).await
+    }
+
+    /// Initiates a Mode B single-flight `demo-pay` enforcing TTL/expiry bounds at `now_unix`.
+    ///
+    /// Lock ordering invariant: always acquires per-drop `lifecycle_lock` BEFORE `rebalance_lock.read()`.
+    pub async fn demo_pay_at(&self, raw_id: &str, now_unix: i64) -> Result<(), DomainError> {
+        let drop_id = DropId::parse(raw_id)
+            .map_err(|_| DomainError::NotFound("Requested drop was not found".to_string()))?;
+
+        // 1. Non-blocking per-drop single-flight lock BEFORE waiting on rebalance_lock.
+        let lifecycle_guard = self
+            .state_coordinator
+            .try_acquire_lifecycle_lock(&drop_id)
+            .await
+            .map_err(|_| {
+                DomainError::AlreadyInflight(format!(
+                    "drop {drop_id} already has a payment or lifecycle transition in flight"
+                ))
+            })?;
+
+        // 2. Load record and enforce existence + 7-day TTL boundary.
+        let Some(record) = self.drop_repo.get_drop(&drop_id).await? else {
+            self.demo_pay_inflight.lock().await.entries.remove(&drop_id);
+            return Err(DomainError::NotFound(
+                "Requested drop was not found".to_string(),
+            ));
+        };
+
+        if is_ttl_expired(record.created_at, self.config.blob_ttl_secs, now_unix) {
+            self.demo_pay_inflight.lock().await.entries.remove(&drop_id);
+            return Err(DomainError::NotFound(
+                "Requested drop has expired".to_string(),
+            ));
+        }
+
+        // 3. Enforce Pending status and Hold Invoice expiry before checking inflight/sending payment.
+        if record.status != DropStatus::Pending {
+            self.demo_pay_inflight.lock().await.entries.remove(&drop_id);
+            return Err(DomainError::Conflict(format!(
+                "drop {drop_id} cannot initiate demo-pay from status {:?}",
+                record.status
+            )));
+        }
+
+        if now_unix >= record.expiry_unix {
+            self.demo_pay_inflight.lock().await.entries.remove(&drop_id);
+            return Err(DomainError::Conflict(
+                "Hold Invoice has already expired".to_string(),
+            ));
+        }
+
+        // 4. Sequential sub-500ms duplicate guard (between 202 Inflight and Pending -> Held watcher tick).
+        let (already_inflight, prune_cutoff_seq) = {
+            let mut guard = self.demo_pay_inflight.lock().await;
+            if guard.entries.len() >= DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD {
+                guard
+                    .entries
+                    .retain(|_, entry| now_unix < entry.expiry_unix);
+            }
+            let contains = guard.entries.contains_key(&drop_id);
+            let should_prune = guard.entries.len() >= DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD
+                && guard
+                    .last_prune
+                    .is_none_or(|t| t.elapsed() >= DEMO_PAY_PRUNE_COOLDOWN);
+            let cutoff_seq = if should_prune {
+                Some(guard.next_seq)
+            } else {
+                None
+            };
+            (contains, cutoff_seq)
+        };
+
+        if already_inflight {
+            match self
+                .fiber_gateway
+                .buyer_get_payment(&record.payment_hash)
+                .await
+            {
+                Ok(res) if res.status == FiberPaymentStatus::Failed => {
+                    self.demo_pay_inflight.lock().await.entries.remove(&drop_id);
+                }
+                Ok(_) | Err(_) => {
+                    return Err(DomainError::AlreadyInflight(format!(
+                        "drop {drop_id} demo-pay is already in flight"
+                    )));
+                }
+            }
+        }
+
+        if let Some(cutoff_seq) = prune_cutoff_seq
+            && let Ok(active_drops) = self.drop_repo.list_active_drops().await
+        {
+            let active_pending: HashSet<DropId> = active_drops
+                .into_iter()
+                .filter(|d| {
+                    d.status == DropStatus::Pending
+                        && !is_ttl_expired(d.created_at, self.config.blob_ttl_secs, now_unix)
+                })
+                .map(|d| d.drop_id)
+                .collect();
+            let mut guard = self.demo_pay_inflight.lock().await;
+            guard.last_prune = Some(Instant::now());
+            guard
+                .entries
+                .retain(|id, entry| entry.seq >= cutoff_seq || active_pending.contains(id));
+        }
+
+        let fee_base = record.fee_base.parse::<u64>().map_err(|err| {
+            DomainError::Internal(format!(
+                "corrupt fee_base for {}: {err}",
+                record.drop_id
+            ))
+        })?;
+        let max_fee_amount = fee_base.saturating_add(DEMO_PAY_MAX_FEE_OVERHEAD_BASE);
+
+        // 5. Acquire rebalance_lock.read() strictly AFTER lifecycle_lock (`P1-020`), and BEFORE
+        //    inserting into demo_pay_inflight so caller cancellation while waiting cannot wedge the drop.
+        let rebalance_read = self.rebalance_lock.clone().read_owned().await;
+
+        {
+            let mut guard = self.demo_pay_inflight.lock().await;
+            let seq = guard.next_seq;
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            guard.entries.insert(
+                drop_id.clone(),
+                DemoPayInflightEntry {
+                    expiry_unix: record.expiry_unix,
+                    seq,
+                },
+            );
+        }
+
+        let fiber_gateway = Arc::clone(&self.fiber_gateway);
+        let demo_pay_inflight = Arc::clone(&self.demo_pay_inflight);
+        let hold_invoice = record.hold_invoice;
+        let payment_hash = record.payment_hash;
+        let drop_id_for_task = drop_id.clone();
+
+        // Execute send_payment + failure cleanup in a non-cancellable task holding the owned locks
+        // so HTTP client disconnects mid-RPC cannot strand locks or demo_pay_inflight state.
+        let join_res = tokio::spawn(async move {
+            let _lifecycle_guard = lifecycle_guard;
+            let _rebalance_read = rebalance_read;
+
+            match fiber_gateway
+                .buyer_send_payment(&hold_invoice, max_fee_amount, DEFAULT_MAX_FEE_RATE_PPM)
+                .await
+            {
+                Ok(result) if result.status == FiberPaymentStatus::Failed => {
+                    demo_pay_inflight
+                        .lock()
+                        .await
+                        .entries
+                        .remove(&drop_id_for_task);
+                    Err(DomainError::UpstreamRpc(format!(
+                        "[fnn-buyer] send_payment failed immediately for {drop_id_for_task}"
+                    )))
+                }
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let keep_inflight = matches!(
+                        fiber_gateway.buyer_get_payment(&payment_hash).await,
+                        Ok(res) if res.status != FiberPaymentStatus::Failed
+                    );
+                    if !keep_inflight {
+                        demo_pay_inflight
+                            .lock()
+                            .await
+                            .entries
+                            .remove(&drop_id_for_task);
+                    }
+                    Err(err)
+                }
+            }
+        })
+        .await;
+
+        match join_res {
+            Ok(result) => result,
+            Err(join_err) => {
+                self.demo_pay_inflight.lock().await.entries.remove(&drop_id);
+                Err(DomainError::Internal(format!(
+                    "demo-pay task panicked for {drop_id}: {join_err}"
+                )))
+            }
+        }
     }
 
     /// Attempts non-blocking acquisition of the single-slot attestation `Semaphore`.

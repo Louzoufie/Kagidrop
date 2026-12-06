@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Extension, Json, Router,
-    body::Body,
+    body::{Body, to_bytes},
     extract::multipart::{Field, Multipart, MultipartError, MultipartRejection},
     extract::{ConnectInfo, DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header},
@@ -48,6 +48,7 @@ const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// 265 MiB multipart framing ceiling matching Caddy's `max_size` (`AD-4`, `NFR-7`).
 pub const MAX_MULTIPART_BODY_BYTES: usize = 265 * 1024 * 1024;
+const MAX_DEMO_PAY_BODY_BYTES: usize = 4 * 1024;
 const MAX_PRICE_FIELD_BYTES: usize = 64;
 const MULTIPART_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const OVERALL_MULTIPART_TIMEOUT: Duration = Duration::from_secs(60);
@@ -63,6 +64,7 @@ pub struct AppState {
     pub drop_service: Option<Arc<DropService>>,
     pub state_coordinator: Option<Arc<DropStateCoordinator>>,
     pub drops_rate_limiter: Arc<IpRateLimiter>,
+    pub demo_pay_rate_limiter: Arc<IpRateLimiter>,
 }
 
 #[derive(Clone, Copy)]
@@ -81,12 +83,27 @@ struct CreateDropResponseDto<'a> {
     manifest: &'a AttestationManifest,
 }
 
+#[derive(Serialize)]
+struct DemoPayResponseDto {
+    status: &'static str,
+}
+
+fn build_rate_limiters(config: &AppConfig) -> (Arc<IpRateLimiter>, Arc<IpRateLimiter>) {
+    (
+        Arc::new(IpRateLimiter::new(
+            config.rate_limit_drops_per_min,
+            config.rate_limit_drops_burst,
+        )),
+        Arc::new(IpRateLimiter::new(
+            config.rate_limit_demo_pay_per_min,
+            config.rate_limit_demo_pay_burst,
+        )),
+    )
+}
+
 /// Builds the Axum router with `GET /api/config`, scrubbed HTTP tracing, and canonical JSON fallbacks.
 pub fn build_router(config: Arc<AppConfig>) -> Router {
-    let drops_rate_limiter = Arc::new(IpRateLimiter::new(
-        config.rate_limit_drops_per_min,
-        config.rate_limit_drops_burst,
-    ));
+    let (drops_rate_limiter, demo_pay_rate_limiter) = build_rate_limiters(&config);
     build_router_with_state(AppState {
         config,
         blob_store: None,
@@ -94,6 +111,7 @@ pub fn build_router(config: Arc<AppConfig>) -> Router {
         drop_service: None,
         state_coordinator: None,
         drops_rate_limiter,
+        demo_pay_rate_limiter,
     })
 }
 
@@ -103,10 +121,7 @@ pub fn build_router_with_storage(
     blob_store: Arc<dyn BlobStore>,
     drop_repo: Arc<dyn DropRepository>,
 ) -> Router {
-    let drops_rate_limiter = Arc::new(IpRateLimiter::new(
-        config.rate_limit_drops_per_min,
-        config.rate_limit_drops_burst,
-    ));
+    let (drops_rate_limiter, demo_pay_rate_limiter) = build_rate_limiters(&config);
     build_router_with_state(AppState {
         config,
         blob_store: Some(blob_store),
@@ -114,6 +129,7 @@ pub fn build_router_with_storage(
         drop_service: None,
         state_coordinator: None,
         drops_rate_limiter,
+        demo_pay_rate_limiter,
     })
 }
 
@@ -142,10 +158,7 @@ pub fn build_router_with_drop_service(
     drop_repo: Arc<dyn DropRepository>,
     drop_service: Arc<DropService>,
 ) -> Router {
-    let drops_rate_limiter = Arc::new(IpRateLimiter::new(
-        config.rate_limit_drops_per_min,
-        config.rate_limit_drops_burst,
-    ));
+    let (drops_rate_limiter, demo_pay_rate_limiter) = build_rate_limiters(&config);
     let state_coordinator = Arc::clone(drop_service.state_coordinator());
     build_router_with_state(AppState {
         config,
@@ -154,6 +167,7 @@ pub fn build_router_with_drop_service(
         drop_service: Some(drop_service),
         state_coordinator: Some(state_coordinator),
         drops_rate_limiter,
+        demo_pay_rate_limiter,
     })
 }
 
@@ -165,10 +179,7 @@ pub fn build_router_with_coordinator(
     drop_repo: Arc<dyn DropRepository>,
     state_coordinator: Arc<DropStateCoordinator>,
 ) -> Router {
-    let drops_rate_limiter = Arc::new(IpRateLimiter::new(
-        config.rate_limit_drops_per_min,
-        config.rate_limit_drops_burst,
-    ));
+    let (drops_rate_limiter, demo_pay_rate_limiter) = build_rate_limiters(&config);
     build_router_with_state(AppState {
         config,
         blob_store: Some(blob_store),
@@ -176,6 +187,7 @@ pub fn build_router_with_coordinator(
         drop_service: None,
         state_coordinator: Some(state_coordinator),
         drops_rate_limiter,
+        demo_pay_rate_limiter,
     })
 }
 
@@ -191,11 +203,13 @@ fn build_router_with_state(state: AppState) -> Router {
     });
 
     let post_drop_route = post(post_drop).layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES));
+    let demo_pay_route = post(post_demo_pay).layer(DefaultBodyLimit::max(MAX_DEMO_PAY_BODY_BYTES));
 
     Router::new()
         .route("/api/config", get(get_config))
         .route("/api/drops", post_drop_route)
         .route("/api/drops/{id}", get(get_drop_metadata))
+        .route("/api/drops/{id}/demo-pay", demo_pay_route)
         .route("/api/drops/{id}/events", get(get_drop_events))
         .route("/api/drops/{id}/preview", get(get_drop_preview))
         .route("/api/drops/{id}/ciphertext", get(get_drop_ciphertext))
@@ -519,6 +533,59 @@ async fn get_drop_metadata(
         ),
     ];
     Ok((StatusCode::OK, headers, Json(metadata)).into_response())
+}
+
+async fn post_demo_pay(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let Some(drop_service) = state.drop_service.as_ref() else {
+        return Err(ApiError::from(DomainError::ServiceUnavailable {
+            message: "Demo payment service is not configured".to_string(),
+            retry_after_secs: Some(5),
+        }));
+    };
+
+    let client_ip = extract_client_ip(&headers, connect_info.map(|ext| ext.0.0));
+    state.demo_pay_rate_limiter.check(client_ip).await?;
+
+    let body = to_bytes(body, MAX_DEMO_PAY_BODY_BYTES).await.map_err(|_| {
+        ApiError::from(DomainError::PayloadTooLarge(
+            "demo-pay request body exceeds 4 KiB ceiling".to_string(),
+        ))
+    })?;
+
+    if !body.iter().all(u8::is_ascii_whitespace) {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|err| {
+            ApiError::from(DomainError::InvalidInput(format!(
+                "invalid JSON body for demo-pay: {err}"
+            )))
+        })?;
+        if !parsed.is_object() {
+            return Err(ApiError::from(DomainError::InvalidInput(
+                "demo-pay request body must be a JSON object".to_string(),
+            )));
+        }
+    }
+
+    drop_service.demo_pay(&id).await?;
+
+    let resp_headers = [
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    Ok((
+        StatusCode::ACCEPTED,
+        resp_headers,
+        Json(DemoPayResponseDto { status: "Inflight" }),
+    )
+        .into_response())
 }
 
 async fn get_drop_events(
