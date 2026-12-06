@@ -1,6 +1,6 @@
 /**
- * Typed HTTP client for KagiDrop Seller Drop Studio (`GET /api/config`, `POST /api/drops`,
- * and lifecycle endpoints `/cancel`, `/reissue`).
+ * Typed HTTP client for KagiDrop Studio & Buyer Delivery (`GET /api/config`, `POST /api/drops`,
+ * `GET /api/drops/:id`, and lifecycle endpoints `/cancel`, `/reissue`).
  */
 
 import {
@@ -8,6 +8,8 @@ import {
   formatByteLimit,
   type AcceptedFileType,
 } from "./file-validation.ts";
+import { isExactAdditivePricing } from "./pricing.ts";
+import { SALT_B64URL_RE } from "./salt.ts";
 
 export type DropStatus =
   | "Pending"
@@ -67,6 +69,22 @@ export interface ReissueDropResponseDto {
   manifest: AttestationManifest;
 }
 
+export interface PublicDropMetadataDto {
+  drop_id: string;
+  status: DropStatus;
+  is_demo: boolean;
+  hold_invoice: string;
+  preview_url: string;
+  ciphertext_url: string;
+  net_udt_base: string;
+  fee_base: string;
+  buyer_total_base: string;
+  expires_at: number;
+  can_reissue: boolean;
+  settled_preimage_hex: string | null;
+  manifest: AttestationManifest;
+}
+
 export interface ApiErrorEnvelope {
   error?: {
     code?: string;
@@ -84,7 +102,15 @@ const CONFIG_TIMEOUT_MS = 8_000;
 const UPLOAD_TIMEOUT_MS = 120_000;
 const ACTION_TIMEOUT_MS = 15_000;
 const STATUS_TIMEOUT_MS = 10_000;
-const SALT_B64URL_RE = /^[A-Za-z0-9_-]{22}$/;
+const MAX_ZIP_ENTRIES = 5_000;
+const UNSIGNED_DIGITS_RE = /^\d+$/;
+const LOWERCASE_HEX_64_RE = /^[0-9a-f]{64}$/;
+const VALID_FILE_TYPES = new Set<AcceptedFileType>([
+  "png",
+  "jpeg",
+  "webp",
+  "zip",
+]);
 const VALID_DROP_STATUSES = new Set<DropStatus>([
   "Pending",
   "Held",
@@ -134,6 +160,97 @@ function isValidManifestSummary(raw: unknown): raw is AttestationManifest {
     typeof obj.filename === "string" &&
     obj.filename.trim().length > 0
   );
+}
+
+function isSafeDropResourceUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (trimmed.startsWith("/api/drops/")) {
+    return !trimmed.startsWith("//");
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") {
+      return true;
+    }
+    return (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]")
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function parseJsonPayload(
+  res: Response,
+  fallbackMessage: string
+): Promise<unknown> {
+  try {
+    return await res.json();
+  } catch {
+    throw new SellerApiError(502, "INVALID_RESPONSE", fallbackMessage);
+  }
+}
+
+function isValidPublicManifestShape(raw: unknown): raw is AttestationManifest {
+  if (!raw || typeof raw !== "object") {
+    return false;
+  }
+  const obj = raw as Partial<AttestationManifest>;
+  if (
+    typeof obj.version !== "string" ||
+    typeof obj.drop_id !== "string" ||
+    obj.drop_id.trim().length === 0 ||
+    typeof obj.file_type !== "string" ||
+    !VALID_FILE_TYPES.has(obj.file_type as AcceptedFileType) ||
+    typeof obj.filename !== "string" ||
+    obj.filename.trim().length === 0 ||
+    typeof obj.plaintext_size_bytes !== "number" ||
+    !Number.isSafeInteger(obj.plaintext_size_bytes) ||
+    obj.plaintext_size_bytes < 0 ||
+    typeof obj.plaintext_sha256 !== "string" ||
+    typeof obj.ciphertext_sha256 !== "string" ||
+    typeof obj.preview_sha256 !== "string" ||
+    typeof obj.payment_hash !== "string" ||
+    typeof obj.hash_algorithm !== "string" ||
+    typeof obj.udt_amount !== "string" ||
+    typeof obj.expiry_unix !== "number" ||
+    !Number.isSafeInteger(obj.expiry_unix) ||
+    obj.expiry_unix <= 0 ||
+    typeof obj.zip_entries_count !== "number" ||
+    !Number.isSafeInteger(obj.zip_entries_count) ||
+    obj.zip_entries_count < 0 ||
+    !Array.isArray(obj.zip_entries) ||
+    obj.zip_entries_count !== obj.zip_entries.length ||
+    obj.zip_entries.length > MAX_ZIP_ENTRIES ||
+    (obj.file_type !== "zip" && obj.zip_entries.length > 0) ||
+    typeof obj.worker_pubkey_ed25519 !== "string" ||
+    typeof obj.worker_signature !== "string"
+  ) {
+    return false;
+  }
+
+  for (const entry of obj.zip_entries) {
+    if (
+      !entry ||
+      typeof entry !== "object" ||
+      typeof (entry as Partial<ZipEntryMeta>).path !== "string" ||
+      (entry as Partial<ZipEntryMeta>).path!.trim().length === 0 ||
+      typeof (entry as Partial<ZipEntryMeta>).size_bytes !== "number" ||
+      !Number.isSafeInteger((entry as Partial<ZipEntryMeta>).size_bytes) ||
+      (entry as Partial<ZipEntryMeta>).size_bytes! < 0 ||
+      typeof (entry as Partial<ZipEntryMeta>).sha256 !== "string"
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 export class SellerApiError extends Error {
@@ -305,6 +422,49 @@ function validateDropStatusResponse(raw: unknown): { status: DropStatus } {
   return { status: obj.status as DropStatus };
 }
 
+function validatePublicDropMetadataDto(raw: unknown): PublicDropMetadataDto {
+  if (!raw || typeof raw !== "object") {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response loading drop metadata.");
+  }
+  const obj = raw as Partial<PublicDropMetadataDto>;
+  if (
+    typeof obj.drop_id !== "string" ||
+    obj.drop_id.trim().length === 0 ||
+    typeof obj.status !== "string" ||
+    !VALID_DROP_STATUSES.has(obj.status as DropStatus) ||
+    typeof obj.is_demo !== "boolean" ||
+    typeof obj.hold_invoice !== "string" ||
+    obj.hold_invoice.trim().length === 0 ||
+    typeof obj.preview_url !== "string" ||
+    !isSafeDropResourceUrl(obj.preview_url) ||
+    typeof obj.ciphertext_url !== "string" ||
+    !isSafeDropResourceUrl(obj.ciphertext_url) ||
+    typeof obj.net_udt_base !== "string" ||
+    !UNSIGNED_DIGITS_RE.test(obj.net_udt_base) ||
+    typeof obj.fee_base !== "string" ||
+    !UNSIGNED_DIGITS_RE.test(obj.fee_base) ||
+    typeof obj.buyer_total_base !== "string" ||
+    !UNSIGNED_DIGITS_RE.test(obj.buyer_total_base) ||
+    !isExactAdditivePricing(
+      BigInt(obj.net_udt_base),
+      BigInt(obj.fee_base),
+      BigInt(obj.buyer_total_base)
+    ) ||
+    typeof obj.expires_at !== "number" ||
+    !Number.isSafeInteger(obj.expires_at) ||
+    obj.expires_at <= 0 ||
+    typeof obj.can_reissue !== "boolean" ||
+    (obj.settled_preimage_hex !== null &&
+      (typeof obj.settled_preimage_hex !== "string" ||
+        !LOWERCASE_HEX_64_RE.test(obj.settled_preimage_hex))) ||
+    !isValidPublicManifestShape(obj.manifest)
+  ) {
+    throw new SellerApiError(502, "INVALID_RESPONSE", "Drop metadata payload failed validation.");
+  }
+
+  return obj as PublicDropMetadataDto;
+}
+
 /**
  * Fetches active runtime caps (`max_upload_bytes`, `can_reissue_enabled`) with `no-store` and bounded timeout.
  */
@@ -323,7 +483,9 @@ export async function fetchPublicConfig(
     if (!res.ok) {
       throw await parseErrorResponse(res);
     }
-    return validatePublicConfigDto(await res.json());
+    return validatePublicConfigDto(
+      await parseJsonPayload(res, "Invalid configuration payload received from server.")
+    );
   } finally {
     clearTimeout(timer);
   }
@@ -363,14 +525,46 @@ export async function createAtomicDrop({
     if (!res.ok) {
       throw await parseErrorResponse(res, { maxUploadBytes });
     }
-    return validateCreateDropResponse(await res.json());
+    return validateCreateDropResponse(
+      await parseJsonPayload(res, "Unexpected server response creating drop.")
+    );
   } finally {
     timeout.cleanup();
   }
 }
 
 /**
- * Fetches current non-secret lifecycle status via `GET /api/drops/:id/status`.
+ * Fetches full public non-secret drop metadata and signed Attestation Manifest via `GET /api/drops/:id`.
+ */
+export async function fetchPublicDrop({
+  dropId,
+  signal,
+  fetchImpl = fetch,
+}: {
+  dropId: string;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<PublicDropMetadataDto> {
+  const timeout = createTimeoutSignal(STATUS_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchImpl(`/api/drops/${encodeURIComponent(dropId)}`, {
+      method: "GET",
+      cache: "no-store",
+      signal: timeout.signal,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return validatePublicDropMetadataDto(
+      await parseJsonPayload(res, "Unexpected server response loading drop metadata.")
+    );
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+/**
+ * Fetches current non-secret lifecycle status via canonical `GET /api/drops/:id`.
  */
 export async function fetchDropStatus({
   dropId,
@@ -383,7 +577,7 @@ export async function fetchDropStatus({
 }): Promise<{ status: DropStatus }> {
   const timeout = createTimeoutSignal(STATUS_TIMEOUT_MS, signal);
   try {
-    const res = await fetchImpl(`/api/drops/${encodeURIComponent(dropId)}/status`, {
+    const res = await fetchImpl(`/api/drops/${encodeURIComponent(dropId)}`, {
       method: "GET",
       cache: "no-store",
       signal: timeout.signal,
@@ -391,7 +585,9 @@ export async function fetchDropStatus({
     if (!res.ok) {
       throw await parseErrorResponse(res);
     }
-    return validateDropStatusResponse(await res.json());
+    return validateDropStatusResponse(
+      await parseJsonPayload(res, "Unexpected server response checking drop status.")
+    );
   } finally {
     timeout.cleanup();
   }
@@ -427,7 +623,9 @@ export async function cancelAtomicDrop({
     if (!res.ok) {
       throw await parseErrorResponse(res);
     }
-    return validateCancelDropResponse(await res.json());
+    return validateCancelDropResponse(
+      await parseJsonPayload(res, "Unexpected server response cancelling drop.")
+    );
   } finally {
     timeout.cleanup();
   }
@@ -463,7 +661,9 @@ export async function reissueAtomicDrop({
     if (!res.ok) {
       throw await parseErrorResponse(res);
     }
-    return validateReissueDropResponse(await res.json());
+    return validateReissueDropResponse(
+      await parseJsonPayload(res, "Unexpected server response reissuing invoice.")
+    );
   } finally {
     timeout.cleanup();
   }

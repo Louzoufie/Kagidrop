@@ -4,6 +4,7 @@
  */
 
 import type { AttestationManifest, DropStatus } from "./api-client.ts";
+import { SALT_B64URL_RE } from "./salt.ts";
 
 const ACTIVE_DROP_KEY = "kagidrop:seller:active_drop_id";
 const DROP_RECORD_PREFIX = "kagidrop:seller:drop:";
@@ -15,7 +16,6 @@ const VALID_DROP_STATUSES = new Set<DropStatus>([
   "Expired",
 ]);
 const UNSIGNED_DIGITS_RE = /^\d+$/;
-const SALT_B64URL_RE = /^[A-Za-z0-9_-]{22}$/;
 
 export interface StorageLike {
   getItem(key: string): string | null;

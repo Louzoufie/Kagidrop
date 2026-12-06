@@ -39,7 +39,13 @@
   }
 
   html:has([data-route-scroll-padding="buyer"]) {
-    scroll-padding-top: 136px;
+    scroll-padding-top: 152px;
+  }
+
+  @media (min-width: 820px) {
+    html:has([data-route-scroll-padding="buyer"]) {
+      scroll-padding-top: 136px;
+    }
   }
 
   html:has(dialog[open]) {
@@ -118,6 +124,15 @@ dialog.vault-dialog[open] {
   max-height: min(85dvh, 680px);
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+dialog.vault-dialog--wide {
+  width: min(960px, calc(100vw - 32px));
+  max-width: min(960px, calc(100vw - 32px));
+}
+
+dialog.vault-dialog--wide[open] {
+  max-height: 90dvh;
 }
 
 dialog.vault-dialog::backdrop {

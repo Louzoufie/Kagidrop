@@ -5,6 +5,7 @@ import {
   createAtomicDrop,
   fetchDropStatus,
   fetchPublicConfig,
+  fetchPublicDrop,
   reissueAtomicDrop,
   SellerApiError,
 } from "./api-client.ts";
@@ -430,12 +431,47 @@ test("api-client validates cleanName override, JSON 413 messages, malformed resp
     (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
   );
 
-  // fetchDropStatus validates status and propagates 404
+  // fetchDropStatus calls canonical GET /api/drops/:id, validates full DTO/status, and propagates 404
   const st = await fetchDropStatus({
     dropId: "kd_01JE0ABC1234567890XYZ123",
-    fetchImpl: async (url) => {
-      assert.equal(url, "/api/drops/kd_01JE0ABC1234567890XYZ123/status");
-      return new Response(JSON.stringify({ status: "Held" }), { status: 200 });
+    fetchImpl: async (url, init) => {
+      assert.equal(url, "/api/drops/kd_01JE0ABC1234567890XYZ123");
+      assert.equal(init?.cache, "no-store");
+      return new Response(
+        JSON.stringify({
+          drop_id: "kd_01JE0ABC1234567890XYZ123",
+          status: "Held",
+          is_demo: true,
+          hold_invoice: "fib1q8x7k2example",
+          preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
+          ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
+          net_udt_base: "150000000",
+          fee_base: "2250000",
+          buyer_total_base: "152250000",
+          expires_at: 1_800_000_000,
+          can_reissue: false,
+          settled_preimage_hex: null,
+          manifest: {
+            version: "1.0",
+            drop_id: "kd_01JE0ABC1234567890XYZ123",
+            file_type: "png",
+            filename: "hero.png",
+            plaintext_size_bytes: 1024,
+            plaintext_sha256: "a".repeat(64),
+            ciphertext_sha256: "b".repeat(64),
+            preview_sha256: "c".repeat(64),
+            payment_hash: "d".repeat(64),
+            hash_algorithm: "sha256",
+            udt_amount: "150000000",
+            expiry_unix: 1_800_000_000,
+            zip_entries_count: 0,
+            zip_entries: [],
+            worker_pubkey_ed25519: "e".repeat(64),
+            worker_signature: "f".repeat(128),
+          },
+        }),
+        { status: 200 }
+      );
     },
   });
   assert.equal(st.status, "Held");
@@ -459,5 +495,251 @@ test("api-client validates cleanName override, JSON 413 messages, malformed resp
         fetchImpl: async () => new Response(JSON.stringify({ status: "BadState" }), { status: 200 }),
       }),
     (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+  );
+});
+
+test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates payload, and preserves 404/503", async () => {
+  let capturedUrl = "";
+  let capturedInit: RequestInit | undefined;
+
+  const publicDrop = await fetchPublicDrop({
+    dropId: "kd_01JE0ABC1234567890XYZ123",
+    fetchImpl: async (url, init) => {
+      capturedUrl = String(url);
+      capturedInit = init;
+      return new Response(
+        JSON.stringify({
+          drop_id: "kd_01JE0ABC1234567890XYZ123",
+          status: "Pending",
+          is_demo: true,
+          hold_invoice: "fib1q8x7k2example",
+          preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
+          ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
+          net_udt_base: "150000000",
+          fee_base: "2250000",
+          buyer_total_base: "152250000",
+          expires_at: 1_800_000_000,
+          can_reissue: false,
+          settled_preimage_hex: null,
+          manifest: {
+            version: "1.0",
+            drop_id: "kd_01JE0ABC1234567890XYZ123",
+            file_type: "png",
+            filename: "hero.png",
+            plaintext_size_bytes: 1024,
+            plaintext_sha256: "a".repeat(64),
+            ciphertext_sha256: "b".repeat(64),
+            preview_sha256: "c".repeat(64),
+            payment_hash: "d".repeat(64),
+            hash_algorithm: "sha256",
+            udt_amount: "150000000",
+            expiry_unix: 1_800_000_000,
+            zip_entries_count: 0,
+            zip_entries: [],
+            worker_pubkey_ed25519: "e".repeat(64),
+            worker_signature: "f".repeat(128),
+          },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+
+  assert.equal(capturedUrl, "/api/drops/kd_01JE0ABC1234567890XYZ123");
+  assert.equal(capturedInit?.cache, "no-store");
+  assert.equal(publicDrop.status, "Pending");
+  assert.equal(publicDrop.is_demo, true);
+  assert.equal(publicDrop.buyer_total_base, "152250000");
+
+  await assert.rejects(
+    () =>
+      fetchPublicDrop({
+        dropId: "kd_missing",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: { code: "NOT_FOUND", message: "Drop not found" },
+            }),
+            { status: 404 }
+          ),
+      }),
+    (err: unknown) => err instanceof SellerApiError && err.status === 404 && err.code === "NOT_FOUND"
+  );
+
+  await assert.rejects(
+    () =>
+      fetchPublicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Database busy",
+                retry_after_secs: 5,
+              },
+            }),
+            { status: 503, headers: { "Retry-After": "5" } }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError &&
+      err.status === 503 &&
+      err.retryAfterSecs === 5
+  );
+
+  await assert.rejects(
+    () =>
+      fetchPublicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              drop_id: "kd_01JE0ABC1234567890XYZ123",
+              status: "Pending",
+              net_udt_base: "not-digits",
+            }),
+            { status: 200 }
+          ),
+      }),
+    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+  );
+
+  // Settled ZIP drop with revealed preimage and populated zip_entries passes strict DTO validation
+  const settledZip = await fetchPublicDrop({
+    dropId: "kd_01JE0ABC1234567890ZIP999",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          drop_id: "kd_01JE0ABC1234567890ZIP999",
+          status: "Settled",
+          is_demo: false,
+          hold_invoice: "fib1settledinvoice",
+          preview_url: "https://cdn.kagidrop.example/previews/kd_01JE0ABC1234567890ZIP999.png",
+          ciphertext_url: "/api/drops/kd_01JE0ABC1234567890ZIP999/ciphertext",
+          net_udt_base: "150000000",
+          fee_base: "2250000",
+          buyer_total_base: "152250000",
+          expires_at: 1_800_000_000,
+          can_reissue: false,
+          settled_preimage_hex: "9".repeat(64),
+          manifest: {
+            version: "1.0",
+            drop_id: "kd_01JE0ABC1234567890ZIP999",
+            file_type: "zip",
+            filename: "kit.zip",
+            plaintext_size_bytes: 4096,
+            plaintext_sha256: "a".repeat(64),
+            ciphertext_sha256: "b".repeat(64),
+            preview_sha256: "c".repeat(64),
+            payment_hash: "d".repeat(64),
+            hash_algorithm: "sha256",
+            udt_amount: "150000000",
+            expiry_unix: 1_800_000_000,
+            zip_entries_count: 1,
+            zip_entries: [
+              { path: "assets/banner.png", size_bytes: 2048, sha256: "1".repeat(64) },
+            ],
+            worker_pubkey_ed25519: "e".repeat(64),
+            worker_signature: "f".repeat(128),
+          },
+        }),
+        { status: 200 }
+      ),
+  });
+  assert.equal(settledZip.status, "Settled");
+  assert.equal(settledZip.settled_preimage_hex, "9".repeat(64));
+  assert.equal(settledZip.manifest.zip_entries.length, 1);
+
+  const validBasePayload = {
+    drop_id: "kd_01JE0ABC1234567890XYZ123",
+    status: "Pending",
+    is_demo: true,
+    hold_invoice: "fib1q8x7k2example",
+    preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
+    ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
+    net_udt_base: "150000000",
+    fee_base: "2250000",
+    buyer_total_base: "152250000",
+    expires_at: 1_800_000_000,
+    can_reissue: false,
+    settled_preimage_hex: null,
+    manifest: {
+      version: "1.0",
+      drop_id: "kd_01JE0ABC1234567890XYZ123",
+      file_type: "png",
+      filename: "hero.png",
+      plaintext_size_bytes: 1024,
+      plaintext_sha256: "a".repeat(64),
+      ciphertext_sha256: "b".repeat(64),
+      preview_sha256: "c".repeat(64),
+      payment_hash: "d".repeat(64),
+      hash_algorithm: "sha256",
+      udt_amount: "150000000",
+      expiry_unix: 1_800_000_000,
+      zip_entries_count: 0,
+      zip_entries: [],
+      worker_pubkey_ed25519: "e".repeat(64),
+      worker_signature: "f".repeat(128),
+    },
+  };
+
+  // Rejects mismatched additive pricing, unsafe preview_url schemes, and non-JSON HTML 200 responses
+  await assert.rejects(
+    () =>
+      fetchPublicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ ...validBasePayload, fee_base: "999" }),
+            { status: 200 }
+          ),
+      }),
+    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+  );
+
+  // Accepts loopback http://127.0.0.1 for local MinIO devnet and rejects unsafe schemes / remote cleartext http
+  const loopbackDrop = await fetchPublicDrop({
+    dropId: "kd_01JE0ABC1234567890XYZ123",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          ...validBasePayload,
+          preview_url: "http://127.0.0.1:9000/bucket/preview.png",
+        }),
+        { status: 200 }
+      ),
+  });
+  assert.equal(loopbackDrop.preview_url, "http://127.0.0.1:9000/bucket/preview.png");
+
+  for (const badPreviewUrl of [
+    "javascript:alert(1)",
+    "http://insecure.example/preview.png",
+    "data:image/png;base64,AA==",
+    "//evil.example/preview.png",
+  ]) {
+    await assert.rejects(
+      () =>
+        fetchPublicDrop({
+          dropId: "kd_01JE0ABC1234567890XYZ123",
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ ...validBasePayload, preview_url: badPreviewUrl }),
+              { status: 200 }
+            ),
+        }),
+      (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+    );
+  }
+
+  await assert.rejects(
+    () =>
+      fetchPublicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        fetchImpl: async () =>
+          new Response("<html><body>Bad Gateway</body></html>", { status: 200 }),
+      }),
+    (err: unknown) =>
+      err instanceof SellerApiError && err.status === 502 && err.code === "INVALID_RESPONSE"
   );
 });

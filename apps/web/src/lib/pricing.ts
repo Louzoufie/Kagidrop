@@ -43,6 +43,22 @@ export function calculatePricing(netUdtBase: bigint): PriceBreakdown {
 }
 
 /**
+ * Verifies exact additive `ceil(1.5%)` LSP fee and Buyer total parity for unsigned base units.
+ */
+export function isExactAdditivePricing(
+  netUdtBase: bigint,
+  feeBase: bigint,
+  buyerTotalBase: bigint
+): boolean {
+  if (netUdtBase < 0n || feeBase < 0n || buyerTotalBase < 0n) {
+    return false;
+  }
+  const expectedFee =
+    (netUdtBase * LSP_FEE_PPM + (PPM_DENOMINATOR - 1n)) / PPM_DENOMINATOR;
+  return feeBase === expectedFee && netUdtBase + feeBase === buyerTotalBase;
+}
+
+/**
  * Parses a decimal UDT input (`1.00` to `100,000.00 UDT`, up to `6` decimals) into base units.
  */
 export function parseNetPriceToBase(rawInput: string): ParsePriceResult {

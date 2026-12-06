@@ -72,6 +72,18 @@ function isDisallowedFilenameChar(ch: string): boolean {
 }
 
 /**
+ * Returns `true` when `text` contains C0/DEL/C1 control characters or Unicode bidi overrides.
+ */
+export function hasDisallowedControlOrBidiChars(text: string): boolean {
+  for (const ch of text) {
+    if (isDisallowedFilenameChar(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Validates filename constraints matching `apps/api/src/domain/attest.rs` `validate_and_clean_filename`.
  */
 export function validateFilename(rawName: string): string | null {
@@ -92,10 +104,8 @@ export function validateFilename(rawName: string): string | null {
   ) {
     return null;
   }
-  for (const ch of trimmed) {
-    if (isDisallowedFilenameChar(ch)) {
-      return null;
-    }
+  if (hasDisallowedControlOrBidiChars(trimmed)) {
+    return null;
   }
   return trimmed;
 }

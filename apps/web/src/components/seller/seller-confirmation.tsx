@@ -24,6 +24,7 @@ import {
   SellerApiError,
   type DropStatus,
 } from "@/lib/api-client";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { formatUdtTwoDecimals } from "@/lib/pricing";
 import {
   buildDeliveryLink,
@@ -307,40 +308,12 @@ export function SellerConfirmation({
             record.salt_b64url
           ).fullUrl;
 
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(urlToCopy);
-        setActionError(null);
-        setCopied(true);
-        announce("Copied delivery link");
-        return;
-      }
-    } catch {
-      // Fall back to temporary textarea copy below when async Clipboard API is unavailable/denied.
-    }
-
-    if (typeof document !== "undefined") {
-      const textarea = document.createElement("textarea");
-      textarea.value = urlToCopy;
-      textarea.setAttribute("readonly", "");
-      textarea.style.position = "fixed";
-      textarea.style.left = "-9999px";
-      textarea.style.opacity = "0";
-      document.body.appendChild(textarea);
-      textarea.select();
-      textarea.setSelectionRange(0, urlToCopy.length);
-      try {
-        if (document.execCommand("copy")) {
-          setActionError(null);
-          setCopied(true);
-          announce("Copied delivery link");
-          return;
-        }
-      } catch {
-        // Ignore execCommand failure and fall through to manual copy guidance.
-      } finally {
-        document.body.removeChild(textarea);
-      }
+    const didCopy = await copyTextToClipboard(urlToCopy);
+    if (didCopy) {
+      setActionError(null);
+      setCopied(true);
+      announce("Copied delivery link");
+      return;
     }
 
     setActionError(

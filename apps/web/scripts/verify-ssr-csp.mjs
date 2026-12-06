@@ -89,6 +89,19 @@ assert.ok(
   buyer.body.includes('data-route-scroll-padding="buyer"'),
   "/d/[id] missing data-route-scroll-padding=buyer"
 );
+assert.ok(
+  buyer.body.includes('data-testid="viral-footer-cta"'),
+  "/d/[id] missing viral-footer-cta"
+);
+assert.ok(
+  buyer.body.includes("HTLC settlement stages"),
+  "/d/[id] missing sticky HTLC settlement stages rail"
+);
+assert.equal(
+  buyer.body.includes("#s="),
+  false,
+  "/d/[id] SSR response must never contain #s fragment"
+);
 
 await fetchHtmlCheck("/dashboard", 200);
 await fetchHtmlCheck("/dashboard", 200, {
