@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SellerApiError, type DropStatus, type PublicDropMetadataDto } from "./api-client.ts";
+import { KagiDropApiError, type DropStatus, type PublicDropMetadataDto } from "./api-client.ts";
 import {
   subscribeDropEvents,
   type DropSseConnectionState,
@@ -341,7 +341,7 @@ test("subscribeDropEvents stops cleanly on 404 and cancels timers/EventSource/fe
   sourcesAbort[0].emitError();
   unsubscribeInflight();
   assert.equal(observedAbort, true);
-  rejectFetch(new SellerApiError(500, "ABORTED", "Aborted"));
+  rejectFetch(new KagiDropApiError(500, "ABORTED", "Aborted"));
   await flushMicrotasks();
 });
 
@@ -470,4 +470,37 @@ test("subscribeDropEvents recovers after transient reconcileViaFetch 503/network
   assert.equal(receivedStatuses[0].status, "Settled");
   assert.equal(receivedStatuses[0].preimageHex, settledPreimage);
   unsubscribe();
+});
+
+test("subscribeDropEvents Seller mode (requireSettledPreimage: false) reconciles Settled even with null settled_preimage_hex", async () => {
+  const sources: MockEventSource[] = [];
+  const sellerEvents: DropSseStatusEvent[] = [];
+
+  const unsub = subscribeDropEvents({
+    dropId: "kd_01JE0ABC1234567890SELLNULL",
+    initialStatus: "Pending",
+    requireSettledPreimage: false,
+    onStatus: (ev) => sellerEvents.push(ev),
+    eventSourceFactory: (url) => {
+      const es = new MockEventSource(url);
+      sources.push(es);
+      return es;
+    },
+    fetchImpl: async () =>
+      new Response(JSON.stringify(makePublicDropDto("Settled", null)), {
+        status: 200,
+      }),
+    setTimeoutFn: () => 1 as unknown as ReturnType<typeof setTimeout>,
+    clearTimeoutFn: () => {},
+  });
+
+  sources[0].emitOpen();
+  sources[0].emitError();
+  await flushMicrotasks();
+
+  assert.equal(sellerEvents.length, 1);
+  assert.equal(sellerEvents[0].status, "Settled");
+  assert.equal(sellerEvents[0].preimageHex, null);
+  assert.equal(sources[0].closed, true);
+  unsub();
 });

@@ -49,7 +49,12 @@ export function DecryptedText({
       return;
     }
 
-    if (prefersReducedMotion !== false || playedTextRef.current === text) {
+    if (prefersReducedMotion === null) {
+      setRendered(text);
+      return;
+    }
+
+    if (prefersReducedMotion || playedTextRef.current === text) {
       playedTextRef.current = text;
       setRendered(text);
       return;

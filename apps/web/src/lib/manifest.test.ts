@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as ed from "@noble/ed25519";
@@ -6,6 +7,7 @@ import canonicalize from "canonicalize";
 import type { AttestationManifest } from "./api-client.ts";
 import { EXAMPLE_WORKER_PUBKEY_HEX } from "./env.ts";
 import {
+  canonicalizeDropId,
   canonicalizeManifestWithoutSignature,
   verifyManifest,
 } from "./manifest.ts";
@@ -485,5 +487,72 @@ test("verifyManifest rejects route drop_id/expiry/fee mismatches, >5000 ZIP entr
     if (!unsafeFilename.ok) {
       assert.equal(unsafeFilename.reason, "invalid-schema");
     }
+  }
+});
+
+test("verifyManifest canonicalizes lowercase expected_drop_id, rejects non-canonical lowercase manifest.drop_id, and matches shared golden fixture", async () => {
+  const fixture = JSON.parse(
+    fs.readFileSync(
+      new URL("../../../../fixtures/crypto-interop-golden-v1.json", import.meta.url),
+      "utf8"
+    )
+  ) as {
+    pubkey_hex: string;
+    canonical_json: string;
+    signature_ed25519: string;
+    manifest: AttestationManifest;
+  };
+
+  assert.equal(
+    canonicalizeManifestWithoutSignature(fixture.manifest),
+    fixture.canonical_json
+  );
+  assert.equal(fixture.manifest.worker_signature, fixture.signature_ed25519);
+
+  // Lowercase 26-char ULID route parameter matches canonical uppercase signed manifest.drop_id (`DropId::parse` parity).
+  const canonical26Id = "kd_01JE0ABC1234567890ABCD1234";
+  const lower26Id = canonical26Id.toLowerCase();
+  assert.equal(canonicalizeDropId(lower26Id), canonical26Id);
+  const canonical26Manifest = await signTestManifest({
+    ...makeBasePngManifest(),
+    drop_id: canonical26Id,
+  });
+  const lowercaseRouteRes = await verifyManifest({
+    manifest: canonical26Manifest,
+    dropMeta: {
+      expected_drop_id: lower26Id,
+      drop_id: canonical26Manifest.drop_id,
+      net_udt_base: canonical26Manifest.udt_amount,
+      expires_at: canonical26Manifest.expiry_unix,
+    },
+    expectedPubkeyHex: EXAMPLE_WORKER_PUBKEY_HEX,
+  });
+  assert.equal(lowercaseRouteRes.ok, true);
+
+  // Also verify shared golden fixture directly.
+  const fixtureRes = await verifyManifest({
+    manifest: fixture.manifest,
+    dropMeta: {
+      expected_drop_id: fixture.manifest.drop_id,
+      drop_id: fixture.manifest.drop_id,
+      net_udt_base: fixture.manifest.udt_amount,
+      expires_at: fixture.manifest.expiry_unix,
+    },
+    expectedPubkeyHex: fixture.pubkey_hex,
+  });
+  assert.equal(fixtureRes.ok, true);
+
+  // Non-canonical 26-char lowercase drop_id inside manifest itself is rejected as invalid-schema.
+  const lowercaseManifest = await signTestManifest({
+    ...makeBasePngManifest(),
+    drop_id: lower26Id,
+  });
+  const nonCanonicalRes = await verifyManifest({
+    manifest: lowercaseManifest,
+    expectedPubkeyHex: EXAMPLE_WORKER_PUBKEY_HEX,
+  });
+  assert.equal(nonCanonicalRes.ok, false);
+  if (!nonCanonicalRes.ok) {
+    assert.equal(nonCanonicalRes.reason, "invalid-schema");
   }
 });

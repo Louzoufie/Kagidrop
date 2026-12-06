@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use kagidrop_api::adapters::{
     fnn_rpc::FnnRpcClient,
-    http::build_router_with_drop_service,
+    http::{RouterDeps, build_router_with_deps},
     local_store::LocalBlobStore,
     logging::{init_json_tracing, redact_sensitive_text},
     r2_store::R2BlobStore,
@@ -113,14 +113,15 @@ async fn main() -> ExitCode {
     )
     .with_vault(Arc::clone(&preimage_vault))
     .with_fiber_gateway(Arc::clone(&fiber_gateway))
-    .spawn(shutdown_rx);
+    .with_state_coordinator(Arc::clone(&state_coordinator))
+    .spawn(shutdown_rx.clone());
 
     let bind_addr = config.bind_addr.clone();
-    let app = build_router_with_drop_service(
-        Arc::clone(&config),
-        blob_store,
-        drop_repo,
-        drop_service,
+    let app = build_router_with_deps(
+        RouterDeps::new(Arc::clone(&config))
+            .with_storage(blob_store, drop_repo)
+            .with_drop_service(drop_service)
+            .with_shutdown_rx(shutdown_rx),
     );
 
     let listener = match tokio::net::TcpListener::bind(&bind_addr).await {

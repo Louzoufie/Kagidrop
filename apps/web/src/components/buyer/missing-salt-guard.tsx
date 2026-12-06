@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useId } from "react";
 import { Check, Copy } from "lucide-react";
 import { useLiveAnnouncer } from "@/components/providers/app-providers";
 import { SecondaryButton, StatusBanner } from "@/components/ui/primitives";
 import { type DropStatus } from "@/lib/api-client";
-import { copyTextToClipboard } from "@/lib/clipboard";
 import { buildAskSellerMessage, type SaltParseResult } from "@/lib/salt";
+import { useClipboardFeedback } from "@/lib/use-clipboard-feedback";
 
 export interface MissingSaltGuardProps {
   dropId: string;
@@ -36,29 +36,17 @@ export function MissingSaltGuard({
   const inputId = useId();
   const hintId = useId();
   const errorId = useId();
-  const [copied, setCopied] = useState(false);
-  const [copyError, setCopyError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!copied) {
-      return;
-    }
-    const timer = window.setTimeout(() => setCopied(false), 2500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+  const { copied, copyError, copy, clearCopyError } = useClipboardFeedback();
 
   async function handleCopySellerMessage() {
     const message = buildAskSellerMessage({ dropId, filename });
-    const didCopy = await copyTextToClipboard(message);
-    if (didCopy) {
-      setCopyError(null);
-      setCopied(true);
-      announce("Copied message to ask Seller");
-      return;
-    }
-    setCopyError(
+    const didCopy = await copy(
+      message,
       `Clipboard access was denied. Ask the Seller for the full /d/${dropId}#s=... link.`
     );
+    if (didCopy) {
+      announce("Copied message to ask Seller");
+    }
   }
 
   const isSaltValid = manualSaltResult.ok;
@@ -123,10 +111,10 @@ export function MissingSaltGuard({
         </SecondaryButton>
       ) : null}
 
-      {copyError ? (
+      {!isSaltValid && copyError ? (
         <div
           role="alert"
-          className="space-y-1.5 rounded-[6px] border border-status-destructive bg-status-destructive-subtle p-3"
+          className="space-y-2 rounded-[6px] border border-status-destructive bg-status-destructive-subtle p-3"
         >
           <p className="text-[12px] leading-[1.4] text-status-destructive-ink">
             {copyError}
@@ -145,19 +133,24 @@ export function MissingSaltGuard({
           Paste #s salt (16-byte base64url)
         </label>
         <p id={hintId} className="text-[12px] leading-[1.35] text-text-muted">
-          22 characters without padding, never sent to the server
+          22 characters without padding or full /d/...#s=... link, never sent to the server
         </p>
         <input
           id={inputId}
           data-testid="manual-salt-input"
           type="text"
           autoComplete="off"
+          autoCapitalize="none"
+          autoCorrect="off"
           spellCheck={false}
           value={manualSaltValue}
           placeholder="k9P2mV8xQ4rT7nB1wZ5cAA"
           aria-invalid={isSaltValid ? "false" : "true"}
           aria-describedby={isSaltValid ? hintId : `${hintId} ${errorId}`}
-          onChange={(event) => onManualSaltChange(event.target.value)}
+          onChange={(event) => {
+            clearCopyError();
+            onManualSaltChange(event.target.value);
+          }}
           className={`min-h-[44px] w-full rounded-[8px] border bg-bg-deep px-3 py-2 font-mono text-[16px] text-text-primary placeholder:text-text-muted md:min-h-[40px] md:text-[13px] ${
             isSaltValid ? "border-status-positive" : "border-border-strong"
           }`}

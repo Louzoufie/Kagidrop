@@ -19,11 +19,11 @@ import {
 } from "@/components/ui/primitives";
 import {
   cancelAtomicDrop,
+  KagiDropApiError,
   reissueAtomicDrop,
-  SellerApiError,
   type DropStatus,
 } from "@/lib/api-client";
-import { copyTextToClipboard } from "@/lib/clipboard";
+import { formatExpiryCountdown } from "@/lib/expiry";
 import { formatUdtTwoDecimals } from "@/lib/pricing";
 import {
   buildDeliveryLink,
@@ -32,6 +32,7 @@ import {
   type SellerDropSessionRecord,
 } from "@/lib/seller-session";
 import { subscribeDropEvents } from "@/lib/sse";
+import { useClipboardFeedback } from "@/lib/use-clipboard-feedback";
 import { BlenderStateVignette } from "./blender-assets";
 
 export interface SellerConfirmationProps {
@@ -50,25 +51,6 @@ const SELLER_STEPS: ReadonlyArray<{
   { status: "Held", label: "Held", detail: "TLC locked" },
   { status: "Settled", label: "Settled", detail: "Net UDT claimed" },
 ];
-
-function formatExpiryLabel(
-  status: DropStatus,
-  expiresAtUnix: number,
-  nowSec: number
-): string {
-  if (status === "Settled") return "Settled";
-  if (status === "Cancelled") return "Cancelled";
-  if (status === "Expired") return "Expired";
-  if (!Number.isFinite(expiresAtUnix)) return "24h window";
-
-  const deltaSecs = Math.max(0, expiresAtUnix - nowSec);
-  if (deltaSecs === 0) {
-    return "Expiring soon";
-  }
-  const hours = Math.floor(deltaSecs / 3600);
-  const mins = Math.floor((deltaSecs % 3600) / 60);
-  return `Expires ${hours}h ${mins}m`;
-}
 
 function getHeaderTitle(status: DropStatus): string {
   if (status === "Settled") return "Atomic Drop settled";
@@ -91,11 +73,12 @@ export function SellerConfirmation({
   const { announce } = useLiveAnnouncer();
   const [origin, setOrigin] = useState("");
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const [copied, setCopied] = useState(false);
+  const { copied, copyError, copy, clearCopyError } = useClipboardFeedback();
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [sseDisconnected, setSseDisconnected] = useState(false);
   const [notFoundNotice, setNotFoundNotice] = useState(false);
+  const [dropCanReissue, setDropCanReissue] = useState(canReissueEnabled);
   const [lastHeldDropId, setLastHeldDropId] = useState<string | null>(
     record.status === "Held" || record.status === "Settled"
       ? record.drop_id
@@ -107,13 +90,19 @@ export function SellerConfirmation({
   latestRecordRef.current = record;
 
   useEffect(() => {
+    setDropCanReissue(canReissueEnabled);
+  }, [record.drop_id, canReissueEnabled]);
+
+  useEffect(() => {
     setNotFoundNotice(false);
+    setActionError(null);
+    clearCopyError();
     if (record.status === "Held" || record.status === "Settled") {
       setLastHeldDropId(record.drop_id);
     } else if (record.status === "Pending") {
       setLastHeldDropId((prev) => (prev === record.drop_id ? null : prev));
     }
-  }, [record.drop_id, record.status]);
+  }, [record.drop_id, record.status, clearCopyError]);
 
   const wasHeld =
     record.status === "Held" ||
@@ -132,12 +121,6 @@ export function SellerConfirmation({
       setOrigin(window.location.origin);
     }
   }, []);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 2500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
 
   const shouldStream = record.status === "Pending" || record.status === "Held";
 
@@ -165,9 +148,14 @@ export function SellerConfirmation({
       dropId: record.drop_id,
       initialStatus: latestRecordRef.current.status,
       requireSettledPreimage: false,
-      onStatus: ({ status: nextStatus }) => {
+      onStatus: ({ status: nextStatus, drop }) => {
+        if (drop && typeof drop.can_reissue === "boolean") {
+          setDropCanReissue(drop.can_reissue);
+        }
         const current = latestRecordRef.current;
         if (nextStatus !== current.status) {
+          setActionError(null);
+          clearCopyError();
           const updated: SellerDropSessionRecord = {
             ...current,
             status: nextStatus,
@@ -182,10 +170,12 @@ export function SellerConfirmation({
       },
       onNotFound: () => {
         setSseDisconnected(false);
+        setActionError(null);
+        clearCopyError();
         setNotFoundNotice(true);
       },
     });
-  }, [record.drop_id, shouldStream, onRecordUpdated, announce]);
+  }, [record.drop_id, shouldStream, onRecordUpdated, announce, clearCopyError]);
 
   const deliveryLink = useMemo(
     () => buildDeliveryLink(origin, record.drop_id, record.salt_b64url),
@@ -198,12 +188,21 @@ export function SellerConfirmation({
   );
 
   const hasSellerToken = record.seller_token.trim().length > 0;
-  const canCancel = record.status === "Pending" && hasSellerToken && !actionBusy;
+  const canCancel =
+    record.status === "Pending" &&
+    hasSellerToken &&
+    !actionBusy &&
+    !notFoundNotice;
   const netUdtFormatted = formatUdtTwoDecimals(BigInt(record.net_udt_base));
   const isTerminalClosed =
-    record.status === "Cancelled" || record.status === "Expired";
+    notFoundNotice ||
+    record.status === "Cancelled" ||
+    record.status === "Expired";
 
   async function handleCopyDeliveryLink() {
+    if (isTerminalClosed) {
+      return;
+    }
     const urlToCopy =
       origin || typeof window === "undefined"
         ? deliveryLink.fullUrl
@@ -213,17 +212,14 @@ export function SellerConfirmation({
             record.salt_b64url
           ).fullUrl;
 
-    const didCopy = await copyTextToClipboard(urlToCopy);
-    if (didCopy) {
-      setActionError(null);
-      setCopied(true);
-      announce("Copied delivery link");
-      return;
-    }
-
-    setActionError(
+    const didCopy = await copy(
+      urlToCopy,
       "Browser clipboard permission was denied. Copy the link text manually from the box above."
     );
+    if (didCopy) {
+      setActionError(null);
+      announce("Copied delivery link");
+    }
   }
 
   async function handleCancelDrop() {
@@ -251,7 +247,7 @@ export function SellerConfirmation({
       if (!mountedRef.current || latestRecordRef.current.drop_id !== targetDropId) {
         return;
       }
-      if (err instanceof SellerApiError) {
+      if (err instanceof KagiDropApiError) {
         if (err.status === 409) {
           setActionError(
             "Drop state changed before cancel could run. Check the live status rail."
@@ -296,7 +292,7 @@ export function SellerConfirmation({
       if (!mountedRef.current || latestRecordRef.current.drop_id !== targetDropId) {
         return;
       }
-      if (err instanceof SellerApiError) {
+      if (err instanceof KagiDropApiError) {
         setActionError(err.message);
       } else {
         setActionError("Unable to regenerate Hold Invoice right now");
@@ -370,9 +366,9 @@ export function SellerConfirmation({
           </p>
         </div>
 
-        {actionError ? (
+        {actionError ?? copyError ? (
           <StatusBanner variant="destructive" role="alert">
-            <p className="text-[13px]">{actionError}</p>
+            <p className="text-[13px]">{actionError ?? copyError}</p>
           </StatusBanner>
         ) : null}
 
@@ -438,12 +434,12 @@ export function SellerConfirmation({
                 Hold Invoice expired
               </p>
               <p className="text-[12px] text-text-secondary">
-                {canReissueEnabled && hasSellerToken
-                  ? "Generate a fresh 24-hour Hold Invoice for this encrypted package."
-                  : "Re-upload your deliverable to generate a fresh Atomic Drop."}
+                {dropCanReissue && hasSellerToken
+                  ? "Generate a fresh 24-hour Hold Invoice for this encrypted package"
+                  : "Re-upload your deliverable to generate a fresh Atomic Drop"}
               </p>
             </div>
-            {canReissueEnabled && hasSellerToken ? (
+            {dropCanReissue && hasSellerToken ? (
               <SecondaryButton
                 data-testid="reissue-invoice-btn"
                 disabled={actionBusy}
@@ -487,14 +483,14 @@ export function SellerConfirmation({
           <div className="flex items-center justify-between gap-2 text-[13px] font-medium text-text-primary">
             <span>Live drop status</span>
             <span className="font-mono text-[12px] font-normal text-text-muted">
-              {formatExpiryLabel(record.status, record.expires_at, nowSec)}
+              {formatExpiryCountdown(record.status, record.expires_at, nowSec)}
             </span>
           </div>
 
           {record.status === "Cancelled" ? (
             <StatusBanner variant="destructive" role="alert">
               <p className="text-[13px]">
-                Drop cancelled. Hold Invoice closed cleanly with 0 UDT settled
+                Drop cancelled. Hold Invoice closed cleanly with 0 UDT settled.
               </p>
             </StatusBanner>
           ) : null}
@@ -572,7 +568,7 @@ export function SellerConfirmation({
           {notFoundNotice ? (
             <StatusBanner variant="warning" role="status">
               <p className="text-[12px]">
-                Drop metadata is no longer available on the server (expired retention TTL or purged).
+                Drop metadata is no longer available on the server (expired retention TTL or purged)
               </p>
             </StatusBanner>
           ) : null}

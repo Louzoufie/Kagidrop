@@ -166,7 +166,15 @@ export function StatusBanner({
       {renderBannerIcon(variant, styles.iconColor)}
       <div className="min-w-0 flex-1">
         {title ? (
-          <p className="font-medium text-text-primary">{title}</p>
+          <p
+            className={
+              variant === "destructive"
+                ? "font-medium text-status-destructive-ink"
+                : "font-medium text-text-primary"
+            }
+          >
+            {title}
+          </p>
         ) : null}
         <div className={title ? "mt-1" : undefined}>{children}</div>
       </div>

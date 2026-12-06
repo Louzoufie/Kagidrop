@@ -1,14 +1,9 @@
 "use client";
 
-import {
-  useEffect,
-  useId,
-  useRef,
-  type PointerEvent,
-  type RefObject,
-} from "react";
+import { useId, useRef, type RefObject } from "react";
 import { X } from "lucide-react";
 import { SecondaryButton } from "@/components/ui/primitives";
+import { useNativeDialog } from "@/lib/use-native-dialog";
 
 interface MatrixRow {
   component: string;
@@ -22,19 +17,22 @@ const DISCLOSURE_ROWS: readonly MatrixRow[] = [
     component: "Fiber Payment Network",
     scope: "3 fnn nodes, UDT Hold Invoices, 1.5% LSP fee",
     mode: "Live RPC",
-    badgeClass: "border-status-positive bg-status-positive-subtle text-status-positive",
+    badgeClass:
+      "border-status-positive bg-status-positive-subtle text-status-positive",
   },
   {
     component: "Attestation & Encryption",
     scope: "Zero-Retention RAM worker, Ed25519 manifest, WebCrypto AES-GCM",
     mode: "Live Crypto",
-    badgeClass: "border-status-positive bg-status-positive-subtle text-status-positive",
+    badgeClass:
+      "border-status-positive bg-status-positive-subtle text-status-positive",
   },
   {
     component: "Settlement Chain & Faucet",
     scope: "Underlying CKB devnet ledger and test UDT liquidity",
     mode: "Fiber Forge Devnet",
-    badgeClass: "border-status-warning-border bg-accent-brass-subtle text-accent-brass",
+    badgeClass:
+      "border-status-warning-border bg-accent-brass-subtle text-accent-brass",
   },
   {
     component: "Buyer Payment Trigger",
@@ -51,19 +49,6 @@ export interface LiveDevnetMatrixModalProps {
   triggerRef: RefObject<HTMLButtonElement | null>;
 }
 
-function isOutsideElementRect(
-  clientX: number,
-  clientY: number,
-  rect: DOMRect
-): boolean {
-  return (
-    clientX < rect.left ||
-    clientX > rect.right ||
-    clientY < rect.top ||
-    clientY > rect.bottom
-  );
-}
-
 /**
  * Native top-layer modal disclosing Live vs. Devnet vs. Demo-Assisted boundaries.
  */
@@ -74,104 +59,19 @@ export function LiveDevnetMatrixModal({
   triggerRef,
 }: LiveDevnetMatrixModalProps) {
   const titleId = useId();
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const pointerDownOutsideRef = useRef(false);
-  const wasOpenRef = useRef(false);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-
-    if ("closedBy" in HTMLDialogElement.prototype) {
-      (dialog as HTMLDialogElement & { closedBy?: string }).closedBy = "any";
-    }
-  }, []);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-
-    let frameId: number | null = null;
-
-    if (isOpen) {
-      if (!dialog.open) {
-        dialog.showModal();
-      }
-      wasOpenRef.current = true;
-      frameId = requestAnimationFrame(() => {
-        closeButtonRef.current?.focus();
-      });
-    } else {
-      if (dialog.open) {
-        dialog.close();
-      }
-      if (wasOpenRef.current) {
-        wasOpenRef.current = false;
-        if (document.activeElement !== triggerRef.current) {
-          frameId = requestAnimationFrame(() => {
-            if (document.activeElement !== triggerRef.current) {
-              triggerRef.current?.focus();
-            }
-          });
-        }
-      }
-    }
-
-    return () => {
-      if (frameId !== null) {
-        cancelAnimationFrame(frameId);
-      }
-    };
-  }, [isOpen, triggerRef]);
-
-  function handleDialogClose() {
-    if (isOpen) {
-      onClose();
-    }
-  }
-
-  function handlePointerDown(event: PointerEvent<HTMLDialogElement>) {
-    if ("closedBy" in HTMLDialogElement.prototype) {
-      return;
-    }
-    const dialog = dialogRef.current;
-    if (!dialog || event.target !== dialog) {
-      pointerDownOutsideRef.current = false;
-      return;
-    }
-    pointerDownOutsideRef.current = isOutsideElementRect(
-      event.clientX,
-      event.clientY,
-      dialog.getBoundingClientRect()
-    );
-  }
-
-  function handlePointerUp(event: PointerEvent<HTMLDialogElement>) {
-    if ("closedBy" in HTMLDialogElement.prototype) {
-      return;
-    }
-    if (!pointerDownOutsideRef.current) {
-      return;
-    }
-    pointerDownOutsideRef.current = false;
-    const dialog = dialogRef.current;
-    if (
-      dialog &&
-      event.target === dialog &&
-      isOutsideElementRect(
-        event.clientX,
-        event.clientY,
-        dialog.getBoundingClientRect()
-      )
-    ) {
-      onClose();
-    }
-  }
+  const {
+    dialogRef,
+    handleDialogClose,
+    handlePointerDown,
+    handlePointerUp,
+  } = useNativeDialog({
+    isOpen,
+    onClose,
+    triggerRef,
+    initialFocusRef: closeButtonRef,
+  });
 
   return (
     <dialog
@@ -194,7 +94,7 @@ export function LiveDevnetMatrixModal({
               Live vs. Devnet Component Disclosure
             </h2>
             <p className="mt-1 text-[13px] leading-[1.45] text-text-secondary">
-              Execution boundary across Fiber nodes, cryptography, devnet chain, and demo triggers.
+              Execution boundary across Fiber nodes, cryptography, devnet chain, and demo triggers
             </p>
           </div>
           <button

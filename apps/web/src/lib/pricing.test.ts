@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   calculatePricing,
   formatUdtTwoDecimals,
+  isExactAdditivePricing,
   MAX_NET_UDT_BASE,
   MIN_NET_UDT_BASE,
   parseNetPriceToBase,
@@ -81,4 +82,14 @@ test("formatUdtTwoDecimals formats tabular 2-decimal UDT strings and rejects neg
   assert.equal(formatUdtTwoDecimals(100_000_000_000n), "100,000.00");
   assert.equal(formatUdtTwoDecimals(101_500_000_000n), "101,500.00");
   assert.throws(() => formatUdtTwoDecimals(-1n), RangeError);
+});
+
+test("isExactAdditivePricing validates ceil(1.5%) additive fee and rejects tampered fees/totals or negative bigints", () => {
+  assert.equal(isExactAdditivePricing(1_000_001n, 15_001n, 1_015_002n), true);
+  assert.equal(isExactAdditivePricing(150_000_000n, 2_250_000n, 152_250_000n), true);
+  // Floor rounding of 1.5% on 1_000_001 must be rejected
+  assert.equal(isExactAdditivePricing(1_000_001n, 15_000n, 1_015_001n), false);
+  // Valid fee paired with tampered total must be rejected
+  assert.equal(isExactAdditivePricing(1_000_001n, 15_001n, 1_015_001n), false);
+  assert.equal(isExactAdditivePricing(-1n, 0n, -1n), false);
 });

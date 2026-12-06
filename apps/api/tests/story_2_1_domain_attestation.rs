@@ -32,7 +32,7 @@ use kagidrop_api::domain::crypto::{
     generate_drop_secrets, sha256_hex, verify_seller_token,
 };
 use kagidrop_api::domain::error::DomainError;
-use kagidrop_api::domain::models::{DropId, FileType};
+use kagidrop_api::domain::models::{AttestationManifest, DropId, FileType};
 use kagidrop_api::domain::pricing::{
     MAX_NET_UDT_BASE, MIN_NET_UDT_BASE, PriceBreakdown, calculate_pricing,
     parse_and_calculate_pricing,
@@ -1008,4 +1008,61 @@ fn end_to_end_attest_and_encrypt_jcs_vector_and_validation_guards() {
     let mut content = String::new();
     f.read_to_string(&mut content).unwrap();
     assert_eq!(content, "<svg></svg>");
+}
+
+#[test]
+fn verifies_shared_rust_typescript_golden_crypto_interop_fixture() {
+    let fixture_raw = include_str!("../../../fixtures/crypto-interop-golden-v1.json");
+    let fixture: serde_json::Value = serde_json::from_str(fixture_raw).expect("parse golden fixture JSON");
+
+    let pubkey_hex = fixture["pubkey_hex"].as_str().unwrap();
+    let expected_canonical = fixture["canonical_json"].as_str().unwrap();
+    let expected_sig = fixture["signature_ed25519"].as_str().unwrap();
+    let plaintext_utf8 = fixture["plaintext_utf8"].as_str().unwrap();
+    let expected_plaintext_sha = fixture["sha256_plaintext"].as_str().unwrap();
+    let salt_b64url = fixture["salt_b64url"].as_str().unwrap();
+    let preimage_k_hex = fixture["preimage_k_hex"].as_str().unwrap();
+    let nonce_hex = fixture["nonce_hex"].as_str().unwrap();
+    let ciphertext_hex = fixture["ciphertext_hex"].as_str().unwrap();
+
+    let manifest: AttestationManifest =
+        serde_json::from_value(fixture["manifest"].clone()).expect("deserialize golden manifest");
+    assert_eq!(manifest.drop_id, "kd_01JE0ABC1234567890RUST01");
+    assert_eq!(manifest.worker_pubkey_ed25519, pubkey_hex);
+    assert_eq!(manifest.worker_signature, expected_sig);
+
+    let rust_canonical =
+        canonicalize_manifest_for_signing(&manifest).expect("canonicalize manifest via JCS");
+    assert_eq!(
+        rust_canonical, expected_canonical,
+        "Rust RFC 8785 JCS must match TypeScript canonicalize() byte-for-byte"
+    );
+
+    verify_manifest_signature(&manifest, pubkey_hex)
+        .expect("Rust strict Ed25519 verification must accept shared golden fixture");
+
+    // Reconstruct deterministic AES-256-GCM encryption from K, salt, and fixed nonce
+    let k_vec = hex::decode(preimage_k_hex).unwrap();
+    let k_arr: [u8; 32] = k_vec.as_slice().try_into().unwrap();
+    let salt_arr = decode_salt_b64url(salt_b64url).unwrap();
+    let k_aes = derive_aes_key(&k_arr, &salt_arr).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(k_aes.as_slice()).unwrap();
+    let nonce_vec = hex::decode(nonce_hex).unwrap();
+    let nonce = Nonce::try_from(nonce_vec.as_slice()).unwrap();
+    let mut pt_buf = plaintext_utf8.as_bytes().to_vec();
+    cipher.encrypt_in_place(&nonce, b"", &mut pt_buf).unwrap();
+    let mut expected_blob = nonce_vec;
+    expected_blob.extend_from_slice(&pt_buf);
+    assert_eq!(
+        hex::encode(&expected_blob),
+        ciphertext_hex,
+        "Rust HKDF-SHA256 + AES-256-GCM output must match shared golden fixture"
+    );
+
+    let ciphertext_bytes = hex::decode(ciphertext_hex).unwrap();
+    let decrypted = decrypt_blob_for_verification(&ciphertext_bytes, &k_arr, &salt_arr)
+        .expect("decrypt shared golden fixture ciphertext");
+    assert_eq!(&*decrypted, plaintext_utf8.as_bytes());
+    assert_eq!(sha256_hex(&decrypted), expected_plaintext_sha);
+    assert_eq!(sha256_hex(&k_arr), manifest.payment_hash);
 }

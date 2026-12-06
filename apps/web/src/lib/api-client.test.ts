@@ -3,12 +3,11 @@ import assert from "node:assert/strict";
 import {
   cancelAtomicDrop,
   createAtomicDrop,
-  fetchDropStatus,
   fetchPublicConfig,
   fetchPublicDrop,
   isSafeDropResourceUrl,
+  KagiDropApiError,
   reissueAtomicDrop,
-  SellerApiError,
   triggerDemoPay,
 } from "./api-client.ts";
 
@@ -43,7 +42,7 @@ test("fetchPublicConfig requests /api/config with cache no-store and validates p
       fetchPublicConfig(async () =>
         new Response(JSON.stringify({ max_upload_bytes: 0 }), { status: 200 })
       ),
-    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_CONFIG"
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_CONFIG"
   );
 
   assert.equal(
@@ -66,7 +65,7 @@ test("fetchPublicConfig requests /api/config with cache no-store and validates p
   await assert.rejects(
     () => fetchPublicConfig(async () => new Response("Service Down", { status: 503, headers: { "Retry-After": "4" } })),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 503 &&
       err.retryAfterSecs === 4 &&
       err.message.includes("Retry after 4 seconds.")
@@ -130,7 +129,7 @@ test("createAtomicDrop posts multipart form data and maps 400/413/422/429/502/50
         fetchImpl: async () => new Response("Request Entity Too Large", { status: 413 }),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 413 &&
       err.message.includes("50 MB") &&
       err.message.includes("PNG, JPEG, WebP, ZIP")
@@ -155,7 +154,7 @@ test("createAtomicDrop posts multipart form data and maps 400/413/422/429/502/50
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 429 &&
       err.code === "WORKER_BUSY" &&
       err.retryAfterSecs === 5 &&
@@ -175,7 +174,7 @@ test("createAtomicDrop posts multipart form data and maps 400/413/422/429/502/50
           }),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 503 &&
       err.retryAfterSecs === 7 &&
       err.message.includes("Retry after 7 seconds.")
@@ -199,7 +198,7 @@ test("createAtomicDrop posts multipart form data and maps 400/413/422/429/502/50
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 502 &&
       err.code === "FIBER_RPC_ERROR" &&
       err.message.includes("FIBER_RPC_ERROR") &&
@@ -224,7 +223,7 @@ test("createAtomicDrop posts multipart form data and maps 400/413/422/429/502/50
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 422 &&
       err.code === "ANTI_BOMB_REJECTED" &&
       err.message.includes("500 MB")
@@ -248,7 +247,7 @@ test("createAtomicDrop posts multipart form data and maps 400/413/422/429/502/50
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 400 &&
       err.code === "INVALID_UDT_PRICE"
   );
@@ -279,7 +278,7 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError && err.status === 409 && err.code === "STATE_CONFLICT"
+      err instanceof KagiDropApiError && err.status === 409 && err.code === "STATE_CONFLICT"
   );
 
   let reissueHeader = "";
@@ -330,11 +329,11 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError && err.status === 501 && err.code === "NOT_IMPLEMENTED"
+      err instanceof KagiDropApiError && err.status === 501 && err.code === "NOT_IMPLEMENTED"
   );
 });
 
-test("api-client validates cleanName override, JSON 413 messages, malformed responses, and fetchDropStatus", async () => {
+test("api-client validates cleanName override, JSON 413 messages, and malformed 201/[AQgw] salt responses", async () => {
   const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "raw..weird.png", {
     type: "image/png",
   });
@@ -386,7 +385,7 @@ test("api-client validates cleanName override, JSON 413 messages, malformed resp
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 413 &&
       err.message === "Uploaded file exceeds server 250 MB cap"
   );
@@ -410,7 +409,7 @@ test("api-client validates cleanName override, JSON 413 messages, malformed resp
             { status: 201 }
           ),
       }),
-    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
   );
 
   // Malformed /cancel & /reissue payloads throw INVALID_RESPONSE
@@ -421,8 +420,29 @@ test("api-client validates cleanName override, JSON 413 messages, malformed resp
         sellerToken: "tok_abc",
         fetchImpl: async () => new Response(JSON.stringify({ status: "Bogus" }), { status: 200 }),
       }),
-    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
   );
+  await assert.rejects(
+    () =>
+      createAtomicDrop({
+        file,
+        netUdtBase: 150_000_000n,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              drop_id: "kd_01JE0ABC1234567890XYZ123",
+              hold_invoice: "fib1example",
+              seller_token: "token123",
+              salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAB",
+              expires_at: 1_800_000_000,
+              manifest: { drop_id: "kd_01JE0ABC1234567890XYZ123", filename: "clean-hero.png" },
+            }),
+            { status: 201 }
+          ),
+      }),
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
+  );
+
   await assert.rejects(
     () =>
       reissueAtomicDrop({
@@ -430,73 +450,7 @@ test("api-client validates cleanName override, JSON 413 messages, malformed resp
         sellerToken: "tok_abc",
         fetchImpl: async () => new Response(JSON.stringify({ hold_invoice: "" }), { status: 200 }),
       }),
-    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
-  );
-
-  // fetchDropStatus calls canonical GET /api/drops/:id, validates full DTO/status, and propagates 404
-  const st = await fetchDropStatus({
-    dropId: "kd_01JE0ABC1234567890XYZ123",
-    fetchImpl: async (url, init) => {
-      assert.equal(url, "/api/drops/kd_01JE0ABC1234567890XYZ123");
-      assert.equal(init?.cache, "no-store");
-      return new Response(
-        JSON.stringify({
-          drop_id: "kd_01JE0ABC1234567890XYZ123",
-          status: "Held",
-          is_demo: true,
-          hold_invoice: "fib1q8x7k2example",
-          preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
-          ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
-          net_udt_base: "150000000",
-          fee_base: "2250000",
-          buyer_total_base: "152250000",
-          expires_at: 1_800_000_000,
-          can_reissue: false,
-          settled_preimage_hex: null,
-          manifest: {
-            version: "1.0",
-            drop_id: "kd_01JE0ABC1234567890XYZ123",
-            file_type: "png",
-            filename: "hero.png",
-            plaintext_size_bytes: 1024,
-            plaintext_sha256: "a".repeat(64),
-            ciphertext_sha256: "b".repeat(64),
-            preview_sha256: "c".repeat(64),
-            payment_hash: "d".repeat(64),
-            hash_algorithm: "sha256",
-            udt_amount: "150000000",
-            expiry_unix: 1_800_000_000,
-            zip_entries_count: 0,
-            zip_entries: [],
-            worker_pubkey_ed25519: "e".repeat(64),
-            worker_signature: "f".repeat(128),
-          },
-        }),
-        { status: 200 }
-      );
-    },
-  });
-  assert.equal(st.status, "Held");
-
-  await assert.rejects(
-    () =>
-      fetchDropStatus({
-        dropId: "kd_missing",
-        fetchImpl: async () =>
-          new Response(JSON.stringify({ error: { code: "NOT_FOUND", message: "Drop not found" } }), {
-            status: 404,
-          }),
-      }),
-    (err: unknown) => err instanceof SellerApiError && err.status === 404 && err.code === "NOT_FOUND"
-  );
-
-  await assert.rejects(
-    () =>
-      fetchDropStatus({
-        dropId: "kd_01JE0ABC1234567890XYZ123",
-        fetchImpl: async () => new Response(JSON.stringify({ status: "BadState" }), { status: 200 }),
-      }),
-    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
   );
 });
 
@@ -565,7 +519,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
             { status: 404 }
           ),
       }),
-    (err: unknown) => err instanceof SellerApiError && err.status === 404 && err.code === "NOT_FOUND"
+    (err: unknown) => err instanceof KagiDropApiError && err.status === 404 && err.code === "NOT_FOUND"
   );
 
   await assert.rejects(
@@ -585,7 +539,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 503 &&
       err.retryAfterSecs === 5
   );
@@ -604,7 +558,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
             { status: 200 }
           ),
       }),
-    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
   );
 
   // Settled ZIP drop with revealed preimage and populated zip_entries passes strict DTO validation
@@ -697,7 +651,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
             { status: 200 }
           ),
       }),
-    (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
   );
 
   // Accepts loopback http://127.0.0.1 for local MinIO devnet and rejects unsafe schemes / remote cleartext http
@@ -730,7 +684,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
               { status: 200 }
             ),
         }),
-      (err: unknown) => err instanceof SellerApiError && err.code === "INVALID_RESPONSE"
+      (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
     );
   }
 
@@ -742,7 +696,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
           new Response("<html><body>Bad Gateway</body></html>", { status: 200 }),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError && err.status === 502 && err.code === "INVALID_RESPONSE"
+      err instanceof KagiDropApiError && err.status === 502 && err.code === "INVALID_RESPONSE"
   );
 
   // HTTP 502 on Buyer fetchPublicDrop preserves #s link guidance rather than Seller form copy
@@ -762,7 +716,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 502 &&
       err.message.includes("#s decryption link is preserved")
   );
@@ -813,7 +767,7 @@ test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight,
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 409 &&
       err.code === "ALREADY_INFLIGHT"
   );
@@ -834,7 +788,7 @@ test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight,
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 409 &&
       err.code === "STATE_CONFLICT"
   );
@@ -857,7 +811,7 @@ test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight,
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 429 &&
       err.code === "RATE_LIMITED" &&
       err.retryAfterSecs === 6 &&
@@ -881,7 +835,7 @@ test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight,
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 502 &&
       err.code === "FIBER_RPC_ERROR" &&
       err.message.includes("#s")
@@ -905,7 +859,7 @@ test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight,
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError &&
+      err instanceof KagiDropApiError &&
       err.status === 503 &&
       err.code === "SERVICE_UNAVAILABLE" &&
       err.retryAfterSecs === 5
@@ -923,7 +877,7 @@ test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight,
           ),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError && err.status === 404 && err.code === "NOT_FOUND"
+      err instanceof KagiDropApiError && err.status === 404 && err.code === "NOT_FOUND"
   );
 
   // Invalid 202 payload throws 502 INVALID_RESPONSE
@@ -934,6 +888,6 @@ test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight,
         fetchImpl: async () => new Response(JSON.stringify({ status: "Pending" }), { status: 202 }),
       }),
     (err: unknown) =>
-      err instanceof SellerApiError && err.status === 502 && err.code === "INVALID_RESPONSE"
+      err instanceof KagiDropApiError && err.status === 502 && err.code === "INVALID_RESPONSE"
   );
 });

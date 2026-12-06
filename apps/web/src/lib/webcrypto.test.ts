@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -422,4 +423,109 @@ test("triggerVerifiedDownload creates canonical Blob, clicks <a download>, and d
 
   scheduledTimers[0].cb();
   assert.deepEqual(revokedUrls, ["blob:https://kagidrop.test/verified-123"]);
+});
+
+test("decryptAndVerifyCiphertext matches shared Rust<->TS golden fixture and fetchCiphertextBytes enforces expectedByteLength", async () => {
+  const fixture = JSON.parse(
+    fs.readFileSync(
+      new URL("../../../../fixtures/crypto-interop-golden-v1.json", import.meta.url),
+      "utf8"
+    )
+  ) as {
+    preimage_k_hex: string;
+    salt_b64url: string;
+    plaintext_utf8: string;
+    sha256_plaintext: string;
+    ciphertext_hex: string;
+    manifest: {
+      plaintext_size_bytes: number;
+      ciphertext_sha256: string;
+    };
+  };
+
+  const decrypted = await decryptAndVerifyCiphertext({
+    ciphertextBytes: hexToBytes(fixture.ciphertext_hex),
+    preimageHex: fixture.preimage_k_hex,
+    saltB64url: fixture.salt_b64url,
+    expectedPlaintextSha256: fixture.sha256_plaintext,
+    expectedPlaintextSizeBytes: fixture.manifest.plaintext_size_bytes,
+    expectedCiphertextSha256: fixture.manifest.ciphertext_sha256,
+  });
+  assert.equal(
+    new TextDecoder().decode(decrypted.plaintextBytes),
+    fixture.plaintext_utf8
+  );
+  assert.equal(decrypted.plaintextSha256, fixture.sha256_plaintext);
+
+  // Content-Length mismatch throws ciphertext-corrupt before reading stream
+  await assert.rejects(
+    () =>
+      fetchCiphertextBytes({
+        ciphertextUrl: "/api/drops/kd_123/ciphertext",
+        expectedByteLength: 64,
+        fetchImpl: async () =>
+          new Response(new Uint8Array(64), {
+            status: 200,
+            headers: { "Content-Length": "128" },
+          }),
+      }),
+    (err: unknown) =>
+      err instanceof WebCryptoError && err.code === "ciphertext-corrupt"
+  );
+
+  // Oversized ReadableStream exceeding expectedByteLength cancels stream and rejects
+  await assert.rejects(
+    () =>
+      fetchCiphertextBytes({
+        ciphertextUrl: "/api/drops/kd_123/ciphertext",
+        expectedByteLength: 32,
+        fetchImpl: async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array(20));
+                controller.enqueue(new Uint8Array(20));
+                controller.close();
+              },
+            }),
+            { status: 200 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof WebCryptoError && err.code === "ciphertext-corrupt"
+  );
+
+  // Truncated ReadableStream shorter than expectedByteLength rejects
+  await assert.rejects(
+    () =>
+      fetchCiphertextBytes({
+        ciphertextUrl: "/api/drops/kd_123/ciphertext",
+        expectedByteLength: 64,
+        fetchImpl: async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array(32));
+                controller.close();
+              },
+            }),
+            { status: 200 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof WebCryptoError && err.code === "ciphertext-corrupt"
+  );
+
+  // Exact matching stream succeeds
+  const exactPayload = hexToBytes(fixture.ciphertext_hex);
+  const fetched = await fetchCiphertextBytes({
+    ciphertextUrl: "/api/drops/kd_123/ciphertext",
+    expectedByteLength: exactPayload.byteLength,
+    fetchImpl: async () =>
+      new Response(exactPayload, {
+        status: 200,
+        headers: { "Content-Length": String(exactPayload.byteLength) },
+      }),
+  });
+  assert.deepEqual(fetched, exactPayload);
 });

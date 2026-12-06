@@ -1,6 +1,5 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import { Check, Copy, Lock, ShieldAlert } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { useLiveAnnouncer } from "@/components/providers/app-providers";
@@ -10,8 +9,9 @@ import {
   StatusBanner,
 } from "@/components/ui/primitives";
 import type { DropStatus } from "@/lib/api-client";
-import { copyTextToClipboard } from "@/lib/clipboard";
+import { formatExpiryCountdown } from "@/lib/expiry";
 import { formatUdtTwoDecimals } from "@/lib/pricing";
+import { useClipboardFeedback } from "@/lib/use-clipboard-feedback";
 
 export interface HoldInvoiceCardProps {
   netUdtBase: string;
@@ -29,27 +29,7 @@ export interface HoldInvoiceCardProps {
   payNotice?: string | null;
 }
 
-export function formatBuyerExpiryLabel(
-  status: DropStatus,
-  expiresAtUnix: number,
-  nowSec: number
-): string {
-  if (status === "Settled") return "Settled";
-  if (status === "Cancelled") return "Cancelled";
-  if (status === "Expired") return "Expired";
-  if (!Number.isFinite(expiresAtUnix)) return "24h window";
-
-  const deltaSecs = expiresAtUnix - nowSec;
-  if (deltaSecs <= 0) {
-    return status === "Held" ? "Window elapsed (settling)" : "Expired";
-  }
-  if (deltaSecs < 60) {
-    return "Expires in < 1m";
-  }
-  const hours = Math.floor(deltaSecs / 3600);
-  const mins = Math.floor((deltaSecs % 3600) / 60);
-  return `Expires in ${hours}h ${mins}m`;
-}
+export const formatBuyerExpiryLabel = formatExpiryCountdown;
 
 function getPayCtaLabel(
   status: DropStatus,
@@ -85,16 +65,7 @@ export function HoldInvoiceCard({
   payNotice,
 }: HoldInvoiceCardProps) {
   const { announce } = useLiveAnnouncer();
-  const [copied, setCopied] = useState(false);
-  const [copyError, setCopyError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!copied) {
-      return;
-    }
-    const timer = window.setTimeout(() => setCopied(false), 2500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+  const { copied, copyError, copy, clearCopyError } = useClipboardFeedback();
 
   const netFormatted = formatUdtTwoDecimals(BigInt(netUdtBase));
   const feeFormatted = formatUdtTwoDecimals(BigInt(feeBase));
@@ -106,7 +77,7 @@ export function HoldInvoiceCard({
     status === "Cancelled" || status === "Expired" || isLocallyExpired;
   const qrPayloadWithinLimit =
     new TextEncoder().encode(holdInvoice).length <= 2953;
-  const expiryLabel = formatBuyerExpiryLabel(status, expiresAt, nowSec);
+  const expiryLabel = formatExpiryCountdown(status, expiresAt, nowSec);
   const canPay =
     manifestVerified &&
     saltValid &&
@@ -116,18 +87,16 @@ export function HoldInvoiceCard({
 
   async function handleCopyInvoice() {
     if (!manifestVerified || isClosedDrop) {
+      clearCopyError();
       return;
     }
-    const didCopy = await copyTextToClipboard(holdInvoice);
-    if (didCopy) {
-      setCopyError(null);
-      setCopied(true);
-      announce("Copied Hold Invoice");
-      return;
-    }
-    setCopyError(
+    const didCopy = await copy(
+      holdInvoice,
       "Clipboard permission was denied. Select and copy the Hold Invoice string manually."
     );
+    if (didCopy) {
+      announce("Copied Hold Invoice");
+    }
   }
 
   return (
@@ -219,7 +188,7 @@ export function HoldInvoiceCard({
               data-testid="hold-invoice-qr"
               role="img"
               aria-label="Hold Invoice QR unavailable for oversized invoice string"
-              className="flex h-[80px] w-[80px] shrink-0 items-center justify-center rounded-[6px] border border-border-strong bg-bg-deep p-2 text-center font-mono text-[11px] leading-[1.2] text-text-muted"
+              className="flex h-[80px] w-[80px] shrink-0 items-center justify-center rounded-[6px] border border-border-strong bg-bg-deep p-2 text-center font-mono text-[12px] leading-[1.35] text-text-muted"
             >
               Invoice too long for QR
             </div>
@@ -261,10 +230,10 @@ export function HoldInvoiceCard({
         </div>
       )}
 
-      {copyError ? (
+      {copyError && manifestVerified && !isClosedDrop ? (
         <div
           role="alert"
-          className="space-y-1.5 rounded-[6px] border border-status-destructive bg-status-destructive-subtle p-3"
+          className="space-y-2 rounded-[6px] border border-status-destructive bg-status-destructive-subtle p-3"
         >
           <p className="text-[12px] leading-[1.4] text-status-destructive-ink">
             {copyError}

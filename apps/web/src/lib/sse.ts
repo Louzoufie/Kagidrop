@@ -8,7 +8,7 @@
 import {
   fetchPublicDrop,
   isValidDropStatus,
-  SellerApiError,
+  KagiDropApiError,
   type DropStatus,
   type FetchLike,
   type PublicDropMetadataDto,
@@ -226,7 +226,7 @@ export function subscribeDropEvents({
       if (closed || controller.signal.aborted) {
         return;
       }
-      if (err instanceof SellerApiError && err.status === 404) {
+      if (err instanceof KagiDropApiError && err.status === 404) {
         stopCleanly();
         onNotFound?.();
         return;

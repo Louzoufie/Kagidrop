@@ -113,6 +113,28 @@ export function extractSaltFromHash(hash: string): SaltParseResult {
 }
 
 /**
+ * Extracts and validates `#s` from manual buyer input accepting a bare 22-char base64url salt,
+ * a `#s=...` / `s=...` fragment, or a full pasted `/d/[id]#s=...` URL.
+ */
+export function extractSaltFromManualInput(raw: string): SaltParseResult {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return parseSaltBase64Url("");
+  }
+
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx >= 0) {
+    return extractSaltFromHash(trimmed.slice(hashIdx));
+  }
+
+  if (trimmed === "s" || trimmed.startsWith("s=")) {
+    return extractSaltFromHash(`#${trimmed}`);
+  }
+
+  return parseSaltBase64Url(trimmed);
+}
+
+/**
  * Builds a plain-language request message for the Buyer to ask the Seller for the full link.
  */
 export function buildAskSellerMessage({

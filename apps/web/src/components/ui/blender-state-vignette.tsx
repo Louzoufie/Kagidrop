@@ -30,14 +30,14 @@ const VIGNETTE_STATE_MAP: Record<DropStatus, VignetteVisual> = {
     tileClasses: "border-border-strong bg-bg-raised text-text-secondary",
     heading: "Vault Locked · Awaiting Buyer payment",
     description:
-      "Encrypted package stays locked until atomic settlement completes.",
+      "Encrypted package stays locked until atomic settlement completes",
   },
   Held: {
     icon: KeyRound,
     tileClasses: "border-accent-brass bg-accent-brass-subtle text-accent-brass",
     heading: "Vault Locked · Payment Reserved",
     description:
-      "Buyer funds are reserved in flight and awaiting final settlement verification.",
+      "Buyer funds are reserved in flight and awaiting final settlement verification",
   },
   Settled: {
     icon: LockOpen,
@@ -45,20 +45,20 @@ const VIGNETTE_STATE_MAP: Record<DropStatus, VignetteVisual> = {
       "border-status-positive bg-status-positive-subtle text-status-positive",
     heading: "Vault Unlocked · Settled",
     description:
-      "Settlement is complete and the decryption key was delivered to the Buyer.",
+      "Settlement is complete and the decryption key was delivered to the Buyer",
   },
   Cancelled: {
     icon: Ban,
     tileClasses: "border-border-hairline bg-bg-raised text-text-muted",
     heading: "Vault Closed · Cancelled",
-    description: "Drop was cancelled cleanly and zero funds were settled.",
+    description: "Drop was cancelled cleanly and zero funds were settled",
   },
   Expired: {
     icon: Clock,
     tileClasses:
       "border-status-warning-border bg-accent-brass-subtle text-accent-brass",
     heading: "Vault Locked · Expired",
-    description: "The 24-hour invoice window elapsed before settlement.",
+    description: "The 24-hour invoice window elapsed before settlement",
   },
 };
 
@@ -74,7 +74,7 @@ function resolveVignetteVisual(
         "border-status-destructive bg-status-destructive-subtle text-status-destructive-ink",
       heading: "Vault Locked · Verification failed",
       description:
-        "Cryptographic verification failed; encrypted payload was not saved.",
+        "Cryptographic verification failed; encrypted payload was not saved",
     };
   }
 
@@ -96,7 +96,7 @@ function resolveVignetteVisual(
         "border-status-positive bg-status-positive-subtle text-status-positive",
       heading: "Vault Unlocked · Decrypted locally",
       description:
-        "AES-256-GCM decrypted and SHA-256 verified inside your browser.",
+        "AES-256-GCM decrypted and SHA-256 verified inside your browser",
     };
   }
 

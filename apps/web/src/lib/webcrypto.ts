@@ -114,15 +114,18 @@ export function normalizePreimageToLowerHex(raw: string): string {
 }
 
 /**
- * Fetches encrypted ciphertext bytes via a zero-custom-header `GET` (`AD-10` R2 CORS zero-preflight guarantee).
+ * Fetches encrypted ciphertext bytes via a zero-custom-header `GET` (`AD-10` R2 CORS zero-preflight guarantee),
+ * enforcing optional signed-manifest exact byte bounds before buffering full payloads into RAM.
  */
 export async function fetchCiphertextBytes({
   ciphertextUrl,
   signal,
+  expectedByteLength,
   fetchImpl = fetch,
 }: {
   ciphertextUrl: string;
   signal?: AbortSignal;
+  expectedByteLength?: number;
   fetchImpl?: FetchLike;
 }): Promise<Uint8Array<ArrayBuffer>> {
   if (!isSafeDropResourceUrl(ciphertextUrl)) {
@@ -155,10 +158,82 @@ export async function fetchCiphertextBytes({
     );
   }
 
+  const enforceExactLength =
+    expectedByteLength !== undefined &&
+    Number.isSafeInteger(expectedByteLength) &&
+    expectedByteLength >= 0;
+
+  if (enforceExactLength) {
+    const contentLengthHeader = res.headers?.get("content-length");
+    if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
+      const trimmedLen = contentLengthHeader.trim();
+      if (/^\d+$/.test(trimmedLen)) {
+        const declaredLen = Number(trimmedLen);
+        if (
+          !Number.isSafeInteger(declaredLen) ||
+          declaredLen !== expectedByteLength
+        ) {
+          void res.body?.cancel().catch(() => {});
+          throw new WebCryptoError(
+            "ciphertext-corrupt",
+            `Encrypted payload size (${trimmedLen} bytes) does not match signed manifest (${expectedByteLength} bytes).`
+          );
+        }
+      }
+    }
+  }
+
   try {
+    if (
+      enforceExactLength &&
+      res.body &&
+      typeof res.body.getReader === "function"
+    ) {
+      const reader = res.body.getReader();
+      const out = new Uint8Array(new ArrayBuffer(expectedByteLength));
+      let offset = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (!value || value.byteLength === 0) {
+          continue;
+        }
+        if (offset + value.byteLength > expectedByteLength) {
+          void reader.cancel().catch(() => {});
+          throw new WebCryptoError(
+            "ciphertext-corrupt",
+            `Encrypted payload exceeds signed manifest length (${expectedByteLength} bytes).`
+          );
+        }
+        out.set(value, offset);
+        offset += value.byteLength;
+      }
+
+      if (offset !== expectedByteLength) {
+        throw new WebCryptoError(
+          "ciphertext-corrupt",
+          `Encrypted payload is truncated (expected ${expectedByteLength} bytes, received ${offset}).`
+        );
+      }
+      return out;
+    }
+
     const buffer = await res.arrayBuffer();
-    return new Uint8Array(buffer);
+    const bytes = new Uint8Array(buffer);
+    if (enforceExactLength && bytes.byteLength !== expectedByteLength) {
+      throw new WebCryptoError(
+        "ciphertext-corrupt",
+        `Encrypted payload length (${bytes.byteLength} bytes) does not match signed manifest (${expectedByteLength} bytes).`
+      );
+    }
+    return bytes;
   } catch (err) {
+    if (err instanceof WebCryptoError) {
+      throw err;
+    }
     if (err instanceof DOMException && err.name === "AbortError") {
       throw err;
     }

@@ -1,0 +1,31 @@
+{
+  "version": "1",
+  "drop_id": "kd_01JE0ABC1234567890RUST01",
+  "pubkey_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+  "preimage_k_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "salt_b64url": "IiIiIiIiIiIiIiIiIiIiIg",
+  "nonce_hex": "333333333333333333333333",
+  "plaintext_utf8": "kagidrop-rust-interop-golden-vector-2026",
+  "sha256_plaintext": "14afc9618dd2082daf6b944b32460048096539bad7a7d107c221f8f60ceca58f",
+  "ciphertext_hex": "3333333333333333333333336d9d63620e1b769aeadd2c268aae06b7c5a0b85045061e4d89ad907d71c85e846a1d8622734c6465ed5650c826861125e3fc07bcddf3e472",
+  "canonical_json": "{\"ciphertext_sha256\":\"cbf4167ba1453830079a924a94596d0e0b1f50df740e79ce2c9ac38469f8e446\",\"drop_id\":\"kd_01JE0ABC1234567890RUST01\",\"expiry_unix\":1900086400,\"file_type\":\"png\",\"filename\":\"golden.png\",\"hash_algorithm\":\"sha256\",\"payment_hash\":\"02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc\",\"plaintext_sha256\":\"14afc9618dd2082daf6b944b32460048096539bad7a7d107c221f8f60ceca58f\",\"plaintext_size_bytes\":40,\"preview_sha256\":\"f98f53ad633da7d9d01e9cfca60d586b17ccad5748cfe7ff189a3b367a83bf12\",\"udt_amount\":\"10000000\",\"version\":\"1.0\",\"worker_pubkey_ed25519\":\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\",\"zip_entries\":[],\"zip_entries_count\":0}",
+  "signature_ed25519": "989ccdad08da19d4444cc0d62390a6e478d1a4675b00a3afb7b612d045752f11950dbfb170444eb4993572c1d82617a47d358c9bcf6c7fa08cd7468bf36e7000",
+  "manifest": {
+    "version": "1.0",
+    "drop_id": "kd_01JE0ABC1234567890RUST01",
+    "file_type": "png",
+    "filename": "golden.png",
+    "plaintext_size_bytes": 40,
+    "plaintext_sha256": "14afc9618dd2082daf6b944b32460048096539bad7a7d107c221f8f60ceca58f",
+    "ciphertext_sha256": "cbf4167ba1453830079a924a94596d0e0b1f50df740e79ce2c9ac38469f8e446",
+    "preview_sha256": "f98f53ad633da7d9d01e9cfca60d586b17ccad5748cfe7ff189a3b367a83bf12",
+    "payment_hash": "02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc",
+    "hash_algorithm": "sha256",
+    "udt_amount": "10000000",
+    "expiry_unix": 1900086400,
+    "zip_entries_count": 0,
+    "zip_entries": [],
+    "worker_pubkey_ed25519": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+    "worker_signature": "989ccdad08da19d4444cc0d62390a6e478d1a4675b00a3afb7b612d045752f11950dbfb170444eb4993572c1d82617a47d358c9bcf6c7fa08cd7468bf36e7000"
+  }
+}

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildAskSellerMessage,
   extractSaltFromHash,
+  extractSaltFromManualInput,
   parseSaltBase64Url,
   SALT_B64URL_RE,
 } from "./salt.ts";
@@ -118,4 +119,34 @@ test("buildAskSellerMessage creates a plain-language request without leaking any
   assert.ok(msg.includes("bali-brand-kit-v3.zip"));
   assert.ok(msg.includes("#s=..."));
   assert.equal(msg.includes("!"), false);
+});
+
+test("extractSaltFromManualInput accepts bare salt, #s=, s=, and full /d/[id]#s=... URLs cleanly", () => {
+  const empty = extractSaltFromManualInput("   ");
+  assert.equal(empty.ok, false);
+  if (!empty.ok) {
+    assert.equal(empty.reason, "missing");
+  }
+
+  for (const input of [
+    `  ${VALID_SALT}  `,
+    `#s=${VALID_SALT}`,
+    `s=${VALID_SALT}`,
+    `https://kagidrop.app/d/kd_01JE0ABC1234567890XYZ123#utm=1&s=${VALID_SALT}`,
+    `/d/kd_01je0abc1234567890xyz123#s=${VALID_SALT}`,
+  ]) {
+    const res = extractSaltFromManualInput(input);
+    assert.equal(res.ok, true, `expected '${input}' to parse`);
+    if (res.ok) {
+      assert.equal(res.saltB64url, VALID_SALT);
+    }
+  }
+
+  const nonCanonical = extractSaltFromManualInput(
+    "https://kagidrop.app/d/kd_01JE0ABC1234567890XYZ123#s=k9P2mV8xQ4rT7nB1wZ5cAB"
+  );
+  assert.equal(nonCanonical.ok, false);
+  if (!nonCanonical.ok) {
+    assert.equal(nonCanonical.reason, "invalid");
+  }
 });

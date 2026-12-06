@@ -18,8 +18,8 @@ use zip::write::SimpleFileOptions;
 
 use kagidrop_api::adapters::fnn_rpc::FnnRpcClient;
 use kagidrop_api::adapters::http::{
-    build_router_with_coordinator, build_router_with_drop_service, build_router_with_services,
-    build_router_with_storage,
+    RouterDeps, build_router_with_coordinator, build_router_with_deps,
+    build_router_with_drop_service, build_router_with_services, build_router_with_storage,
 };
 use kagidrop_api::adapters::local_store::LocalBlobStore;
 use kagidrop_api::adapters::r2_store::{R2BlobStore, R2Config};
@@ -1731,4 +1731,320 @@ async fn live_binary_smoke_serves_public_drop_metadata_and_sse_404() {
         serde_json::from_str::<Value>(&init_frame.data).unwrap(),
         json!({"status": "Pending", "preimage_hex": null})
     );
+}
+
+#[tokio::test]
+async fn sse_hardening_terminal_autoclose_shutdown_drain_stale_suppression_and_429_cap() {
+    let temp = TempDirGuard::new("story31_sse_harden");
+    let cfg = build_test_config(temp.path(), false, 120);
+    let repo = Arc::new(SqliteDropRepository::connect("sqlite::memory:").await.unwrap());
+    let local_store = Arc::new(LocalBlobStore::new(&cfg.local_storage_dir));
+    local_store.ensure_root_dir().await.unwrap();
+    let vault = Arc::new(RamPreimageVault::new());
+    let coordinator = Arc::new(
+        DropStateCoordinator::new(repo.clone(), vault.clone(), false)
+            .with_heartbeat_interval(Duration::from_secs(30)),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let app = build_router_with_deps(
+        RouterDeps::new(Arc::clone(&cfg))
+            .with_storage(local_store.clone(), repo.clone())
+            .with_coordinator(Arc::clone(&coordinator))
+            .with_shutdown_rx(shutdown_rx)
+            .with_max_sse_connections(1),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base_url = format!("http://{addr}");
+    let now = current_unix_secs();
+
+    // 1. Initial terminal status (Settled / Cancelled) sends 1 snapshot frame and closes immediately
+    //    without pinning an SSE connection slot or broadcast channel.
+    let (settled_rec, settled_k) = make_pending_drop_record(now, now + 3600);
+    let settled_k_hex = hex::encode(*settled_k);
+    repo.insert_drop(&settled_rec).await.unwrap();
+    assert!(
+        coordinator
+            .commit_transition(StateTransitionRequest {
+                drop_id: settled_rec.drop_id.clone(),
+                expected_from: vec![DropStatus::Pending],
+                new_status: DropStatus::Settled,
+                settled_preimage_hex: Some(settled_k_hex.clone()),
+                counter_delta: CounterDelta::None,
+                updated_at: now + 1,
+            })
+            .await
+            .unwrap()
+    );
+    let mut term_resp = client
+        .get(format!("{base_url}/api/drops/{}/events", settled_rec.drop_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(term_resp.status(), StatusCode::OK);
+    let mut term_buf = String::new();
+    let term_f = next_sse_frame(&mut term_resp, &mut term_buf, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&term_f.data).unwrap(),
+        json!({"status": "Settled", "preimage_hex": settled_k_hex})
+    );
+    assert!(
+        next_sse_frame(&mut term_resp, &mut term_buf, Duration::from_secs(1))
+            .await
+            .is_none(),
+        "initial terminal Settled SSE stream must close immediately (EOF)"
+    );
+    drop(term_resp);
+    assert_eq!(coordinator.active_channel_count().await, 0);
+
+    // 2. Live terminal transition closes stream cleanly after delivering Settled, freeing permit;
+    //    meanwhile a concurrent second SSE stream beyond max_sse_connections=1 returns 429.
+    let (live_rec, live_k) = make_pending_drop_record(now, now + 3600);
+    let live_k_hex = hex::encode(*live_k);
+    repo.insert_drop(&live_rec).await.unwrap();
+    vault.insert(&live_rec.drop_id, live_k).await;
+    let mut live_resp = client
+        .get(format!("{base_url}/api/drops/{}/events", live_rec.drop_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_resp.status(), StatusCode::OK);
+    let mut live_buf = String::new();
+    let _ = next_sse_frame(&mut live_resp, &mut live_buf, Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    let cap_429 = client
+        .get(format!("{base_url}/api/drops/{}/events", live_rec.drop_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(cap_429.headers().get(header::RETRY_AFTER).unwrap(), "5");
+    let cap_json: Value = cap_429.json().await.unwrap();
+    assert_eq!(cap_json["error"]["code"], "RATE_LIMITED");
+
+    assert!(
+        coordinator
+            .commit_transition(StateTransitionRequest {
+                drop_id: live_rec.drop_id.clone(),
+                expected_from: vec![DropStatus::Pending],
+                new_status: DropStatus::Cancelled,
+                settled_preimage_hex: None,
+                counter_delta: CounterDelta::None,
+                updated_at: now + 2,
+            })
+            .await
+            .unwrap()
+    );
+    let cancel_f = next_sse_frame(&mut live_resp, &mut live_buf, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&cancel_f.data).unwrap(),
+        json!({"status": "Cancelled", "preimage_hex": null})
+    );
+    assert!(
+        next_sse_frame(&mut live_resp, &mut live_buf, Duration::from_secs(1))
+            .await
+            .is_none(),
+        "live terminal Cancelled SSE stream must auto-close after sending frame"
+    );
+    drop(live_resp);
+    let _ = live_k_hex;
+
+    // 3. Stale Expired -> Held regression suppression during lag resync:
+    //    After delivering Expired, a lagged resync returning Held must NOT emit Held.
+    struct StaleHeldAfterExpiredRepo {
+        inner: Arc<SqliteDropRepository>,
+        target_drop_id: DropId,
+        entered_second_get: Arc<Notify>,
+        proceed_second_get: Arc<Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl DropRepository for StaleHeldAfterExpiredRepo {
+        async fn insert_drop(&self, record: &DropRecord) -> Result<(), DomainError> {
+            self.inner.insert_drop(record).await
+        }
+        async fn get_drop(&self, drop_id: &DropId) -> Result<Option<DropRecord>, DomainError> {
+            let mut rec = self.inner.get_drop(drop_id).await?;
+            if drop_id == &self.target_drop_id {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 1 {
+                    self.entered_second_get.notify_one();
+                    self.proceed_second_get.notified().await;
+                    if let Some(ref mut r) = rec {
+                        r.status = DropStatus::Held;
+                        r.settled_preimage_hex = None;
+                    }
+                }
+            }
+            Ok(rec)
+        }
+        async fn list_active_drops(&self) -> Result<Vec<DropRecord>, DomainError> {
+            self.inner.list_active_drops().await
+        }
+        async fn list_recent_drops(&self, limit: usize) -> Result<Vec<DropRecord>, DomainError> {
+            self.inner.list_recent_drops(limit).await
+        }
+        async fn cas_transition(
+            &self,
+            drop_id: &DropId,
+            expected_from: &[DropStatus],
+            new_status: DropStatus,
+            settled_preimage_hex: Option<&str>,
+            counter_delta: CounterDelta,
+            updated_at: i64,
+        ) -> Result<bool, DomainError> {
+            self.inner
+                .cas_transition(
+                    drop_id,
+                    expected_from,
+                    new_status,
+                    settled_preimage_hex,
+                    counter_delta,
+                    updated_at,
+                )
+                .await
+        }
+        async fn update_reissued_invoice(
+            &self,
+            drop_id: &DropId,
+            hold_invoice: &str,
+            manifest_json: &str,
+            expiry_unix: i64,
+            updated_at: i64,
+        ) -> Result<bool, DomainError> {
+            self.inner
+                .update_reissued_invoice(drop_id, hold_invoice, manifest_json, expiry_unix, updated_at)
+                .await
+        }
+        async fn update_rebalance_status(
+            &self,
+            status: &str,
+            last_rebalance_unix: Option<i64>,
+            updated_at: i64,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .update_rebalance_status(status, last_rebalance_unix, updated_at)
+                .await
+        }
+        async fn get_telemetry_counters(&self) -> Result<TelemetryCounters, DomainError> {
+            self.inner.get_telemetry_counters().await
+        }
+        async fn purge_expired_drops(&self, cutoff: i64) -> Result<Vec<DropId>, DomainError> {
+            self.inner.purge_expired_drops(cutoff).await
+        }
+    }
+
+    let (stale_rec, _) = make_pending_drop_record(now, now + 3600);
+    repo.insert_drop(&stale_rec).await.unwrap();
+    assert!(
+        coordinator
+            .commit_transition(StateTransitionRequest {
+                drop_id: stale_rec.drop_id.clone(),
+                expected_from: vec![DropStatus::Pending],
+                new_status: DropStatus::Expired,
+                settled_preimage_hex: None,
+                counter_delta: CounterDelta::None,
+                updated_at: now + 3,
+            })
+            .await
+            .unwrap()
+    );
+    let entered_stale = Arc::new(Notify::new());
+    let proceed_stale = Arc::new(Notify::new());
+    let stale_repo = Arc::new(StaleHeldAfterExpiredRepo {
+        inner: repo.clone(),
+        target_drop_id: stale_rec.drop_id.clone(),
+        entered_second_get: entered_stale.clone(),
+        proceed_second_get: proceed_stale.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let stale_coord = Arc::new(
+        DropStateCoordinator::new(stale_repo.clone(), vault.clone(), true)
+            .with_heartbeat_interval(Duration::from_secs(30)),
+    );
+    let stale_app = build_router_with_coordinator(
+        Arc::clone(&cfg),
+        local_store.clone(),
+        stale_repo,
+        Arc::clone(&stale_coord),
+    );
+    let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stale_addr = stale_listener.local_addr().unwrap();
+    let stale_server = tokio::spawn(async move {
+        axum::serve(stale_listener, stale_app).await.unwrap();
+    });
+
+    let mut stale_resp = client
+        .get(format!("http://{stale_addr}/api/drops/{}/events", stale_rec.drop_id))
+        .send()
+        .await
+        .unwrap();
+    let mut stale_buf = String::new();
+    let stale_init = next_sse_frame(&mut stale_resp, &mut stale_buf, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stale_init.data).unwrap()["status"],
+        "Expired"
+    );
+    // Simulate a late out-of-order Held broadcast event arriving after Expired was emitted;
+    // the SSE loop must suppress Expired -> Held regression completely.
+    assert!(
+        stale_coord
+            .commit_transition(StateTransitionRequest {
+                drop_id: stale_rec.drop_id.clone(),
+                expected_from: vec![DropStatus::Expired],
+                new_status: DropStatus::Held,
+                settled_preimage_hex: None,
+                counter_delta: CounterDelta::None,
+                updated_at: now + 4,
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        next_sse_frame(&mut stale_resp, &mut stale_buf, Duration::from_millis(180))
+            .await
+            .is_none(),
+        "SSE stream must suppress stale Expired -> Held regression frame"
+    );
+
+    // 4. shutdown_rx drain closes active Pending/Expired SSE stream immediately.
+    let (drain_rec, _) = make_pending_drop_record(now, now + 3600);
+    repo.insert_drop(&drain_rec).await.unwrap();
+    let mut drain_resp = client
+        .get(format!("{base_url}/api/drops/{}/events", drain_rec.drop_id))
+        .send()
+        .await
+        .unwrap();
+    let mut drain_buf = String::new();
+    let drain_init = next_sse_frame(&mut drain_resp, &mut drain_buf, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&drain_init.data).unwrap()["status"],
+        "Pending"
+    );
+    let _ = shutdown_tx.send(true);
+    assert!(
+        next_sse_frame(&mut drain_resp, &mut drain_buf, Duration::from_secs(2))
+            .await
+            .is_none(),
+        "active SSE stream must terminate promptly when shutdown_rx signals true"
+    );
+
+    drop(stale_resp);
+    stale_server.abort();
+    server_handle.abort();
 }

@@ -201,7 +201,7 @@ async function parseJsonPayload(
   try {
     return await res.json();
   } catch {
-    throw new SellerApiError(502, "INVALID_RESPONSE", fallbackMessage);
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", fallbackMessage);
   }
 }
 
@@ -261,7 +261,7 @@ function isValidPublicManifestShape(raw: unknown): raw is AttestationManifest {
   return true;
 }
 
-export class SellerApiError extends Error {
+export class KagiDropApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly retryAfterSecs?: number;
@@ -273,7 +273,7 @@ export class SellerApiError extends Error {
     retryAfterSecs?: number
   ) {
     super(message);
-    this.name = "SellerApiError";
+    this.name = "KagiDropApiError";
     this.status = status;
     this.code = code;
     this.retryAfterSecs = retryAfterSecs;
@@ -288,7 +288,7 @@ interface ParseErrorContext {
 async function parseErrorResponse(
   res: Response,
   ctx: ParseErrorContext = {}
-): Promise<SellerApiError> {
+): Promise<KagiDropApiError> {
   let code = `HTTP_${res.status}`;
   let message = `Request failed with status ${res.status}.`;
   let hasServerMessage = false;
@@ -342,12 +342,12 @@ async function parseErrorResponse(
     message = `${detail}. ${preserveHint}`;
   }
 
-  return new SellerApiError(res.status, code, message, retryAfterSecs);
+  return new KagiDropApiError(res.status, code, message, retryAfterSecs);
 }
 
 function validatePublicConfigDto(raw: unknown): PublicConfigDto {
   if (!raw || typeof raw !== "object") {
-    throw new SellerApiError(502, "INVALID_CONFIG", "Invalid configuration payload received from server.");
+    throw new KagiDropApiError(502, "INVALID_CONFIG", "Invalid configuration payload received from server.");
   }
   const obj = raw as Partial<PublicConfigDto>;
   if (
@@ -359,7 +359,7 @@ function validatePublicConfigDto(raw: unknown): PublicConfigDto {
     typeof obj.network_currency !== "string" ||
     obj.network_currency.trim().length === 0
   ) {
-    throw new SellerApiError(
+    throw new KagiDropApiError(
       502,
       "INVALID_CONFIG",
       "Runtime configuration payload failed validation."
@@ -375,7 +375,7 @@ function validatePublicConfigDto(raw: unknown): PublicConfigDto {
 
 function validateCreateDropResponse(raw: unknown): CreateDropResponseDto {
   if (!raw || typeof raw !== "object") {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response creating drop.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Unexpected server response creating drop.");
   }
   const obj = raw as Partial<CreateDropResponseDto>;
   if (
@@ -391,25 +391,25 @@ function validateCreateDropResponse(raw: unknown): CreateDropResponseDto {
     !Number.isFinite(obj.expires_at) ||
     !isValidManifestSummary(obj.manifest)
   ) {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Drop creation response was incomplete.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Drop creation response was incomplete.");
   }
   return obj as CreateDropResponseDto;
 }
 
 function validateCancelDropResponse(raw: unknown): CancelDropResponseDto {
   if (!raw || typeof raw !== "object") {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response cancelling drop.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Unexpected server response cancelling drop.");
   }
   const obj = raw as Partial<CancelDropResponseDto>;
   if (typeof obj.status !== "string" || !VALID_DROP_STATUSES.has(obj.status)) {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Cancellation response returned an invalid status.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Cancellation response returned an invalid status.");
   }
   return { status: obj.status };
 }
 
 function validateReissueDropResponse(raw: unknown): ReissueDropResponseDto {
   if (!raw || typeof raw !== "object") {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response reissuing invoice.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Unexpected server response reissuing invoice.");
   }
   const obj = raw as Partial<ReissueDropResponseDto>;
   if (
@@ -419,18 +419,18 @@ function validateReissueDropResponse(raw: unknown): ReissueDropResponseDto {
     !Number.isFinite(obj.expires_at) ||
     !isValidManifestSummary(obj.manifest)
   ) {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Invoice reissue response was incomplete.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Invoice reissue response was incomplete.");
   }
   return obj as ReissueDropResponseDto;
 }
 
 function validateDemoPayResponse(raw: unknown): DemoPayResponseDto {
   if (!raw || typeof raw !== "object") {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response starting demo payment.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Unexpected server response starting demo payment.");
   }
   const obj = raw as { status?: unknown };
   if (obj.status !== "Inflight") {
-    throw new SellerApiError(
+    throw new KagiDropApiError(
       502,
       "INVALID_RESPONSE",
       "Demo payment response did not confirm Inflight status."
@@ -439,20 +439,9 @@ function validateDemoPayResponse(raw: unknown): DemoPayResponseDto {
   return { status: "Inflight" };
 }
 
-function validateDropStatusResponse(raw: unknown): { status: DropStatus } {
-  if (!raw || typeof raw !== "object") {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response checking drop status.");
-  }
-  const obj = raw as { status?: unknown };
-  if (typeof obj.status !== "string" || !VALID_DROP_STATUSES.has(obj.status as DropStatus)) {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Drop status response returned an invalid status.");
-  }
-  return { status: obj.status as DropStatus };
-}
-
 function validatePublicDropMetadataDto(raw: unknown): PublicDropMetadataDto {
   if (!raw || typeof raw !== "object") {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Unexpected server response loading drop metadata.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Unexpected server response loading drop metadata.");
   }
   const obj = raw as Partial<PublicDropMetadataDto>;
   if (
@@ -487,7 +476,7 @@ function validatePublicDropMetadataDto(raw: unknown): PublicDropMetadataDto {
         !LOWERCASE_HEX_64_RE.test(obj.settled_preimage_hex))) ||
     !isValidPublicManifestShape(obj.manifest)
   ) {
-    throw new SellerApiError(502, "INVALID_RESPONSE", "Drop metadata payload failed validation.");
+    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Drop metadata payload failed validation.");
   }
 
   return obj as PublicDropMetadataDto;
@@ -587,36 +576,6 @@ export async function fetchPublicDrop({
     }
     return validatePublicDropMetadataDto(
       await parseJsonPayload(res, "Unexpected server response loading drop metadata.")
-    );
-  } finally {
-    timeout.cleanup();
-  }
-}
-
-/**
- * Fetches current non-secret lifecycle status via canonical `GET /api/drops/:id`.
- */
-export async function fetchDropStatus({
-  dropId,
-  signal,
-  fetchImpl = fetch,
-}: {
-  dropId: string;
-  signal?: AbortSignal;
-  fetchImpl?: FetchLike;
-}): Promise<{ status: DropStatus }> {
-  const timeout = createTimeoutSignal(STATUS_TIMEOUT_MS, signal);
-  try {
-    const res = await fetchImpl(`/api/drops/${encodeURIComponent(dropId)}`, {
-      method: "GET",
-      cache: "no-store",
-      signal: timeout.signal,
-    });
-    if (!res.ok) {
-      throw await parseErrorResponse(res);
-    }
-    return validateDropStatusResponse(
-      await parseJsonPayload(res, "Unexpected server response checking drop status.")
     );
   } finally {
     timeout.cleanup();

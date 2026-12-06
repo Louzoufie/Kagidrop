@@ -284,6 +284,7 @@ struct ScriptedFiberGateway {
     send_payment_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     get_payment_results: Mutex<HashMap<String, Result<PaymentResult, DomainError>>>,
     get_payment_calls: AtomicUsize,
+    get_payment_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     invoice_sequences: Mutex<HashMap<String, VecDeque<Result<InvoiceState, DomainError>>>>,
     default_invoice_state: Mutex<Option<InvoiceState>>,
     get_invoice_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
@@ -360,6 +361,14 @@ impl ScriptedFiberGateway {
             .lock()
             .unwrap()
             .insert(payment_hash_hex.to_string(), res);
+    }
+
+    fn set_get_payment_gate(&self, entered: Arc<Notify>, proceed: Arc<Notify>) {
+        *self.get_payment_gate.lock().unwrap() = Some((entered, proceed));
+    }
+
+    fn clear_get_payment_gate(&self) {
+        *self.get_payment_gate.lock().unwrap() = None;
     }
 }
 
@@ -462,6 +471,11 @@ impl FiberGateway for ScriptedFiberGateway {
     }
 
     async fn buyer_get_payment(&self, payment_hash_hex: &str) -> Result<PaymentResult, DomainError> {
+        let gate = self.get_payment_gate.lock().unwrap().clone();
+        if let Some((entered, proceed)) = gate {
+            entered.notify_one();
+            proceed.notified().await;
+        }
         self.get_payment_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(res) = self
             .get_payment_results
@@ -2028,8 +2042,9 @@ async fn settlement_watcher_withhold_settle_safety_cutoff_missing_k_and_recovery
     );
     assert_eq!(repo.get_telemetry_counters().await.unwrap().settled_drops_count, 3);
 
-    // 7. Seller-cancelled invoice increments auto_refunds_count and purges K even when
-    //    ENABLE_HOLD_INVOICE_REISSUE=true; Expired preserves K only when reissue is enabled.
+    // 7. Seller-cancelled Pending drop purges K without incrementing auto_refunds_count,
+    //    Held + Cancelled increments auto_refunds_count (+1), and Expired preserves K only
+    //    when ENABLE_HOLD_INVOICE_REISSUE=true.
     let reissue_cfg = build_test_config(
         tmp.path(),
         "http://127.0.0.1:18227",
@@ -2073,6 +2088,17 @@ async fn settlement_watcher_withhold_settle_safety_cutoff_missing_k_and_recovery
         })],
     );
 
+    let (rec_held_cancel, k_hc) = make_drop_record(DropStatus::Held, 10_000_000, now, now + 3_600);
+    repo.insert_drop(&rec_held_cancel).await.unwrap();
+    vault.insert(&rec_held_cancel.drop_id, k_hc).await;
+    gw.set_invoice_sequence(
+        &rec_held_cancel.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Cancelled,
+            tlc_expiry_unix: None,
+        })],
+    );
+
     reissue_watcher.tick_once(now).await.unwrap();
     assert_eq!(
         repo.get_drop(&rec_reissue_exp.drop_id).await.unwrap().unwrap().status,
@@ -2090,6 +2116,11 @@ async fn settlement_watcher_withhold_settle_safety_cutoff_missing_k_and_recovery
         vault.get(&rec_seller_cancel.drop_id).await.is_none(),
         "Cancelled drop must purge K even when ENABLE_HOLD_INVOICE_REISSUE=true"
     );
+    assert_eq!(
+        repo.get_drop(&rec_held_cancel.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Cancelled
+    );
+    assert!(vault.get(&rec_held_cancel.drop_id).await.is_none());
     assert_eq!(repo.get_telemetry_counters().await.unwrap().auto_refunds_count, 4);
 
     // 8. Partial-failure isolation on seller_get_invoice error alongside a healthy Received drop:
@@ -2545,4 +2576,379 @@ async fn live_binary_end_to_end_create_demo_pay_watcher_settle_and_sse() {
     assert_eq!(counters.settled_drops_count, 1);
     assert_eq!(counters.auto_refunds_count, 0);
     assert_eq!(counters.cumulative_lsp_fees_base, expected_fee_base);
+}
+
+#[tokio::test]
+async fn demo_pay_client_abort_64_entry_prune_and_post_rebalance_safety_recheck() {
+    let tmp = TempDirGuard::new("story32_demo_harden");
+    let cfg = build_test_config(
+        tmp.path(),
+        "http://127.0.0.1:18227",
+        "http://127.0.0.1:18229",
+        120,
+        20,
+        300,
+        false,
+    );
+    let repo = Arc::new(SqliteDropRepository::connect(&cfg.database_url).await.unwrap());
+    let store = Arc::new(LocalBlobStore::new(&cfg.local_storage_dir));
+    store.ensure_root_dir().await.unwrap();
+    let vault = Arc::new(RamPreimageVault::new());
+    let gw = Arc::new(ScriptedFiberGateway::default());
+    let rebalance_lock = Arc::new(RwLock::new(()));
+    let coordinator = Arc::new(DropStateCoordinator::new(
+        repo.clone(),
+        vault.clone(),
+        false,
+    ));
+    let drop_service = Arc::new(
+        DropService::new_with_coordinator(
+            Arc::clone(&cfg),
+            store,
+            repo.clone(),
+            gw.clone(),
+            vault.clone(),
+            Arc::clone(&coordinator),
+        )
+        .with_rebalance_lock(Arc::clone(&rebalance_lock)),
+    );
+
+    let now = 1_850_000_000i64;
+
+    // 1. Aborting caller mid-buyer_send_payment: non-cancellable spawned task retains locks until
+    //    RPC finishes, releases locks cleanly afterwards, and preserves inflight state.
+    let (rec_abort, k_ab) = make_drop_record(DropStatus::Pending, 10_000_000, now, now + 3_600);
+    repo.insert_drop(&rec_abort).await.unwrap();
+    vault.insert(&rec_abort.drop_id, k_ab).await;
+    let entered_send = Arc::new(Notify::new());
+    let proceed_send = Arc::new(Notify::new());
+    gw.set_send_payment_gate(Arc::clone(&entered_send), Arc::clone(&proceed_send));
+
+    let abort_task = tokio::spawn({
+        let ds = Arc::clone(&drop_service);
+        let id = rec_abort.drop_id.as_str().to_string();
+        async move { ds.demo_pay_at(&id, now).await }
+    });
+    entered_send.notified().await;
+    abort_task.abort();
+    let _ = abort_task.await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // While background send_payment is still running, lifecycle_lock remains held by the task.
+    assert!(
+        coordinator
+            .try_acquire_lifecycle_lock(&rec_abort.drop_id)
+            .await
+            .is_err(),
+        "lifecycle_lock must remain held until non-cancellable buyer_send_payment finishes"
+    );
+
+    proceed_send.notify_one();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gw.clear_send_payment_gate();
+    assert!(
+        coordinator
+            .try_acquire_lifecycle_lock(&rec_abort.drop_id)
+            .await
+            .is_ok(),
+        "lifecycle_lock must release once non-cancellable buyer_send_payment finishes"
+    );
+    let dup_after_abort = drop_service
+        .demo_pay_at(rec_abort.drop_id.as_str(), now + 1)
+        .await;
+    assert!(
+        matches!(dup_after_abort, Err(DomainError::AlreadyInflight(_))),
+        "inflight state must persist after client abort when send_payment succeeded: {dup_after_abort:?}"
+    );
+
+    // 2. 64-entry demo_pay_inflight pruning clears stale expired entries without blocking.
+    for i in 0..66 {
+        let (r, _) = make_drop_record(DropStatus::Pending, 10_000_000, now, now + 350);
+        repo.insert_drop(&r).await.unwrap();
+        drop_service
+            .demo_pay_at(r.drop_id.as_str(), now + i / 100)
+            .await
+            .unwrap();
+    }
+    let (rec_post_prune, _) = make_drop_record(DropStatus::Pending, 10_000_000, now + 500, now + 1_000);
+    repo.insert_drop(&rec_post_prune).await.unwrap();
+    drop_service
+        .demo_pay_at(rec_post_prune.drop_id.as_str(), now + 500)
+        .await
+        .unwrap();
+
+    // 3. Post-rebalance_lock expiry/safety-margin re-check rejects payment when waiting on
+    //    rebalance_lock.write() pushed the drop into the settle_safety_margin_secs (300s) cutoff.
+    let calls_before_recheck = gw.send_payment_calls.lock().unwrap().len();
+    let (rec_margin, _) = make_drop_record(DropStatus::Pending, 10_000_000, now, now + 301);
+    repo.insert_drop(&rec_margin).await.unwrap();
+
+    let write_guard = rebalance_lock.write().await;
+    let margin_fut = tokio::spawn({
+        let ds = Arc::clone(&drop_service);
+        let id = rec_margin.drop_id.as_str().to_string();
+        async move { ds.demo_pay_at(&id, now).await }
+    });
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    drop(write_guard);
+
+    let margin_res = margin_fut.await.unwrap();
+    assert!(
+        matches!(margin_res, Err(DomainError::Conflict(_))),
+        "expected Conflict when rebalance wait crosses safety margin, got: {margin_res:?}"
+    );
+    assert_eq!(
+        gw.send_payment_calls.lock().unwrap().len(),
+        calls_before_recheck,
+        "must not invoke buyer_send_payment after post-rebalance safety re-check fails"
+    );
+}
+
+#[tokio::test]
+async fn settlement_watcher_and_ttl_sweeper_recovery_timeouts_and_preimage_verify() {
+    let tmp = TempDirGuard::new("story32_watcher_ttl_harden");
+    let cfg = build_test_config(
+        tmp.path(),
+        "http://127.0.0.1:18227",
+        "http://127.0.0.1:18229",
+        120,
+        20,
+        300,
+        false,
+    );
+    let repo = Arc::new(SqliteDropRepository::connect(&cfg.database_url).await.unwrap());
+    let store = Arc::new(LocalBlobStore::new(&cfg.local_storage_dir));
+    store.ensure_root_dir().await.unwrap();
+    let vault = Arc::new(RamPreimageVault::new());
+    let gw = Arc::new(ScriptedFiberGateway::default());
+    let coordinator = Arc::new(DropStateCoordinator::new(
+        repo.clone(),
+        vault.clone(),
+        false,
+    ));
+    let watcher = SettlementWatcher::new(
+        Arc::clone(&cfg),
+        repo.clone(),
+        gw.clone(),
+        vault.clone(),
+        Arc::clone(&coordinator),
+    );
+    let now = 1_900_000_000i64;
+
+    // 1. TTL-expired Paid invoice WITH valid K in vault commits Settled cleanly.
+    let (rec_ttl_paid_ok, k_tpo) =
+        make_drop_record(DropStatus::Held, 10_000_000, now - 4_000, now + 3_600);
+    let k_tpo_hex = hex::encode(*k_tpo);
+    repo.insert_drop(&rec_ttl_paid_ok).await.unwrap();
+    vault.insert(&rec_ttl_paid_ok.drop_id, k_tpo).await;
+    gw.set_invoice_sequence(
+        &rec_ttl_paid_ok.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Paid,
+            tlc_expiry_unix: None,
+        })],
+    );
+    watcher.tick_once(now).await.unwrap();
+    let after_tpo = repo.get_drop(&rec_ttl_paid_ok.drop_id).await.unwrap().unwrap();
+    assert_eq!(after_tpo.status, DropStatus::Settled);
+    assert_eq!(after_tpo.settled_preimage_hex.as_deref(), Some(k_tpo_hex.as_str()));
+
+    // 2. TTL-expired Paid invoice with NO recoverable preimage logs once and returns Ok(())
+    //    (does not error-loop past TTL).
+    let (rec_ttl_paid_missing, _) =
+        make_drop_record(DropStatus::Held, 10_000_000, now - 4_000, now + 3_600);
+    repo.insert_drop(&rec_ttl_paid_missing).await.unwrap();
+    gw.set_invoice_sequence(
+        &rec_ttl_paid_missing.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Paid,
+            tlc_expiry_unix: None,
+        })],
+    );
+    watcher.tick_once(now).await.unwrap();
+    assert_eq!(
+        repo.get_drop(&rec_ttl_paid_missing.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Held
+    );
+    // Clean up active row before next isolated sub-checks.
+    assert!(
+        coordinator
+            .commit_transition(kagidrop_api::application::state_coordinator::StateTransitionRequest {
+                drop_id: rec_ttl_paid_missing.drop_id.clone(),
+                expected_from: vec![DropStatus::Held],
+                new_status: DropStatus::Expired,
+                settled_preimage_hex: None,
+                counter_delta: kagidrop_api::domain::ports::CounterDelta::None,
+                updated_at: now + 1,
+            })
+            .await
+            .unwrap()
+    );
+
+    // 3. Recovered preimage whose SHA-256(K) != payment_hash is rejected without settling.
+    let (rec_bad_preimage, _) = make_drop_record(DropStatus::Held, 10_000_000, now, now + 3_600);
+    repo.insert_drop(&rec_bad_preimage).await.unwrap();
+    gw.set_invoice_sequence(
+        &rec_bad_preimage.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Paid,
+            tlc_expiry_unix: None,
+        })],
+    );
+    gw.set_get_payment_result(
+        &rec_bad_preimage.payment_hash,
+        Ok(PaymentResult {
+            status: FiberPaymentStatus::Success,
+            fee_base: Some(1_000),
+            payment_preimage_hex: Some("aa".repeat(32)),
+        }),
+    );
+    let mismatch_res = watcher.tick_once(now).await;
+    assert!(mismatch_res.is_err(), "mismatched SHA-256 preimage recovery must fail");
+    assert_eq!(
+        repo.get_drop(&rec_bad_preimage.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Held
+    );
+    coordinator
+        .commit_transition(kagidrop_api::application::state_coordinator::StateTransitionRequest {
+            drop_id: rec_bad_preimage.drop_id.clone(),
+            expected_from: vec![DropStatus::Held],
+            new_status: DropStatus::Cancelled,
+            settled_preimage_hex: None,
+            counter_delta: kagidrop_api::domain::ports::CounterDelta::None,
+            updated_at: now + 1,
+        })
+        .await
+        .unwrap();
+
+    // 4. 3s buyer_get_payment timeout during Paid recovery AND 3s Expired best-effort cancel timeout.
+    let (rec_gp_to, _) = make_drop_record(DropStatus::Held, 10_000_000, now, now + 3_600);
+    repo.insert_drop(&rec_gp_to).await.unwrap();
+    gw.set_invoice_sequence(
+        &rec_gp_to.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Paid,
+            tlc_expiry_unix: None,
+        })],
+    );
+    let entered_gp = Arc::new(Notify::new());
+    let never_gp = Arc::new(Notify::new());
+    gw.set_get_payment_gate(Arc::clone(&entered_gp), Arc::clone(&never_gp));
+
+    tokio::time::pause();
+    let gp_tick = tokio::spawn({
+        let w = watcher.clone();
+        async move { w.tick_once(now).await }
+    });
+    entered_gp.notified().await;
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let gp_res = gp_tick.await.unwrap();
+    tokio::time::resume();
+    assert!(gp_res.is_err(), "hanging buyer_get_payment must time out at 3s SLA");
+    gw.clear_get_payment_gate();
+    coordinator
+        .commit_transition(kagidrop_api::application::state_coordinator::StateTransitionRequest {
+            drop_id: rec_gp_to.drop_id.clone(),
+            expected_from: vec![DropStatus::Held],
+            new_status: DropStatus::Cancelled,
+            settled_preimage_hex: None,
+            counter_delta: kagidrop_api::domain::ports::CounterDelta::None,
+            updated_at: now + 1,
+        })
+        .await
+        .unwrap();
+
+    let (rec_exp_cancel_to, _) =
+        make_drop_record(DropStatus::Pending, 10_000_000, now, now + 3_600);
+    repo.insert_drop(&rec_exp_cancel_to).await.unwrap();
+    gw.set_invoice_sequence(
+        &rec_exp_cancel_to.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Expired,
+            tlc_expiry_unix: None,
+        })],
+    );
+    let entered_ec = Arc::new(Notify::new());
+    let never_ec = Arc::new(Notify::new());
+    gw.set_cancel_gate(Arc::clone(&entered_ec), Arc::clone(&never_ec));
+
+    tokio::time::pause();
+    let ec_tick = tokio::spawn({
+        let w = watcher.clone();
+        async move { w.tick_once(now).await }
+    });
+    entered_ec.notified().await;
+    tokio::time::advance(Duration::from_secs(4)).await;
+    ec_tick.await.unwrap().unwrap();
+    tokio::time::resume();
+    gw.clear_cancel_gate();
+    assert_eq!(
+        repo.get_drop(&rec_exp_cancel_to.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Expired,
+        "Expired best-effort cancel timeout must still commit Expired"
+    );
+
+    // 5. TtlSweeper + DropStateCoordinator coordination:
+    //    - Expiring Paid invoice skips seller_cancel_invoice and recovers Settled before purge
+    //    - Expiring Received invoice cancels invoice and commits AutoRefund before purge
+    let counters_before_sweep = repo.get_telemetry_counters().await.unwrap();
+    let (rec_sw_paid, k_sw_paid) =
+        make_drop_record(DropStatus::Held, 10_000_000, now - 4_000, now + 3_600);
+    let (rec_sw_recv, k_sw_recv) =
+        make_drop_record(DropStatus::Held, 10_000_000, now - 4_000, now + 3_600);
+    for (rec, k) in [(&rec_sw_paid, k_sw_paid), (&rec_sw_recv, k_sw_recv)] {
+        store.put_preview(&rec.drop_id, b"pv".to_vec(), "image/png").await.unwrap();
+        store.put_ciphertext(&rec.drop_id, b"ct".to_vec()).await.unwrap();
+        repo.insert_drop(rec).await.unwrap();
+        vault.insert(&rec.drop_id, k).await;
+    }
+    gw.set_invoice_sequence(
+        &rec_sw_paid.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Paid,
+            tlc_expiry_unix: None,
+        })],
+    );
+    gw.set_invoice_sequence(
+        &rec_sw_recv.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Received,
+            tlc_expiry_unix: Some(now + 100),
+        })],
+    );
+    let cancel_calls_before_sweep = gw.cancel_calls.lock().unwrap().len();
+    let sweeper = TtlSweeper::new(
+        repo.clone(),
+        store,
+        StorageBackend::Local,
+        cfg.blob_ttl_secs,
+    )
+    .with_vault(vault)
+    .with_fiber_gateway(gw.clone())
+    .with_state_coordinator(coordinator);
+
+    let report = sweeper.sweep_once(now).await.unwrap();
+    assert!(report.purged_drop_ids.contains(&rec_sw_paid.drop_id));
+    assert!(report.purged_drop_ids.contains(&rec_sw_recv.drop_id));
+
+    let cancel_calls_after_sweep = gw.cancel_calls.lock().unwrap().clone();
+    let new_cancels = &cancel_calls_after_sweep[cancel_calls_before_sweep..];
+    assert!(
+        !new_cancels.contains(&rec_sw_paid.payment_hash),
+        "TtlSweeper must NEVER cancel a Paid invoice"
+    );
+    assert!(
+        new_cancels.contains(&rec_sw_recv.payment_hash),
+        "TtlSweeper must cancel an expiring Received Hold Invoice"
+    );
+
+    let counters_after_sweep = repo.get_telemetry_counters().await.unwrap();
+    assert_eq!(
+        counters_after_sweep.settled_drops_count,
+        counters_before_sweep.settled_drops_count + 1
+    );
+    assert_eq!(
+        counters_after_sweep.auto_refunds_count,
+        counters_before_sweep.auto_refunds_count + 1
+    );
 }

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -12,8 +12,10 @@ use zeroize::Zeroizing;
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::AppConfig;
 use crate::application::state_coordinator::{
-    DropStateCoordinator, StateTransitionRequest, is_ttl_expired, normalize_preimage_hex,
+    DropStateCoordinator, StateTransitionRequest, current_unix_secs, is_ttl_expired,
+    normalize_preimage_hex,
 };
+use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
 use crate::domain::models::{DropId, DropRecord, DropStatus, FiberInvoiceStatus};
 use crate::domain::ports::{CounterDelta, DropRepository, FiberGateway, PreimageVault};
@@ -61,6 +63,7 @@ pub struct SettlementWatcher {
     state_coordinator: Arc<DropStateCoordinator>,
     poll_interval: Duration,
     in_flight: Arc<Mutex<HashSet<DropId>>>,
+    unrecoverable_ttl_paid: Arc<Mutex<HashSet<DropId>>>,
 }
 
 impl SettlementWatcher {
@@ -81,6 +84,7 @@ impl SettlementWatcher {
             state_coordinator,
             poll_interval: DEFAULT_SETTLEMENT_POLL_INTERVAL,
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            unrecoverable_ttl_paid: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -201,6 +205,43 @@ impl SettlementWatcher {
                 }
             }
         })
+    }
+
+    async fn cancel_invoice_with_sla(
+        &self,
+        drop_id: &DropId,
+        payment_hash: &str,
+        is_demo: bool,
+        context: &str,
+    ) -> Result<(), ()> {
+        match tokio::time::timeout(
+            SETTLE_SLA_DURATION,
+            self.fiber_gateway.seller_cancel_invoice(payment_hash),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                let scrubbed = redact_sensitive_text(&err.to_string());
+                tracing::warn!(
+                    drop_id = %drop_id,
+                    is_demo,
+                    context,
+                    error = %scrubbed,
+                    "seller_cancel_invoice failed"
+                );
+                Err(())
+            }
+            Err(_) => {
+                tracing::warn!(
+                    drop_id = %drop_id,
+                    is_demo,
+                    context,
+                    "seller_cancel_invoice exceeded 3s SLA timeout"
+                );
+                Err(())
+            }
+        }
     }
 
     async fn reconcile_drop(&self, drop_id: DropId, now_unix: i64) -> Result<(), DomainError> {
@@ -331,7 +372,42 @@ impl SettlementWatcher {
         now_unix: i64,
     ) -> Result<(), DomainError> {
         let fee_base_delta = parse_fee_base(fresh)?;
-        let preimage_hex = self.recover_settled_preimage_hex(fresh).await?;
+        let preimage_hex = match self.recover_settled_preimage_hex(fresh).await {
+            Ok(hex_val) => {
+                let mut seen = self
+                    .unrecoverable_ttl_paid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                seen.remove(&fresh.drop_id);
+                hex_val
+            }
+            Err(err) => {
+                if is_ttl_expired(fresh.created_at, self.config.blob_ttl_secs, now_unix) {
+                    let first_log = {
+                        let mut seen = self
+                            .unrecoverable_ttl_paid
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if seen.len() >= 128 {
+                            seen.clear();
+                        }
+                        seen.insert(fresh.drop_id.clone())
+                    };
+                    if first_log {
+                        let scrubbed = redact_sensitive_text(&err.to_string());
+                        tracing::error!(
+                            drop_id = %fresh.drop_id,
+                            is_demo = fresh.is_demo,
+                            error = %scrubbed,
+                            "TTL-expired Paid invoice cannot recover preimage; awaiting TtlSweeper purge"
+                        );
+                    }
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
+
         self.state_coordinator
             .commit_transition_locked(
                 lifecycle_lock,
@@ -353,20 +429,37 @@ impl SettlementWatcher {
         fresh: &DropRecord,
     ) -> Result<Zeroizing<String>, DomainError> {
         if let Some(k) = self.preimage_vault.get(&fresh.drop_id).await {
+            if sha256_hex(&*k) != fresh.payment_hash {
+                tracing::error!(
+                    drop_id = %fresh.drop_id,
+                    "PreimageVault entry SHA-256 digest does not match drop payment_hash"
+                );
+                return Err(DomainError::Internal(format!(
+                    "PreimageVault digest mismatch for {}",
+                    fresh.drop_id
+                )));
+            }
             return Ok(Zeroizing::new(hex::encode(*k)));
         }
 
-        let payment = self
-            .fiber_gateway
-            .buyer_get_payment(&fresh.payment_hash)
-            .await
-            .map_err(|err| {
-                DomainError::Internal(format!(
-                    "Paid invoice recovery failed to query buyer get_payment for {}: {}",
-                    fresh.drop_id,
-                    redact_sensitive_text(&err.to_string())
-                ))
-            })?;
+        let payment = tokio::time::timeout(
+            SETTLE_SLA_DURATION,
+            self.fiber_gateway.buyer_get_payment(&fresh.payment_hash),
+        )
+        .await
+        .map_err(|_| {
+            DomainError::Internal(format!(
+                "Paid invoice recovery timed out querying buyer get_payment for {}",
+                fresh.drop_id
+            ))
+        })?
+        .map_err(|err| {
+            DomainError::Internal(format!(
+                "Paid invoice recovery failed to query buyer get_payment for {}: {}",
+                fresh.drop_id,
+                redact_sensitive_text(&err.to_string())
+            ))
+        })?;
 
         let raw_hex = payment.payment_preimage_hex.as_deref().ok_or_else(|| {
             DomainError::Internal(format!(
@@ -380,6 +473,22 @@ impl SettlementWatcher {
             .or_else(|| raw_hex.trim().strip_prefix("0X"))
             .unwrap_or_else(|| raw_hex.trim());
         let normalized = normalize_preimage_hex(trimmed)?;
+        let decoded = hex::decode(&normalized).map_err(|err| {
+            DomainError::Internal(format!(
+                "Paid invoice recovery received non-hex preimage for {}: {err}",
+                fresh.drop_id
+            ))
+        })?;
+        if sha256_hex(&decoded) != fresh.payment_hash {
+            tracing::error!(
+                drop_id = %fresh.drop_id,
+                "Recovered buyer get_payment preimage SHA-256 digest does not match payment_hash"
+            );
+            return Err(DomainError::Internal(format!(
+                "Paid invoice recovery preimage SHA-256 mismatch for {}",
+                fresh.drop_id
+            )));
+        }
         Ok(Zeroizing::new(normalized))
     }
 
@@ -389,43 +498,29 @@ impl SettlementWatcher {
         fresh: &DropRecord,
         now_unix: i64,
     ) -> Result<(), DomainError> {
-        match tokio::time::timeout(
-            SETTLE_SLA_DURATION,
-            self.fiber_gateway.seller_cancel_invoice(&fresh.payment_hash),
-        )
-        .await
+        if self
+            .cancel_invoice_with_sla(
+                &fresh.drop_id,
+                &fresh.payment_hash,
+                fresh.is_demo,
+                "ttl_expired_received",
+            )
+            .await
+            .is_ok()
         {
-            Ok(Ok(())) => {
-                self.state_coordinator
-                    .commit_transition_locked(
-                        lifecycle_lock,
-                        StateTransitionRequest {
-                            drop_id: fresh.drop_id.clone(),
-                            expected_from: vec![DropStatus::Pending, DropStatus::Held],
-                            new_status: DropStatus::Expired,
-                            settled_preimage_hex: None,
-                            counter_delta: CounterDelta::AutoRefund,
-                            updated_at: now_unix,
-                        },
-                    )
-                    .await?;
-            }
-            Ok(Err(err)) => {
-                let scrubbed = redact_sensitive_text(&err.to_string());
-                tracing::warn!(
-                    drop_id = %fresh.drop_id,
-                    is_demo = fresh.is_demo,
-                    error = %scrubbed,
-                    "seller_cancel_invoice failed for TTL-expired Received drop; retrying next tick"
-                );
-            }
-            Err(_) => {
-                tracing::warn!(
-                    drop_id = %fresh.drop_id,
-                    is_demo = fresh.is_demo,
-                    "seller_cancel_invoice timed out for TTL-expired Received drop; retrying next tick"
-                );
-            }
+            self.state_coordinator
+                .commit_transition_locked(
+                    lifecycle_lock,
+                    StateTransitionRequest {
+                        drop_id: fresh.drop_id.clone(),
+                        expected_from: vec![DropStatus::Pending, DropStatus::Held],
+                        new_status: DropStatus::Expired,
+                        settled_preimage_hex: None,
+                        counter_delta: CounterDelta::AutoRefund,
+                        updated_at: now_unix,
+                    },
+                )
+                .await?;
         }
         Ok(())
     }
@@ -438,48 +533,27 @@ impl SettlementWatcher {
         now_unix: i64,
     ) -> Result<(), DomainError> {
         if invoice_status == FiberInvoiceStatus::Open {
-            match tokio::time::timeout(
-                SETTLE_SLA_DURATION,
-                self.fiber_gateway.seller_cancel_invoice(&fresh.payment_hash),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    let scrubbed = redact_sensitive_text(&err.to_string());
-                    tracing::warn!(
-                        drop_id = %fresh.drop_id,
-                        is_demo = fresh.is_demo,
-                        status = ?fresh.status,
-                        error = %scrubbed,
-                        "seller_cancel_invoice failed for Open expired drop; retrying next tick"
-                    );
-                    return Ok(());
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        drop_id = %fresh.drop_id,
-                        is_demo = fresh.is_demo,
-                        status = ?fresh.status,
-                        "seller_cancel_invoice exceeded 3s SLA timeout for Open expired drop; retrying next tick"
-                    );
-                    return Ok(());
-                }
-            }
-        } else if invoice_status == FiberInvoiceStatus::Expired
-            && let Err(err) = self
-                .fiber_gateway
-                .seller_cancel_invoice(&fresh.payment_hash)
+            if self
+                .cancel_invoice_with_sla(
+                    &fresh.drop_id,
+                    &fresh.payment_hash,
+                    fresh.is_demo,
+                    "open_past_expiry",
+                )
                 .await
-        {
-            let scrubbed = redact_sensitive_text(&err.to_string());
-            tracing::debug!(
-                drop_id = %fresh.drop_id,
-                is_demo = fresh.is_demo,
-                status = ?fresh.status,
-                error = %scrubbed,
-                "best-effort seller_cancel_invoice skipped or failed for expired drop"
-            );
+                .is_err()
+            {
+                return Ok(());
+            }
+        } else if invoice_status == FiberInvoiceStatus::Expired {
+            let _ = self
+                .cancel_invoice_with_sla(
+                    &fresh.drop_id,
+                    &fresh.payment_hash,
+                    fresh.is_demo,
+                    "best_effort_expired",
+                )
+                .await;
         }
 
         let target_status = if invoice_status == FiberInvoiceStatus::Cancelled {
@@ -488,12 +562,11 @@ impl SettlementWatcher {
             DropStatus::Expired
         };
 
-        let counter_delta =
-            if fresh.status == DropStatus::Held || invoice_status == FiberInvoiceStatus::Cancelled {
-                CounterDelta::AutoRefund
-            } else {
-                CounterDelta::None
-            };
+        let counter_delta = if fresh.status == DropStatus::Held {
+            CounterDelta::AutoRefund
+        } else {
+            CounterDelta::None
+        };
 
         self.state_coordinator
             .commit_transition_locked(
@@ -619,53 +692,34 @@ impl SettlementWatcher {
             "settlement_watcher triggering auto-refund cancel_invoice due to cutoff safety margin or missing preimage"
         );
 
-        let cancel_outcome = tokio::time::timeout(
-            SETTLE_SLA_DURATION,
-            self.fiber_gateway.seller_cancel_invoice(&fresh.payment_hash),
-        )
-        .await;
-
-        match cancel_outcome {
-            Ok(Ok(())) => {
-                let target_status = if now_unix >= fresh.expiry_unix {
-                    DropStatus::Expired
-                } else {
-                    DropStatus::Cancelled
-                };
-                self.state_coordinator
-                    .commit_transition_locked(
-                        lifecycle_lock,
-                        StateTransitionRequest {
-                            drop_id: fresh.drop_id.clone(),
-                            expected_from: vec![DropStatus::Pending, DropStatus::Held],
-                            new_status: target_status,
-                            settled_preimage_hex: None,
-                            counter_delta: CounterDelta::AutoRefund,
-                            updated_at: now_unix,
-                        },
-                    )
-                    .await?;
-            }
-            Ok(Err(err)) => {
-                let scrubbed = redact_sensitive_text(&err.to_string());
-                tracing::warn!(
-                    drop_id = %fresh.drop_id,
-                    is_demo = fresh.is_demo,
-                    tlc_expiry_unix = ?tlc_expiry_unix,
-                    effective_cutoff_unix,
-                    error = %scrubbed,
-                    "seller_cancel_invoice failed; leaving drop Held for next tick"
-                );
-            }
-            Err(_) => {
-                tracing::warn!(
-                    drop_id = %fresh.drop_id,
-                    is_demo = fresh.is_demo,
-                    tlc_expiry_unix = ?tlc_expiry_unix,
-                    effective_cutoff_unix,
-                    "seller_cancel_invoice exceeded 3s SLA timeout; leaving drop Held for next tick"
-                );
-            }
+        if self
+            .cancel_invoice_with_sla(
+                &fresh.drop_id,
+                &fresh.payment_hash,
+                fresh.is_demo,
+                "received_cutoff_or_missing_k",
+            )
+            .await
+            .is_ok()
+        {
+            let target_status = if now_unix >= fresh.expiry_unix {
+                DropStatus::Expired
+            } else {
+                DropStatus::Cancelled
+            };
+            self.state_coordinator
+                .commit_transition_locked(
+                    lifecycle_lock,
+                    StateTransitionRequest {
+                        drop_id: fresh.drop_id.clone(),
+                        expected_from: vec![DropStatus::Pending, DropStatus::Held],
+                        new_status: target_status,
+                        settled_preimage_hex: None,
+                        counter_delta: CounterDelta::AutoRefund,
+                        updated_at: now_unix,
+                    },
+                )
+                .await?;
         }
 
         Ok(())
@@ -676,11 +730,4 @@ fn parse_fee_base(fresh: &DropRecord) -> Result<u64, DomainError> {
     fresh.fee_base.parse::<u64>().map_err(|err| {
         DomainError::Internal(format!("corrupt fee_base for {}: {err}", fresh.drop_id))
     })
-}
-
-fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }

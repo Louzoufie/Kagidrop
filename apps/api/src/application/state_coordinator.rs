@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
@@ -15,6 +15,15 @@ use crate::domain::ports::{CounterDelta, DropRepository, PreimageVault};
 pub const DEFAULT_SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const BROADCAST_CHANNEL_CAPACITY: usize = 32;
 const PRUNE_THRESHOLD: usize = 64;
+
+/// Returns the current system Unix timestamp in seconds (`0` if clock precedes `UNIX_EPOCH`).
+#[must_use]
+pub fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
 
 /// Returns `true` when `now_unix >= created_at + blob_ttl_secs` (`BLK-2`, `AD-10`).
 #[must_use]

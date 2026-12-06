@@ -12,6 +12,8 @@ import { SecondaryButton, StatusBanner } from "@/components/ui/primitives";
 import type { AttestationManifest } from "@/lib/api-client";
 import { parseSaltBase64Url } from "@/lib/salt";
 import {
+  AES_GCM_NONCE_BYTES,
+  AES_GCM_TAG_BYTES,
   decryptAndVerifyCiphertext,
   fetchCiphertextBytes,
   normalizePreimageHex,
@@ -99,6 +101,9 @@ export function ManualOfflineDecryptDrawer({
 
   useEffect(() => {
     if (!manifestVerified) {
+      decryptAbortRef.current?.abort();
+      decryptAbortRef.current = null;
+      setIsDecrypting(false);
       setIsOpen(false);
     }
   }, [manifestVerified]);
@@ -167,9 +172,14 @@ export function ManualOfflineDecryptDrawer({
     setIsDecrypting(true);
 
     try {
+      const expectedByteLength =
+        manifest.plaintext_size_bytes +
+        AES_GCM_NONCE_BYTES +
+        AES_GCM_TAG_BYTES;
       const ciphertextBytes = await fetchCiphertextBytes({
         ciphertextUrl,
         signal: controller.signal,
+        expectedByteLength,
       });
       if (!mountedRef.current || controller.signal.aborted) {
         return;

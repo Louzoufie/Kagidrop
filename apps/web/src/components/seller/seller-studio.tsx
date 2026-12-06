@@ -11,7 +11,7 @@ import {
 import {
   createAtomicDrop,
   fetchPublicConfig,
-  SellerApiError,
+  KagiDropApiError,
   type PublicConfigDto,
 } from "@/lib/api-client";
 import {
@@ -263,7 +263,7 @@ export function SellerStudio() {
       if (!mountedRef.current) {
         return;
       }
-      if (err instanceof SellerApiError) {
+      if (err instanceof KagiDropApiError) {
         setSubmitError(err.message);
       } else {
         setSubmitError(

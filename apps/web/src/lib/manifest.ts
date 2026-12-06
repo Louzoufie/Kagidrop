@@ -32,9 +32,21 @@ ed.hashes.sha512Async = async (message) => {
 const LOWERCASE_HEX_64_RE = /^[0-9a-f]{64}$/;
 const LOWERCASE_HEX_128_RE = /^[0-9a-f]{128}$/;
 const UNSIGNED_DIGITS_RE = /^\d+$/;
+const DROP_ID_RE = /^kd_[0-9A-Za-z]{26}$/;
 const MAX_ZIP_ENTRIES = 5_000;
 const VALID_FILE_TYPES = new Set(["png", "jpeg", "webp", "zip"]);
 const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Canonicalizes a `kd_<26-char ULID>` identifier to uppercase ULID to match Rust `DropId::parse`.
+ */
+export function canonicalizeDropId(raw: string): string {
+  const trimmed = raw.trim();
+  if (DROP_ID_RE.test(trimmed)) {
+    return `kd_${trimmed.slice(3).toUpperCase()}`;
+  }
+  return trimmed;
+}
 
 export interface VerifyManifestInput {
   manifest: AttestationManifest;
@@ -108,7 +120,8 @@ function validateManifestInvariants(manifest: AttestationManifest): string | nul
   if (
     typeof manifest.drop_id !== "string" ||
     manifest.drop_id.trim().length === 0 ||
-    manifest.drop_id !== manifest.drop_id.trim()
+    manifest.drop_id !== manifest.drop_id.trim() ||
+    manifest.drop_id !== canonicalizeDropId(manifest.drop_id)
   ) {
     return "Manifest drop_id is invalid.";
   }
@@ -275,7 +288,7 @@ export async function verifyManifest({
   if (dropMeta) {
     if (
       dropMeta.expected_drop_id !== undefined &&
-      dropMeta.expected_drop_id !== manifest.drop_id
+      canonicalizeDropId(dropMeta.expected_drop_id) !== manifest.drop_id
     ) {
       return {
         ok: false,

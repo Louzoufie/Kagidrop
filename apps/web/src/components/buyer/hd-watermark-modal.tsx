@@ -1,31 +1,13 @@
 "use client";
 
-import {
-  useEffect,
-  useId,
-  useRef,
-  useState,
-  type PointerEvent,
-} from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ImageOff, Maximize2, X, ZoomIn, ZoomOut } from "lucide-react";
 import { SecondaryButton } from "@/components/ui/primitives";
+import { useNativeDialog } from "@/lib/use-native-dialog";
 
 export interface HdWatermarkModalProps {
   previewUrl: string;
   filename: string;
-}
-
-function isOutsideElementRect(
-  clientX: number,
-  clientY: number,
-  rect: DOMRect
-): boolean {
-  return (
-    clientX < rect.left ||
-    clientX > rect.right ||
-    clientY < rect.top ||
-    clientY > rect.bottom
-  );
 }
 
 /**
@@ -44,10 +26,7 @@ export function HdWatermarkModal({
   const [retryCount, setRetryCount] = useState(0);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const pointerDownOutsideRef = useRef(false);
-  const wasOpenRef = useRef(false);
 
   useEffect(() => {
     setImageError(false);
@@ -59,56 +38,6 @@ export function HdWatermarkModal({
     setRetryCount((prev) => prev + 1);
   }
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-
-    if ("closedBy" in HTMLDialogElement.prototype) {
-      (dialog as HTMLDialogElement & { closedBy?: string }).closedBy = "any";
-    }
-  }, []);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-
-    let frameId: number | null = null;
-
-    if (isOpen) {
-      if (!dialog.open) {
-        dialog.showModal();
-      }
-      wasOpenRef.current = true;
-      frameId = requestAnimationFrame(() => {
-        closeButtonRef.current?.focus();
-      });
-    } else {
-      if (dialog.open) {
-        dialog.close();
-      }
-      if (wasOpenRef.current) {
-        wasOpenRef.current = false;
-        if (document.activeElement !== triggerRef.current) {
-          frameId = requestAnimationFrame(() => {
-            if (document.activeElement !== triggerRef.current) {
-              triggerRef.current?.focus();
-            }
-          });
-        }
-      }
-    }
-
-    return () => {
-      if (frameId !== null) {
-        cancelAnimationFrame(frameId);
-      }
-    };
-  }, [isOpen]);
-
   function handleOpen() {
     setZoomMode("fit");
     setIsOpen(true);
@@ -118,49 +47,17 @@ export function HdWatermarkModal({
     setIsOpen(false);
   }
 
-  function handleDialogClose() {
-    if (isOpen) {
-      setIsOpen(false);
-    }
-  }
-
-  function handlePointerDown(event: PointerEvent<HTMLDialogElement>) {
-    if ("closedBy" in HTMLDialogElement.prototype) {
-      return;
-    }
-    const dialog = dialogRef.current;
-    if (!dialog || event.target !== dialog) {
-      pointerDownOutsideRef.current = false;
-      return;
-    }
-    pointerDownOutsideRef.current = isOutsideElementRect(
-      event.clientX,
-      event.clientY,
-      dialog.getBoundingClientRect()
-    );
-  }
-
-  function handlePointerUp(event: PointerEvent<HTMLDialogElement>) {
-    if ("closedBy" in HTMLDialogElement.prototype) {
-      return;
-    }
-    if (!pointerDownOutsideRef.current) {
-      return;
-    }
-    pointerDownOutsideRef.current = false;
-    const dialog = dialogRef.current;
-    if (
-      dialog &&
-      event.target === dialog &&
-      isOutsideElementRect(
-        event.clientX,
-        event.clientY,
-        dialog.getBoundingClientRect()
-      )
-    ) {
-      setIsOpen(false);
-    }
-  }
+  const {
+    dialogRef,
+    handleDialogClose,
+    handlePointerDown,
+    handlePointerUp,
+  } = useNativeDialog({
+    isOpen,
+    onClose: handleClose,
+    triggerRef,
+    initialFocusRef: closeButtonRef,
+  });
 
   const previewAlt = `Watermarked pre-payment preview of ${filename}`;
 
@@ -176,7 +73,7 @@ export function HdWatermarkModal({
               aria-hidden="true"
             />
             <p className="text-[13px] leading-[1.45] text-text-secondary">
-              Watermarked preview image could not be loaded from blob storage.
+              Watermarked preview image could not be loaded from blob storage
             </p>
             <SecondaryButton onClick={handleRetryImage}>
               Retry preview
@@ -282,7 +179,7 @@ export function HdWatermarkModal({
                   aria-hidden="true"
                 />
                 <p className="text-[13px] leading-[1.45] text-text-secondary">
-                  Watermarked preview image could not be loaded.
+                  Watermarked preview image could not be loaded
                 </p>
                 <SecondaryButton onClick={handleRetryImage}>
                   Retry preview
