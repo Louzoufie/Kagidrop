@@ -148,7 +148,8 @@ sequenceDiagram
 
 ### 4.1 Target JSON-RPC Payloads (`nervosnetwork/fiber:v0.11.0-rc1` target)
 
-**1. Create Hold Invoice (`new_invoice`)** — Supply `payment_hash` (without `payment_preimage`), set `"final_expiry_delta": "0x36ee800"` (`57,600,000 ms` = `16h` min), and force `"hash_algorithm": "sha256"`:
+**1. Create Hold Invoice (`new_invoice`)** — Supply `payment_hash` (without `payment_preimage`), set `"final_expiry_delta": "0x36ee800"` (`57,600,000 ms` = `16h`, safely above `MIN_TLC_EXPIRY_DELTA = 2/3` epoch [`~160 min` in release with `4h` epochs, way lower in debug with `2s` epochs]; Fiber's RPC README `16h` min is out of date), and force `"hash_algorithm": "sha256"`:
+> **Operational notes (`v0.11.0-rc1`/`rc2` verified):** Expired Hold Invoices do **not** self-clean (`Received`/`Inflight` can remain stuck 8+ hours past expiry), so KagiDrop MUST actively invoke `cancel_invoice` at deadline/expiry. `fnn` also keeps expired invoices and rejects duplicate `payment_hash` in `new_invoice` (`ENABLE_HOLD_INVOICE_REISSUE=false`).
 ```json
 {
   "id": 1,
@@ -201,10 +202,10 @@ sequenceDiagram
 Before writing domain logic, run `npx @truthixify/fiber-forge up trio` and verify these 5 exact behaviors on the pinned `fnn` binary:
 1. **Hold Invoice Parameter Shape**: Confirm whether `new_invoice` accepts `payment_hash` directly in `params[0]` and places the invoice into `Received` state when paid without auto-settling.
 2. **Preimage Extraction**: Confirm `get_payment` on the Buyer `fnn` node populates `payment_preimage` immediately upon `status == "Success"`.
-3. **LSP Fee & `max_fee_amount` Ceiling**: Confirm `send_payment` does not reject `15,000` ppm (`1.5%`) by default, or pass explicit `max_fee_amount` and document private-channel LSP Route Hints for production.
+3. **LSP Fee, `max_fee_amount` Ceiling & Hosted LSP Addressing**: Confirm `send_payment` does not reject `15,000` ppm (`1.5%`) by default, pass explicit `max_fee_amount`, and note that Fiber `v0.11.0` Hosted LSP invoices omit private-channel route hints and point directly to the LSP instead (requiring `v0.11+` payers; MPP is not yet supported on hosted invoices).
 4. **Routing Telemetry**: Verify how KagiDrop LSP node reports earned routing fees (`list_channels` balance delta vs node event/logs) so the Routing Fee Dashboard shows real `fnn` numbers.
 5. **Production vs. Demo Settlement Split**:
-   - *Mode A (Self-Sovereign Seller — Production V2, Aligned with Fiber Hosted LSP)*: Follows Fiber's **Hosted LSP** architecture (`v0.11.0-rc1+`), where the Seller's own wallet/node retains signing keys, fund control, and `K` (`settle_invoice`) while KagiDrop LSP manages connectivity, inbound UDT liquidity, and private Route Hints without ever controlling settlement.
+   - *Mode A (Self-Sovereign Seller — Production V2, Aligned with Fiber Hosted LSP)*: Follows Fiber's **Hosted LSP** architecture (`v0.11.0-rc1+`), where the Seller's own wallet/node retains signing keys, fund control, and `K` (`settle_invoice`) while KagiDrop LSP manages connectivity, inbound UDT liquidity, and LSP-addressed hosted invoices (`v0.11+` payers; single-path until MPP lands) without ever controlling settlement.
    - *Mode B (Hosted Hackathon Demo — 1-Click Judge UX)*: KagiDrop's orchestrator coordinates `Buyer fnn`, `KagiDrop LSP fnn`, and `Seller fnn` on the VPS so any judge can complete the full atomic lifecycle in <30 seconds.
 
 ---
@@ -244,7 +245,7 @@ If 20 judges test the demo sequentially, `Buyer -> KagiDrop -> Seller` outbound 
 | **Seller uploads empty/corrupt file** | High | Zero-Retention RAM worker inspects image/ZIP & signs manifest binding `plaintext_sha256` + preview | Client-side RISC-V ZK proof verified on CKB-VM |
 | **Seller refuses to call `settle_invoice` (Hold griefing)** | Medium | Strict short invoice expiry (`expiry`); `cancel_invoice` refunds Buyer automatically | Automated watchtower / atomic reveal penalty |
 | **KagiDrop server compromises R2 blobs** | High | `K_aes = HKDF(K, #s)` where `#s` is in URL fragment (never hits server) + `zeroize` RAM | Client-side encryption + ZK proof (server never sees plaintext) |
-| **Buyer bypasses public 1.5% routing fee** | High | KagiDrop operates as private-channel **LSP** providing inbound UDT liquidity + Route Hints | LSP subscription + B2B SDK contracts |
+| **Buyer bypasses public 1.5% routing fee** | High | KagiDrop operates as **Hosted LSP** supplying inbound UDT liquidity with LSP-addressed invoices (`v0.11+` payers; no private route hints) | LSP subscription + B2B SDK contracts |
 | **Ultra-sensitive seller rejects RAM attestation** | Low | Optional **Blind E2EE Mode** (browser encrypts locally; buyer relies on seller reputation) | Client-side ZK attestation |
 
 ### 6.2 V2 Fair Exchange Roadmap (For CKB Technical Jury)

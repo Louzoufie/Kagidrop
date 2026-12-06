@@ -40,7 +40,7 @@ Instead of trusting centralized platforms that extract **10%–20%** in fees and
 
 ### 3.2 MVP vs. V2 Scope Boundary (14-Day Solo Discipline)
 - **MVP (Dec 4–18)**: HD watermarked images + ZIP archive trees; Fiber Hold Invoices (`sha256`); 3-node `Fiber Forge` hosted topology (`Buyer -> KagiDrop LSP -> Seller`); instant WebCrypto browser decryption; `cancel_invoice` / expiry auto-refund; simple routing-fee & drop status dashboard.
-- **V2 Roadmap (Post-Hackathon)**: PDF first-page previews & CSV/JSON dataset schema previews; Fiber **Cross-Chain Hub (CCH)** for Bitcoin Lightning payers; **Mode A** self-sovereign settlement aligned with Fiber's **Hosted LSP** architecture (`v0.11.0-rc1` track), where sellers retain signing keys and fund control while KagiDrop LSP manages connectivity, inbound UDT liquidity, and route hints; client-side **RISC-V / SP1 ZK proof** verified on **CKB-VM** (removing even the RAM attestation worker); custom domains; B2B SDK; OJK-licensed fiat off-ramp integrations.
+- **V2 Roadmap (Post-Hackathon)**: PDF first-page previews & CSV/JSON dataset schema previews; Fiber **Cross-Chain Hub (CCH)** for Bitcoin Lightning payers; **Mode A** self-sovereign settlement aligned with Fiber's **Hosted LSP** architecture (`v0.11.0-rc1` track), where sellers retain signing keys and fund control while KagiDrop LSP manages connectivity, inbound UDT liquidity, and LSP-addressed hosted invoices (`v0.11+` payers; single-path until MPP lands); client-side **RISC-V / SP1 ZK proof** verified on **CKB-VM** (removing even the RAM attestation worker); custom domains; B2B SDK; OJK-licensed fiat off-ramp integrations.
 
 ---
 
@@ -99,7 +99,7 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
 > **Critical Architectural Reality**: On a public gossip payment network, a naive `1.5%` (`15,000 ppm`) public routing fee would be bypassed by pathfinding algorithms or rejected by wallet `max_fee_amount` caps. KagiDrop captures sustainable economics by combining **LSP Liquidity Provision** with **SaaS & Attestation Services**:
 
 1. **Non-Custodial LSP Routing + Attestation Fee (`1.0%–1.5%`)**:
-   - KagiDrop acts as the seller's **Liquidity Service Provider (LSP)**, opening private UDT channels with inbound liquidity and embedding **Route Hints** inside generated invoices (`Buyer -> KagiDrop LSP -> Seller`). Freelancers get instant ability to receive UDT without managing channel liquidity; KagiDrop earns `0.5%–1.0%` LSP routing fee (plus `0.5%` optional Zero-Retention attestation/CDN hosting fee where applicable) without ever holding user funds.
+   - KagiDrop acts as the seller's **Liquidity Service Provider (LSP)**, opening inbound UDT channels and issuing **Hosted LSP** invoices addressed directly to the LSP (`Buyer -> KagiDrop LSP -> Seller`, requiring `v0.11+` payers). Freelancers get instant ability to receive UDT without managing channel liquidity; KagiDrop earns `0.5%–1.0%` LSP routing fee (plus `0.5%` optional Zero-Retention attestation/CDN hosting fee where applicable) without ever holding user funds.
 2. **Pro / Studio Plan (`$19/month`, payable on Fiber or card)**:
    - Max file size **10 GB** (vs 500 MB free), fee reduced to **0.5%**, custom domain (`deliver.mystudio.com`), custom studio watermarks, 30-day R2 retention, and automated downloadable PDF tax/export receipts.
 3. **B2B API — "Atomic Paywall-as-a-Service" (`0.5%–1.0%`)**:
@@ -123,7 +123,7 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
 - **Retention & Recurring Revenue**: Digital export studios ship **3–8 milestone deliverables per month** (repeat HTLC flow fees), compounded by the **$19/month Pro Studio** subscription (10 GB cap, custom domains/watermarks, export receipts) and **B2B Atomic Paywall SDK** integrations that embed KagiDrop into partner storefronts.
 - **Illustrative LTV / CAC**: At an average active seller sending `$1,500/mo` across `6` months (`~$112` flow revenue at `1.25%`) or upgrading to Pro (`$19/mo` + flow fees = `~$225+`), LTV/CAC targets **> 7x–15x** (`> 4x` conservative floor) with minimal support overhead.
 - **Four-Layer Defensibility (Moat)**:
-  1. **Hosted LSP Inbound UDT Liquidity & Route Hints**: Unlike naive UI clones, reliable `< 1s` atomic settlement requires funded, balanced Fiber UDT channels (`Buyer -> LSP -> Seller`) and automated circular rebalancing.
+  1. **Hosted LSP Inbound UDT Liquidity & LSP-Addressed Routing**: Unlike naive UI clones, reliable `< 1s` atomic settlement requires funded, balanced Fiber UDT channels (`Buyer -> LSP -> Seller`), LSP-addressed Hosted LSP invoices (`v0.11+`), and automated circular rebalancing (especially since MPP is not yet supported on hosted invoices).
   2. **Viral Buyer-to-Seller Loop**: Every delivery link showcases zero-signup inspection + instant decryption to high-intent creative buyers and agencies.
   3. **SEA Cross-Border Compliance & Workflow Tooling**: Purpose-built non-custodial export framing (OJK/BI compliant) and V2 automated export/tax receipts tailored to Indonesian and SEA agencies.
   4. **Cross-Chain Reach (V2 Fiber CCH)**: Bridging Bitcoin Lightning payers directly into Fiber UDT seller settlement locks in two-sided liquidity network effects.
