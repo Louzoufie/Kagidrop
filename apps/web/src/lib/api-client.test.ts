@@ -281,7 +281,43 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
       err instanceof KagiDropApiError && err.status === 409 && err.code === "STATE_CONFLICT"
   );
 
+  await assert.rejects(
+    () =>
+      cancelAtomicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        sellerToken: "tok_abc",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ error: { code: "FIBER_RPC_ERROR", message: "Seller RPC timeout" } }),
+            { status: 502 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 502 &&
+      err.code === "FIBER_RPC_ERROR" &&
+      err.message.includes("Your #s delivery link and drop state are preserved")
+  );
+
   let reissueHeader = "";
+  const validManifest = {
+    version: "1.0",
+    drop_id: "kd_01JE0ABC1234567890XYZ123",
+    file_type: "png",
+    filename: "hero.png",
+    plaintext_size_bytes: 4,
+    plaintext_sha256: "a".repeat(64),
+    ciphertext_sha256: "b".repeat(64),
+    preview_sha256: "c".repeat(64),
+    payment_hash: "d".repeat(64),
+    hash_algorithm: "sha256",
+    udt_amount: "150000000",
+    expiry_unix: 1_800_086_400,
+    zip_entries_count: 0,
+    zip_entries: [],
+    worker_pubkey_ed25519: "e".repeat(64),
+    worker_signature: "f".repeat(128),
+  };
   const reissueRes = await reissueAtomicDrop({
     dropId: "kd_01JE0ABC1234567890XYZ123",
     sellerToken: "tok_abc",
@@ -291,24 +327,7 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
         JSON.stringify({
           hold_invoice: "fib1reissued",
           expires_at: 1_800_086_400,
-          manifest: {
-            version: "1.0",
-            drop_id: "kd_01JE0ABC1234567890XYZ123",
-            file_type: "png",
-            filename: "hero.png",
-            plaintext_size_bytes: 4,
-            plaintext_sha256: "a".repeat(64),
-            ciphertext_sha256: "b".repeat(64),
-            preview_sha256: "c".repeat(64),
-            payment_hash: "d".repeat(64),
-            hash_algorithm: "sha256",
-            udt_amount: "150000000",
-            expiry_unix: 1_800_086_400,
-            zip_entries_count: 0,
-            zip_entries: [],
-            worker_pubkey_ed25519: "e".repeat(64),
-            worker_signature: "f".repeat(128),
-          },
+          manifest: validManifest,
         }),
         { status: 200 }
       );
@@ -317,6 +336,27 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
   assert.equal(reissueHeader, "tok_abc");
   assert.equal(reissueRes.hold_invoice, "fib1reissued");
 
+  for (const [status, code] of [
+    [401, "UNAUTHORIZED"],
+    [403, "FORBIDDEN"],
+    [409, "REISSUE_UNAVAILABLE"],
+    [501, "NOT_IMPLEMENTED"],
+  ] as const) {
+    await assert.rejects(
+      () =>
+        reissueAtomicDrop({
+          dropId: "kd_01JE0ABC1234567890XYZ123",
+          sellerToken: "tok_abc",
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ error: { code, message: `Error ${status}` } }),
+              { status }
+            ),
+        }),
+      (err: unknown) => err instanceof KagiDropApiError && err.status === status && err.code === code
+    );
+  }
+
   await assert.rejects(
     () =>
       reissueAtomicDrop({
@@ -324,13 +364,33 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
         sellerToken: "tok_abc",
         fetchImpl: async () =>
           new Response(
-            JSON.stringify({ error: { code: "NOT_IMPLEMENTED", message: "Reissue disabled" } }),
-            { status: 501 }
+            JSON.stringify({ error: { code: "FIBER_RPC_ERROR", message: "Reissue RPC timeout" } }),
+            { status: 502 }
           ),
       }),
     (err: unknown) =>
-      err instanceof KagiDropApiError && err.status === 501 && err.code === "NOT_IMPLEMENTED"
+      err instanceof KagiDropApiError &&
+      err.status === 502 &&
+      err.code === "FIBER_RPC_ERROR" &&
+      err.message.includes("Your #s delivery link and drop state are preserved")
   );
+
+  for (const badPayload of [
+    { hold_invoice: "   ", expires_at: 1_800_086_400, manifest: validManifest },
+    { hold_invoice: "fib1ok", expires_at: 0, manifest: { ...validManifest, expiry_unix: 0 } },
+    { hold_invoice: "fib1ok", expires_at: 1_800_086_400, manifest: { ...validManifest, expiry_unix: 1_800_000_000 } },
+  ]) {
+    await assert.rejects(
+      () =>
+        reissueAtomicDrop({
+          dropId: "kd_01JE0ABC1234567890XYZ123",
+          sellerToken: "tok_abc",
+          fetchImpl: async () => new Response(JSON.stringify(badPayload), { status: 200 }),
+        }),
+      (err: unknown) =>
+        err instanceof KagiDropApiError && err.status === 502 && err.code === "INVALID_RESPONSE"
+    );
+  }
 });
 
 test("api-client validates cleanName override, JSON 413 messages, and malformed 201/[AQgw] salt responses", async () => {
@@ -412,13 +472,22 @@ test("api-client validates cleanName override, JSON 413 messages, and malformed 
     (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
   );
 
-  // Malformed /cancel & /reissue payloads throw INVALID_RESPONSE
+  // Malformed or non-Cancelled /cancel & /reissue payloads throw INVALID_RESPONSE
   await assert.rejects(
     () =>
       cancelAtomicDrop({
         dropId: "kd_01JE0ABC1234567890XYZ123",
         sellerToken: "tok_abc",
         fetchImpl: async () => new Response(JSON.stringify({ status: "Bogus" }), { status: 200 }),
+      }),
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
+  );
+  await assert.rejects(
+    () =>
+      cancelAtomicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        sellerToken: "tok_abc",
+        fetchImpl: async () => new Response(JSON.stringify({ status: "Pending" }), { status: 200 }),
       }),
     (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
   );
@@ -451,6 +520,91 @@ test("api-client validates cleanName override, JSON 413 messages, and malformed 
         fetchImpl: async () => new Response(JSON.stringify({ hold_invoice: "" }), { status: 200 }),
       }),
     (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
+  );
+
+  // /reissue rejects mismatched manifest.expiry_unix !== expires_at or incomplete manifest shape
+  await assert.rejects(
+    () =>
+      reissueAtomicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        sellerToken: "tok_abc",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              hold_invoice: "fib1reissued",
+              expires_at: 1_800_086_400,
+              manifest: {
+                version: "1.0",
+                drop_id: "kd_01JE0ABC1234567890XYZ123",
+                file_type: "png",
+                filename: "hero.png",
+                plaintext_size_bytes: 4,
+                plaintext_sha256: "a".repeat(64),
+                ciphertext_sha256: "b".repeat(64),
+                preview_sha256: "c".repeat(64),
+                payment_hash: "d".repeat(64),
+                hash_algorithm: "sha256",
+                udt_amount: "150000000",
+                expiry_unix: 1_800_000_000,
+                zip_entries_count: 0,
+                zip_entries: [],
+                worker_pubkey_ed25519: "e".repeat(64),
+                worker_signature: "f".repeat(128),
+              },
+            }),
+            { status: 200 }
+          ),
+      }),
+    (err: unknown) => err instanceof KagiDropApiError && err.code === "INVALID_RESPONSE"
+  );
+
+  // cancelAtomicDrop and reissueAtomicDrop propagate 401/403 and forward AbortSignal
+  for (const status of [401, 403]) {
+    await assert.rejects(
+      () =>
+        cancelAtomicDrop({
+          dropId: "kd_01JE0ABC1234567890XYZ123",
+          sellerToken: "tok_bad",
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ error: { code: status === 401 ? "UNAUTHORIZED" : "FORBIDDEN", message: "Denied" } }),
+              { status }
+            ),
+        }),
+      (err: unknown) => err instanceof KagiDropApiError && err.status === status
+    );
+  }
+
+  const cancelAbort = new AbortController();
+  cancelAbort.abort();
+  await assert.rejects(
+    () =>
+      cancelAtomicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        sellerToken: "tok_abc",
+        signal: cancelAbort.signal,
+        fetchImpl: async (_url, init) => {
+          assert.equal(init?.signal?.aborted, true);
+          throw new DOMException("Aborted", "AbortError");
+        },
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === "AbortError"
+  );
+
+  const reissueAbort = new AbortController();
+  reissueAbort.abort();
+  await assert.rejects(
+    () =>
+      reissueAtomicDrop({
+        dropId: "kd_01JE0ABC1234567890XYZ123",
+        sellerToken: "tok_abc",
+        signal: reissueAbort.signal,
+        fetchImpl: async (_url, init) => {
+          assert.equal(init?.signal?.aborted, true);
+          throw new DOMException("Aborted", "AbortError");
+        },
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === "AbortError"
   );
 });
 

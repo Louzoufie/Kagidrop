@@ -3,6 +3,11 @@
 
 mod create;
 mod demo_pay;
+mod lifecycle;
+mod recovery;
+
+pub use lifecycle::ReissueDropOutput;
+pub use recovery::{StartupRecoveryReport, run_startup_recovery};
 
 use std::collections::HashMap;
 use std::fmt;

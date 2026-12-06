@@ -13,7 +13,7 @@ use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::AppConfig;
 use crate::application::state_coordinator::{
     DropStateCoordinator, StateTransitionRequest, current_unix_secs, is_ttl_expired,
-    normalize_preimage_hex,
+    recover_preimage_from_buyer_payment,
 };
 use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
@@ -442,54 +442,13 @@ impl SettlementWatcher {
             return Ok(Zeroizing::new(hex::encode(*k)));
         }
 
-        let payment = tokio::time::timeout(
+        recover_preimage_from_buyer_payment(
+            &self.fiber_gateway,
+            &fresh.drop_id,
+            &fresh.payment_hash,
             SETTLE_SLA_DURATION,
-            self.fiber_gateway.buyer_get_payment(&fresh.payment_hash),
         )
         .await
-        .map_err(|_| {
-            DomainError::Internal(format!(
-                "Paid invoice recovery timed out querying buyer get_payment for {}",
-                fresh.drop_id
-            ))
-        })?
-        .map_err(|err| {
-            DomainError::Internal(format!(
-                "Paid invoice recovery failed to query buyer get_payment for {}: {}",
-                fresh.drop_id,
-                redact_sensitive_text(&err.to_string())
-            ))
-        })?;
-
-        let raw_hex = payment.payment_preimage_hex.as_deref().ok_or_else(|| {
-            DomainError::Internal(format!(
-                "Paid invoice recovery missing preimage in both PreimageVault and buyer get_payment for {}",
-                fresh.drop_id
-            ))
-        })?;
-        let trimmed = raw_hex
-            .trim()
-            .strip_prefix("0x")
-            .or_else(|| raw_hex.trim().strip_prefix("0X"))
-            .unwrap_or_else(|| raw_hex.trim());
-        let normalized = normalize_preimage_hex(trimmed)?;
-        let decoded = hex::decode(&normalized).map_err(|err| {
-            DomainError::Internal(format!(
-                "Paid invoice recovery received non-hex preimage for {}: {err}",
-                fresh.drop_id
-            ))
-        })?;
-        if sha256_hex(&decoded) != fresh.payment_hash {
-            tracing::error!(
-                drop_id = %fresh.drop_id,
-                "Recovered buyer get_payment preimage SHA-256 digest does not match payment_hash"
-            );
-            return Err(DomainError::Internal(format!(
-                "Paid invoice recovery preimage SHA-256 mismatch for {}",
-                fresh.drop_id
-            )));
-        }
-        Ok(Zeroizing::new(normalized))
     }
 
     async fn cancel_ttl_expired_received(

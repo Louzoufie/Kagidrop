@@ -282,7 +282,7 @@ export class KagiDropApiError extends Error {
 
 interface ParseErrorContext {
   maxUploadBytes?: number;
-  surface?: "seller" | "buyer";
+  surface?: "seller" | "buyer" | "seller-confirmation";
 }
 
 async function parseErrorResponse(
@@ -338,7 +338,9 @@ async function parseErrorResponse(
     const preserveHint =
       ctx.surface === "buyer"
         ? "Your #s decryption link is preserved — retry shortly."
-        : "Your selected file and price are preserved — retry shortly.";
+        : ctx.surface === "seller-confirmation"
+          ? "Your #s delivery link and drop state are preserved — retry shortly."
+          : "Your selected file and price are preserved — retry shortly.";
     message = `${detail}. ${preserveHint}`;
   }
 
@@ -400,11 +402,15 @@ function validateCancelDropResponse(raw: unknown): CancelDropResponseDto {
   if (!raw || typeof raw !== "object") {
     throw new KagiDropApiError(502, "INVALID_RESPONSE", "Unexpected server response cancelling drop.");
   }
-  const obj = raw as Partial<CancelDropResponseDto>;
-  if (typeof obj.status !== "string" || !VALID_DROP_STATUSES.has(obj.status)) {
-    throw new KagiDropApiError(502, "INVALID_RESPONSE", "Cancellation response returned an invalid status.");
+  const obj = raw as { status?: unknown };
+  if (obj.status !== "Cancelled") {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Cancellation response did not confirm Cancelled status."
+    );
   }
-  return { status: obj.status };
+  return { status: "Cancelled" };
 }
 
 function validateReissueDropResponse(raw: unknown): ReissueDropResponseDto {
@@ -416,12 +422,18 @@ function validateReissueDropResponse(raw: unknown): ReissueDropResponseDto {
     typeof obj.hold_invoice !== "string" ||
     obj.hold_invoice.trim().length === 0 ||
     typeof obj.expires_at !== "number" ||
-    !Number.isFinite(obj.expires_at) ||
-    !isValidManifestSummary(obj.manifest)
+    !Number.isSafeInteger(obj.expires_at) ||
+    obj.expires_at <= 0 ||
+    !isValidPublicManifestShape(obj.manifest) ||
+    obj.manifest.expiry_unix !== obj.expires_at
   ) {
     throw new KagiDropApiError(502, "INVALID_RESPONSE", "Invoice reissue response was incomplete.");
   }
-  return obj as ReissueDropResponseDto;
+  return {
+    hold_invoice: obj.hold_invoice,
+    expires_at: obj.expires_at,
+    manifest: obj.manifest,
+  };
 }
 
 function validateDemoPayResponse(raw: unknown): DemoPayResponseDto {
@@ -588,13 +600,15 @@ export async function fetchPublicDrop({
 export async function cancelAtomicDrop({
   dropId,
   sellerToken,
+  signal,
   fetchImpl = fetch,
 }: {
   dropId: string;
   sellerToken: string;
+  signal?: AbortSignal;
   fetchImpl?: FetchLike;
 }): Promise<CancelDropResponseDto> {
-  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS);
+  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS, signal);
   try {
     const res = await fetchImpl(
       `/api/drops/${encodeURIComponent(dropId)}/cancel`,
@@ -610,7 +624,7 @@ export async function cancelAtomicDrop({
       }
     );
     if (!res.ok) {
-      throw await parseErrorResponse(res);
+      throw await parseErrorResponse(res, { surface: "seller-confirmation" });
     }
     return validateCancelDropResponse(
       await parseJsonPayload(res, "Unexpected server response cancelling drop.")
@@ -626,13 +640,15 @@ export async function cancelAtomicDrop({
 export async function reissueAtomicDrop({
   dropId,
   sellerToken,
+  signal,
   fetchImpl = fetch,
 }: {
   dropId: string;
   sellerToken: string;
+  signal?: AbortSignal;
   fetchImpl?: FetchLike;
 }): Promise<ReissueDropResponseDto> {
-  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS);
+  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS, signal);
   try {
     const res = await fetchImpl(
       `/api/drops/${encodeURIComponent(dropId)}/reissue`,
@@ -648,7 +664,7 @@ export async function reissueAtomicDrop({
       }
     );
     if (!res.ok) {
-      throw await parseErrorResponse(res);
+      throw await parseErrorResponse(res, { surface: "seller-confirmation" });
     }
     return validateReissueDropResponse(
       await parseJsonPayload(res, "Unexpected server response reissuing invoice.")

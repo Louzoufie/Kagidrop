@@ -23,7 +23,8 @@ use super::AppState;
 use super::error::ApiError;
 use super::rate_limit::extract_client_ip;
 
-pub(super) const MAX_DEMO_PAY_BODY_BYTES: usize = 4 * 1024;
+pub(super) const MAX_ACTION_BODY_BYTES: usize = 4 * 1024;
+const MAX_SELLER_TOKEN_HEADER_BYTES: usize = 256;
 const MAX_PRICE_FIELD_BYTES: usize = 64;
 const MULTIPART_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const OVERALL_MULTIPART_TIMEOUT: Duration = Duration::from_secs(60);
@@ -43,6 +44,18 @@ struct CreateDropResponseDto<'a> {
 #[derive(Serialize)]
 struct DemoPayResponseDto {
     status: &'static str,
+}
+
+#[derive(Serialize)]
+struct CancelDropResponseDto {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct ReissueDropResponseDto {
+    hold_invoice: String,
+    expires_at: i64,
+    manifest: AttestationManifest,
 }
 
 pub(super) async fn post_drop(
@@ -156,24 +169,7 @@ pub(super) async fn post_demo_pay(
     let client_ip = extract_client_ip(&headers, connect_info.map(|ext| ext.0.0));
     state.demo_pay_rate_limiter.check(client_ip).await?;
 
-    let body = to_bytes(body, MAX_DEMO_PAY_BODY_BYTES).await.map_err(|_| {
-        ApiError::from(DomainError::PayloadTooLarge(
-            "demo-pay request body exceeds 4 KiB ceiling".to_string(),
-        ))
-    })?;
-
-    if !body.iter().all(u8::is_ascii_whitespace) {
-        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|err| {
-            ApiError::from(DomainError::InvalidInput(format!(
-                "invalid JSON body for demo-pay: {err}"
-            )))
-        })?;
-        if !parsed.is_object() {
-            return Err(ApiError::from(DomainError::InvalidInput(
-                "demo-pay request body must be a JSON object".to_string(),
-            )));
-        }
-    }
+    parse_empty_json_object_body(body, "demo-pay").await?;
 
     drop_service.demo_pay(&id).await?;
 
@@ -190,6 +186,137 @@ pub(super) async fn post_demo_pay(
         Json(DemoPayResponseDto { status: "Inflight" }),
     )
         .into_response())
+}
+
+pub(super) async fn post_cancel_drop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let Some(drop_service) = state.drop_service.as_ref() else {
+        return Err(ApiError::from(DomainError::ServiceUnavailable {
+            message: "Drop lifecycle service is not configured".to_string(),
+            retry_after_secs: Some(5),
+        }));
+    };
+
+    let seller_token = extract_seller_token(&headers)?;
+    parse_empty_json_object_body(body, "cancel").await?;
+
+    drop_service
+        .cancel_drop(&id, seller_token.as_str())
+        .await?;
+
+    let resp_headers = [
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        Json(CancelDropResponseDto {
+            status: "Cancelled",
+        }),
+    )
+        .into_response())
+}
+
+pub(super) async fn post_reissue_drop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let Some(drop_service) = state.drop_service.as_ref() else {
+        return Err(ApiError::from(DomainError::ServiceUnavailable {
+            message: "Drop lifecycle service is not configured".to_string(),
+            retry_after_secs: Some(5),
+        }));
+    };
+
+    let seller_token = extract_seller_token(&headers)?;
+    parse_empty_json_object_body(body, "reissue").await?;
+
+    let reissued = drop_service
+        .reissue_drop(&id, seller_token.as_str())
+        .await?;
+
+    let resp_headers = [
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        Json(ReissueDropResponseDto {
+            hold_invoice: reissued.hold_invoice,
+            expires_at: reissued.expires_at,
+            manifest: reissued.manifest,
+        }),
+    )
+        .into_response())
+}
+
+fn extract_seller_token(headers: &HeaderMap) -> Result<Zeroizing<String>, ApiError> {
+    let mut values = headers.get_all("x-seller-token").iter();
+    let Some(first) = values.next() else {
+        return Err(ApiError::from(DomainError::Unauthorized(
+            "missing X-Seller-Token header".to_string(),
+        )));
+    };
+    if values.next().is_some() {
+        return Err(ApiError::from(DomainError::Unauthorized(
+            "duplicate X-Seller-Token header".to_string(),
+        )));
+    }
+    let raw = first.to_str().map_err(|_| {
+        ApiError::from(DomainError::Unauthorized(
+            "malformed X-Seller-Token header".to_string(),
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SELLER_TOKEN_HEADER_BYTES
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ApiError::from(DomainError::Unauthorized(
+            "missing or malformed X-Seller-Token header".to_string(),
+        )));
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+async fn parse_empty_json_object_body(
+    body: Body,
+    endpoint_label: &str,
+) -> Result<(), ApiError> {
+    let body = to_bytes(body, MAX_ACTION_BODY_BYTES).await.map_err(|_| {
+        ApiError::from(DomainError::PayloadTooLarge(format!(
+            "{endpoint_label} request body exceeds 4 KiB ceiling"
+        )))
+    })?;
+
+    if !body.iter().all(u8::is_ascii_whitespace) {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|err| {
+            ApiError::from(DomainError::InvalidInput(format!(
+                "invalid JSON body for {endpoint_label}: {err}"
+            )))
+        })?;
+        if !parsed.is_object() {
+            return Err(ApiError::from(DomainError::InvalidInput(format!(
+                "{endpoint_label} request body must be a JSON object"
+            ))));
+        }
+    }
+
+    Ok(())
 }
 
 async fn parse_drop_multipart_fields(

@@ -242,7 +242,7 @@ impl DropService {
         Ok(())
     }
 
-    async fn remove_inflight_for_drop(&self, drop_id: &DropId) {
+    pub(super) async fn remove_inflight_for_drop(&self, drop_id: &DropId) {
         self.demo_pay_inflight
             .lock()
             .await

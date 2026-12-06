@@ -1631,6 +1631,38 @@ async fn live_binary_smoke_serves_public_drop_metadata_and_sse_404() {
             .unwrap(),
     );
     let pubkey_hex = hex::encode(signing.verifying_key().to_bytes());
+
+    // Local mock fnn-seller JSON-RPC server so POST /api/drops creates a live Pending drop in RAM + SQLite.
+    let mock_seller_app = axum::Router::new().route(
+        "/",
+        axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
+            let id = req.get("id").cloned().unwrap_or(json!(1));
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            let result = match method {
+                "new_invoice" => json!({
+                    "invoice_address": "fib1story31livependingholdinvoice",
+                    "invoice": { "currency": "Fibt" }
+                }),
+                "get_invoice" => json!({ "status": "Open" }),
+                "cancel_invoice" => json!({}),
+                _ => json!({}),
+            };
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        }),
+    );
+    let mock_seller_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_seller_addr = mock_seller_listener.local_addr().unwrap();
+    let mock_seller_handle = tokio::spawn(async move {
+        axum::serve(mock_seller_listener, mock_seller_app)
+            .await
+            .unwrap();
+    });
+    let mock_seller_url = format!("http://{mock_seller_addr}");
+
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -1638,15 +1670,6 @@ async fn live_binary_smoke_serves_public_drop_metadata_and_sse_404() {
     let db_path = temp.path().join("bin.db");
     let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
     let blobs_dir = temp.path().join("blobs");
-
-    // Seed an active Pending drop before spawning the live binary so 200 OK metadata + SSE snapshot are verified end-to-end.
-    let now = current_unix_secs();
-    let (seeded_rec, _) = make_pending_drop_record(now, now + 3600);
-    {
-        let seed_repo = SqliteDropRepository::connect(&db_url).await.unwrap();
-        seed_repo.insert_drop(&seeded_rec).await.unwrap();
-        seed_repo.pool().close().await;
-    }
 
     let bin_path = env!("CARGO_BIN_EXE_kagidrop-api");
     let child = Command::new(bin_path)
@@ -1658,6 +1681,9 @@ async fn live_binary_smoke_serves_public_drop_metadata_and_sse_404() {
         .env("LOCAL_STORAGE_DIR", blobs_dir.to_string_lossy().as_ref())
         .env("DATABASE_URL", &db_url)
         .env("BIND_ADDR", &bind_addr)
+        .env("FNN_BUYER_RPC_URL", &mock_seller_url)
+        .env("FNN_LSP_RPC_URL", &mock_seller_url)
+        .env("FNN_SELLER_RPC_URL", &mock_seller_url)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1695,25 +1721,52 @@ async fn live_binary_smoke_serves_public_drop_metadata_and_sse_404() {
         .unwrap();
     assert_eq!(events_404.status(), StatusCode::NOT_FOUND);
 
+    // Create a live Pending drop via POST /api/drops so volatile K resides in PreimageVault.
+    let png = make_sample_png_bytes();
+    let boundary = "----KagiDropStory31LiveSmoke";
+    let mut multipart_body = Vec::new();
+    multipart_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"net_udt_base\"\r\n\r\n10000000\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart_body.extend_from_slice(&png);
+    multipart_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let create_resp = client
+        .post(format!("{base_url}/api/drops"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created_json: Value = create_resp.json().await.unwrap();
+    let created_drop_id = created_json["drop_id"].as_str().unwrap().to_string();
+
     let meta_200 = client
-        .get(format!(
-            "{base_url}/api/drops/{}",
-            seeded_rec.drop_id.as_str()
-        ))
+        .get(format!("{base_url}/api/drops/{created_drop_id}"))
         .send()
         .await
         .unwrap();
     assert_eq!(meta_200.status(), StatusCode::OK);
     assert_eq!(meta_200.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
     let meta_json: Value = meta_200.json().await.unwrap();
-    assert_eq!(meta_json["drop_id"], seeded_rec.drop_id.as_str());
+    assert_eq!(meta_json["drop_id"], created_drop_id);
     assert_eq!(meta_json["status"], "Pending");
 
     let mut events_200 = client
-        .get(format!(
-            "{base_url}/api/drops/{}/events",
-            seeded_rec.drop_id.as_str()
-        ))
+        .get(format!("{base_url}/api/drops/{created_drop_id}/events"))
         .send()
         .await
         .unwrap();
@@ -1731,6 +1784,8 @@ async fn live_binary_smoke_serves_public_drop_metadata_and_sse_404() {
         serde_json::from_str::<Value>(&init_frame.data).unwrap(),
         json!({"status": "Pending", "preimage_hex": null})
     );
+
+    mock_seller_handle.abort();
 }
 
 #[tokio::test]

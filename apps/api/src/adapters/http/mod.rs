@@ -220,13 +220,19 @@ fn build_router_with_state(state: AppState) -> Router {
 
     let post_drop_route = post(drops::post_drop).layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES));
     let demo_pay_route =
-        post(drops::post_demo_pay).layer(DefaultBodyLimit::max(drops::MAX_DEMO_PAY_BODY_BYTES));
+        post(drops::post_demo_pay).layer(DefaultBodyLimit::max(drops::MAX_ACTION_BODY_BYTES));
+    let cancel_route =
+        post(drops::post_cancel_drop).layer(DefaultBodyLimit::max(drops::MAX_ACTION_BODY_BYTES));
+    let reissue_route =
+        post(drops::post_reissue_drop).layer(DefaultBodyLimit::max(drops::MAX_ACTION_BODY_BYTES));
 
     Router::new()
         .route("/api/config", get(get_config))
         .route("/api/drops", post_drop_route)
         .route("/api/drops/{id}", get(drops::get_drop_metadata))
         .route("/api/drops/{id}/demo-pay", demo_pay_route)
+        .route("/api/drops/{id}/cancel", cancel_route)
+        .route("/api/drops/{id}/reissue", reissue_route)
         .route("/api/drops/{id}/events", get(events::get_drop_events))
         .route("/api/drops/{id}/preview", get(blobs::get_drop_preview))
         .route("/api/drops/{id}/ciphertext", get(blobs::get_drop_ciphertext))

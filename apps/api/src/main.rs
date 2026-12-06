@@ -14,8 +14,8 @@ use kagidrop_api::adapters::{
     sqlite::SqliteDropRepository,
 };
 use kagidrop_api::application::config::AppConfig;
-use kagidrop_api::application::drop_service::DropService;
-use kagidrop_api::application::state_coordinator::DropStateCoordinator;
+use kagidrop_api::application::drop_service::{DropService, run_startup_recovery};
+use kagidrop_api::application::state_coordinator::{DropStateCoordinator, current_unix_secs};
 use kagidrop_api::domain::models::StorageBackend;
 use kagidrop_api::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 use kagidrop_api::workers::{settlement_watcher::SettlementWatcher, ttl_sweeper::TtlSweeper};
@@ -95,6 +95,34 @@ async fn main() -> ExitCode {
         )
         .with_rebalance_lock(rebalance_lock),
     );
+
+    match run_startup_recovery(
+        &config,
+        &drop_repo,
+        &fiber_gateway,
+        &preimage_vault,
+        &state_coordinator,
+        current_unix_secs(),
+    )
+    .await
+    {
+        Ok(report) => {
+            tracing::info!(
+                active_checked = report.active_checked,
+                settled_recovered = report.settled_recovered,
+                expired_orphans = report.expired_orphans,
+                cancel_attempted = report.cancel_attempted,
+                cancel_errors = report.cancel_errors,
+                "startup orphan recovery completed before HTTP bind"
+            );
+        }
+        Err(err) => {
+            let safe_err = redact_sensitive_text(&err.to_string());
+            tracing::error!(error = %safe_err, "startup orphan recovery failed; aborting before bind");
+            eprintln!("kagidrop-api startup aborted: {safe_err}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let watcher_handle = SettlementWatcher::new(

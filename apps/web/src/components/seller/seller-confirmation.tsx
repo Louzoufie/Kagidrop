@@ -19,12 +19,22 @@ import {
 } from "@/components/ui/primitives";
 import {
   cancelAtomicDrop,
+  fetchPublicDrop,
   KagiDropApiError,
   reissueAtomicDrop,
   type DropStatus,
 } from "@/lib/api-client";
 import { formatExpiryCountdown } from "@/lib/expiry";
 import { formatUdtTwoDecimals } from "@/lib/pricing";
+import {
+  applyPublicDropToSellerSession,
+  applyReissueToSellerSession,
+  canSellerCancelDrop,
+  canSellerReissueDrop,
+  isAbortError,
+  mapCancelDropError,
+  mapReissueDropError,
+} from "@/lib/seller-confirmation";
 import {
   buildDeliveryLink,
   isValidDropStatus,
@@ -78,7 +88,12 @@ export function SellerConfirmation({
   const [actionError, setActionError] = useState<string | null>(null);
   const [sseDisconnected, setSseDisconnected] = useState(false);
   const [notFoundNotice, setNotFoundNotice] = useState(false);
-  const [dropCanReissue, setDropCanReissue] = useState(canReissueEnabled);
+  const [perDropCanReissue, setPerDropCanReissue] = useState<boolean | null>(
+    null
+  );
+  const [expiredSyncing, setExpiredSyncing] = useState(
+    record.status === "Expired"
+  );
   const [lastHeldDropId, setLastHeldDropId] = useState<string | null>(
     record.status === "Held" || record.status === "Settled"
       ? record.drop_id
@@ -88,10 +103,22 @@ export function SellerConfirmation({
   const mountedRef = useRef(true);
   const latestRecordRef = useRef(record);
   latestRecordRef.current = record;
+  const actionAbortRef = useRef<AbortController | null>(null);
+
+  const dropCanReissue =
+    perDropCanReissue !== null ? perDropCanReissue : canReissueEnabled;
 
   useEffect(() => {
-    setDropCanReissue(canReissueEnabled);
-  }, [record.drop_id, canReissueEnabled]);
+    setPerDropCanReissue(null);
+    setActionBusy(false);
+  }, [record.drop_id]);
+
+  useEffect(() => {
+    return () => {
+      actionAbortRef.current?.abort();
+      actionAbortRef.current = null;
+    };
+  }, [record.drop_id]);
 
   useEffect(() => {
     setNotFoundNotice(false);
@@ -122,22 +149,107 @@ export function SellerConfirmation({
     }
   }, []);
 
-  const shouldStream = record.status === "Pending" || record.status === "Held";
+  const shouldStream =
+    !notFoundNotice &&
+    (record.status === "Pending" || record.status === "Held");
 
   useEffect(() => {
     if (!shouldStream) {
       setSseDisconnected(false);
       return;
     }
-    setNowSec(Math.floor(Date.now() / 1000));
-    const timer = window.setInterval(() => {
+    const currentSec = Math.floor(Date.now() / 1000);
+    setNowSec(currentSec);
+    if (
+      !Number.isFinite(record.expires_at) ||
+      currentSec >= record.expires_at
+    ) {
+      return;
+    }
+    const remainingMs = (record.expires_at - currentSec) * 1000;
+    const delayMs =
+      remainingMs <= 30_000 ? Math.max(250, remainingMs + 250) : 30_000;
+    const timer = window.setTimeout(() => {
       setNowSec(Math.floor(Date.now() / 1000));
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [shouldStream]);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [shouldStream, record.expires_at, nowSec]);
+
+  // Reconcile per-drop `can_reissue` and server state when `Expired` (initial mount or SSE transition),
+  // because SSE terminal frames omit `can_reissue` and volatile RAM `K` may have been cleared on restart.
+  useEffect(() => {
+    if (record.status !== "Expired") {
+      setPerDropCanReissue(null);
+      setExpiredSyncing(false);
+      return;
+    }
+
+    setExpiredSyncing(true);
+    const controller = new AbortController();
+    const targetDropId = record.drop_id;
+
+    async function syncExpiredMetadata() {
+      try {
+        const dto = await fetchPublicDrop({
+          dropId: targetDropId,
+          signal: controller.signal,
+          surface: "seller",
+        });
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          latestRecordRef.current.drop_id !== targetDropId
+        ) {
+          return;
+        }
+        setPerDropCanReissue(dto.can_reissue);
+        const current = latestRecordRef.current;
+        if (
+          dto.status !== current.status ||
+          dto.hold_invoice !== current.hold_invoice ||
+          dto.expires_at !== current.expires_at
+        ) {
+          const updated = applyPublicDropToSellerSession(current, dto);
+          saveSellerDropSession(updated);
+          onRecordUpdated(updated);
+          if (dto.status !== current.status) {
+            announce(`Atomic Drop status updated to ${dto.status}`);
+          }
+        }
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          latestRecordRef.current.drop_id !== targetDropId
+        ) {
+          return;
+        }
+        if (err instanceof KagiDropApiError && err.status === 404) {
+          setPerDropCanReissue(false);
+          setNotFoundNotice(true);
+          setActionError(null);
+        }
+      } finally {
+        if (
+          mountedRef.current &&
+          !controller.signal.aborted &&
+          latestRecordRef.current.drop_id === targetDropId
+        ) {
+          setExpiredSyncing(false);
+        }
+      }
+    }
+
+    void syncExpiredMetadata();
+
+    return () => {
+      controller.abort();
+    };
+  }, [record.drop_id, record.status, onRecordUpdated, announce]);
 
   // Resilient SSE subscription wired via shared `lib/sse.ts` (`GET /api/drops/:id/events`).
-  // Does not tear down on Pending -> Held transitions and keeps bounded exponential backoff.
+  // Does not tear down on Pending -> Held transitions and re-arms automatically on Expired -> Pending reissue.
   useEffect(() => {
     if (!shouldStream) {
       setSseDisconnected(false);
@@ -150,16 +262,18 @@ export function SellerConfirmation({
       requireSettledPreimage: false,
       onStatus: ({ status: nextStatus, drop }) => {
         if (drop && typeof drop.can_reissue === "boolean") {
-          setDropCanReissue(drop.can_reissue);
+          setPerDropCanReissue(drop.can_reissue);
         }
         const current = latestRecordRef.current;
         if (nextStatus !== current.status) {
           setActionError(null);
           clearCopyError();
-          const updated: SellerDropSessionRecord = {
-            ...current,
-            status: nextStatus,
-          };
+          const updated = drop
+            ? applyPublicDropToSellerSession(current, drop)
+            : {
+                ...current,
+                status: nextStatus,
+              };
           saveSellerDropSession(updated);
           onRecordUpdated(updated);
           announce(`Atomic Drop status updated to ${nextStatus}`);
@@ -172,6 +286,7 @@ export function SellerConfirmation({
         setSseDisconnected(false);
         setActionError(null);
         clearCopyError();
+        setPerDropCanReissue(false);
         setNotFoundNotice(true);
       },
     });
@@ -188,16 +303,33 @@ export function SellerConfirmation({
   );
 
   const hasSellerToken = record.seller_token.trim().length > 0;
-  const canCancel =
-    record.status === "Pending" &&
-    hasSellerToken &&
-    !actionBusy &&
-    !notFoundNotice;
+  const canCancel = canSellerCancelDrop({
+    status: record.status,
+    sellerToken: record.seller_token,
+    actionBusy,
+    notFoundNotice,
+  });
+  const canReissue = canSellerReissueDrop({
+    status: record.status,
+    sellerToken: record.seller_token,
+    canReissue: dropCanReissue,
+    actionBusy: actionBusy || expiredSyncing,
+    notFoundNotice,
+  });
+  const showReissueAction =
+    record.status === "Expired" && dropCanReissue && hasSellerToken;
   const netUdtFormatted = formatUdtTwoDecimals(BigInt(record.net_udt_base));
   const isTerminalClosed =
     notFoundNotice ||
     record.status === "Cancelled" ||
     record.status === "Expired";
+  const cancelNoticeText = notFoundNotice
+    ? null
+    : record.status === "Held"
+      ? "Cancel is locked while Buyer TLC settlement is in flight"
+      : record.status === "Pending" && !hasSellerToken
+        ? "Cancel requires the original Seller browser session"
+        : null;
 
   async function handleCopyDeliveryLink() {
     if (isTerminalClosed) {
@@ -225,14 +357,23 @@ export function SellerConfirmation({
   async function handleCancelDrop() {
     if (!canCancel) return;
     const targetDropId = record.drop_id;
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
+
     setActionBusy(true);
     setActionError(null);
     try {
       const res = await cancelAtomicDrop({
         dropId: targetDropId,
         sellerToken: record.seller_token,
+        signal: controller.signal,
       });
-      if (!mountedRef.current || latestRecordRef.current.drop_id !== targetDropId) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        latestRecordRef.current.drop_id !== targetDropId
+      ) {
         return;
       }
       const nextStatus = isValidDropStatus(res.status) ? res.status : "Cancelled";
@@ -244,62 +385,176 @@ export function SellerConfirmation({
       onRecordUpdated(updated);
       announce("Atomic Drop cancelled");
     } catch (err) {
-      if (!mountedRef.current || latestRecordRef.current.drop_id !== targetDropId) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        latestRecordRef.current.drop_id !== targetDropId
+      ) {
         return;
       }
-      if (err instanceof KagiDropApiError) {
-        if (err.status === 409) {
-          setActionError(
-            "Drop state changed before cancel could run. Check the live status rail."
-          );
-        } else {
-          setActionError(err.message);
-        }
-      } else {
-        setActionError("Unable to cancel Atomic Drop right now");
+
+      const outcome = mapCancelDropError(err);
+      if (outcome.notFound) {
+        setPerDropCanReissue(false);
+        setNotFoundNotice(true);
+        setActionError(null);
+        return;
       }
+
+      if (outcome.shouldReconcile) {
+        try {
+          const dto = await fetchPublicDrop({
+            dropId: targetDropId,
+            signal: controller.signal,
+            surface: "seller",
+          });
+          if (
+            !mountedRef.current ||
+            controller.signal.aborted ||
+            latestRecordRef.current.drop_id !== targetDropId
+          ) {
+            return;
+          }
+          setPerDropCanReissue(dto.can_reissue);
+          const updated = applyPublicDropToSellerSession(
+            latestRecordRef.current,
+            dto
+          );
+          saveSellerDropSession(updated);
+          onRecordUpdated(updated);
+          if (dto.status !== "Pending") {
+            setActionError(null);
+            announce(`Atomic Drop status updated to ${dto.status}`);
+            return;
+          }
+        } catch (syncErr) {
+          if (
+            !mountedRef.current ||
+            controller.signal.aborted ||
+            isAbortError(syncErr) ||
+            latestRecordRef.current.drop_id !== targetDropId
+          ) {
+            return;
+          }
+          if (syncErr instanceof KagiDropApiError && syncErr.status === 404) {
+            setPerDropCanReissue(false);
+            setNotFoundNotice(true);
+            setActionError(null);
+            return;
+          }
+        }
+      }
+
+      setActionError(outcome.message);
     } finally {
-      if (mountedRef.current) {
-        setActionBusy(false);
+      if (actionAbortRef.current === controller) {
+        actionAbortRef.current = null;
+        if (mountedRef.current) {
+          setActionBusy(false);
+        }
       }
     }
   }
 
   async function handleReissueInvoice() {
-    if (!hasSellerToken || actionBusy) return;
+    if (!canReissue) return;
     const targetDropId = record.drop_id;
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
+
     setActionBusy(true);
     setActionError(null);
     try {
       const res = await reissueAtomicDrop({
         dropId: targetDropId,
         sellerToken: record.seller_token,
+        signal: controller.signal,
       });
-      if (!mountedRef.current || latestRecordRef.current.drop_id !== targetDropId) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        latestRecordRef.current.drop_id !== targetDropId
+      ) {
         return;
       }
-      const updated: SellerDropSessionRecord = {
-        ...latestRecordRef.current,
-        hold_invoice: res.hold_invoice,
-        expires_at: res.expires_at,
-        manifest: res.manifest,
-        status: "Pending",
-      };
+      setPerDropCanReissue(null);
+      const updated = applyReissueToSellerSession(latestRecordRef.current, res);
       saveSellerDropSession(updated);
       onRecordUpdated(updated);
       announce("Hold Invoice regenerated");
     } catch (err) {
-      if (!mountedRef.current || latestRecordRef.current.drop_id !== targetDropId) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        latestRecordRef.current.drop_id !== targetDropId
+      ) {
         return;
       }
-      if (err instanceof KagiDropApiError) {
-        setActionError(err.message);
-      } else {
-        setActionError("Unable to regenerate Hold Invoice right now");
+
+      const outcome = mapReissueDropError(err);
+      if (outcome.disableReissue) {
+        setPerDropCanReissue(false);
       }
+      if (outcome.notFound) {
+        setNotFoundNotice(true);
+        setActionError(null);
+        return;
+      }
+
+      if (outcome.shouldReconcile) {
+        try {
+          const dto = await fetchPublicDrop({
+            dropId: targetDropId,
+            signal: controller.signal,
+            surface: "seller",
+          });
+          if (
+            !mountedRef.current ||
+            controller.signal.aborted ||
+            latestRecordRef.current.drop_id !== targetDropId
+          ) {
+            return;
+          }
+          setPerDropCanReissue(dto.can_reissue);
+          const updated = applyPublicDropToSellerSession(
+            latestRecordRef.current,
+            dto
+          );
+          saveSellerDropSession(updated);
+          onRecordUpdated(updated);
+          if (dto.status !== "Expired") {
+            setActionError(null);
+            announce(`Atomic Drop status updated to ${dto.status}`);
+            return;
+          }
+        } catch (syncErr) {
+          if (
+            !mountedRef.current ||
+            controller.signal.aborted ||
+            isAbortError(syncErr) ||
+            latestRecordRef.current.drop_id !== targetDropId
+          ) {
+            return;
+          }
+          if (syncErr instanceof KagiDropApiError && syncErr.status === 404) {
+            setPerDropCanReissue(false);
+            setNotFoundNotice(true);
+            setActionError(null);
+            return;
+          }
+        }
+      }
+
+      setActionError(outcome.message);
     } finally {
-      if (mountedRef.current) {
-        setActionBusy(false);
+      if (actionAbortRef.current === controller) {
+        actionAbortRef.current = null;
+        if (mountedRef.current) {
+          setActionBusy(false);
+        }
       }
     }
   }
@@ -334,7 +589,7 @@ export function SellerConfirmation({
           <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
             {getHeaderTitle(record.status)}
           </h2>
-          <p className="break-words font-mono text-[13px] text-text-secondary">
+          <p className="wrap-anywhere font-mono text-[13px] text-text-secondary">
             {record.drop_id} · {record.manifest.filename} · {netUdtFormatted} UDT net
           </p>
         </div>
@@ -406,6 +661,7 @@ export function SellerConfirmation({
           <DestructiveOutlineButton
             data-testid="cancel-drop-btn"
             disabled={!canCancel}
+            aria-describedby={cancelNoticeText ? "seller-cancel-notice" : undefined}
             onClick={handleCancelDrop}
             className="w-full sm:w-auto"
           >
@@ -414,13 +670,14 @@ export function SellerConfirmation({
           </DestructiveOutlineButton>
         </div>
 
-        {!hasSellerToken ? (
-          <p className="text-[12px] text-text-muted">
-            Cancel requires the original Seller browser session
-          </p>
-        ) : record.status === "Held" ? (
-          <p className="text-[12px] text-text-muted">
-            Cancel is locked while Buyer TLC settlement is in flight
+        {cancelNoticeText ? (
+          <p
+            id="seller-cancel-notice"
+            role="status"
+            data-testid="seller-cancel-notice"
+            className="text-[12px] text-text-muted"
+          >
+            {cancelNoticeText}
           </p>
         ) : null}
 
@@ -434,16 +691,17 @@ export function SellerConfirmation({
                 Hold Invoice expired
               </p>
               <p className="text-[12px] text-text-secondary">
-                {dropCanReissue && hasSellerToken
+                {showReissueAction
                   ? "Generate a fresh 24-hour Hold Invoice for this encrypted package"
                   : "Re-upload your deliverable to generate a fresh Atomic Drop"}
               </p>
             </div>
-            {dropCanReissue && hasSellerToken ? (
+            {showReissueAction ? (
               <SecondaryButton
                 data-testid="reissue-invoice-btn"
-                disabled={actionBusy}
+                disabled={!canReissue}
                 onClick={handleReissueInvoice}
+                className="w-full shrink-0 sm:w-auto"
               >
                 <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
                 <span>Regenerate Hold Invoice</span>
@@ -453,6 +711,7 @@ export function SellerConfirmation({
                 data-testid="recreate-drop-btn"
                 disabled={actionBusy}
                 onClick={onRecreateDrop}
+                className="w-full shrink-0 sm:w-auto"
               >
                 <RotateCcw size={16} strokeWidth={1.5} aria-hidden="true" />
                 <span>Recreate Drop (re-upload)</span>
@@ -461,15 +720,21 @@ export function SellerConfirmation({
           </div>
         ) : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-hairline pt-4">
-          <span className="text-[12px] text-text-muted">
-            Package another milestone deliverable
-          </span>
-          <SecondaryButton disabled={actionBusy} onClick={onRecreateDrop}>
-            <RotateCcw size={16} strokeWidth={1.5} aria-hidden="true" />
-            <span>Create another drop</span>
-          </SecondaryButton>
-        </div>
+        {record.status !== "Expired" || showReissueAction ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border-hairline pt-4">
+            <span className="text-[12px] text-text-muted">
+              Package another milestone deliverable
+            </span>
+            <SecondaryButton
+              disabled={actionBusy}
+              onClick={onRecreateDrop}
+              className="w-full sm:w-auto"
+            >
+              <RotateCcw size={16} strokeWidth={1.5} aria-hidden="true" />
+              <span>Create another drop</span>
+            </SecondaryButton>
+          </div>
+        ) : null}
       </div>
 
       {/* Right Column: State Vignette & Live SSE Rail */}

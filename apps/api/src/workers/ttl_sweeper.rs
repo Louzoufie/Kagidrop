@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::state_coordinator::{
-    DropStateCoordinator, StateTransitionRequest, current_unix_secs, normalize_preimage_hex,
+    DropStateCoordinator, StateTransitionRequest, current_unix_secs,
+    recover_preimage_from_buyer_payment,
 };
 use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
@@ -361,25 +362,15 @@ impl TtlSweeper {
             recovered_hex = Some(Zeroizing::new(hex::encode(*k)));
         }
 
-        if recovered_hex.is_none()
-            && let Ok(Ok(payment)) = tokio::time::timeout(
+        if recovered_hex.is_none() {
+            recovered_hex = recover_preimage_from_buyer_payment(
+                gateway,
+                &fresh.drop_id,
+                &fresh.payment_hash,
                 TTL_GATEWAY_TIMEOUT,
-                gateway.buyer_get_payment(&fresh.payment_hash),
             )
             .await
-            && let Some(raw_hex) = payment.payment_preimage_hex.as_deref()
-        {
-            let trimmed = raw_hex
-                .trim()
-                .strip_prefix("0x")
-                .or_else(|| raw_hex.trim().strip_prefix("0X"))
-                .unwrap_or_else(|| raw_hex.trim());
-            if let Ok(normalized) = normalize_preimage_hex(trimmed)
-                && let Ok(decoded) = hex::decode(&normalized)
-                && sha256_hex(&decoded) == fresh.payment_hash
-            {
-                recovered_hex = Some(Zeroizing::new(normalized));
-            }
+            .ok();
         }
 
         let Some(preimage_hex) = recovered_hex else {

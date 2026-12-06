@@ -7,10 +7,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
+use zeroize::Zeroizing;
 
+use crate::adapters::logging::redact_sensitive_text;
+use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
 use crate::domain::models::{DropId, DropRecord, DropStatus};
-use crate::domain::ports::{CounterDelta, DropRepository, PreimageVault};
+use crate::domain::ports::{CounterDelta, DropRepository, FiberGateway, PreimageVault};
 
 pub const DEFAULT_SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const BROADCAST_CHANNEL_CAPACITY: usize = 32;
@@ -40,6 +43,108 @@ pub fn normalize_preimage_hex(raw_hex: &str) -> Result<String, DomainError> {
         ));
     }
     Ok(raw_hex.to_ascii_lowercase())
+}
+
+/// Outcome of probing `Buyer fnn` `get_payment` for a `Paid` Hold Invoice preimage.
+pub enum BuyerPreimageProbe {
+    Recovered(Zeroizing<String>),
+    TransportOrTimeout(String),
+    Unrecoverable(String),
+}
+
+/// Returns `true` when an upstream Fiber error reflects a transient transport/connect/HTTP-5xx
+/// failure where bounded readiness retry is appropriate.
+#[must_use]
+pub fn is_transient_fiber_transport_error(err: &DomainError) -> bool {
+    match err {
+        DomainError::UpstreamRpc(msg) => {
+            msg.contains("transport error:")
+                || msg.contains("HTTP 502")
+                || msg.contains("HTTP 503")
+                || msg.contains("HTTP 504")
+        }
+        _ => false,
+    }
+}
+
+/// Queries `Buyer fnn` `get_payment` within `timeout`, classifying recovered preimages vs.
+/// transient transport/timeout errors vs. unrecoverable missing/mismatched preimages.
+pub async fn probe_preimage_from_buyer_payment(
+    fiber_gateway: &Arc<dyn FiberGateway>,
+    drop_id: &DropId,
+    payment_hash: &str,
+    timeout: Duration,
+) -> BuyerPreimageProbe {
+    let payment = match tokio::time::timeout(timeout, fiber_gateway.buyer_get_payment(payment_hash))
+        .await
+    {
+        Ok(Ok(payment)) => payment,
+        Ok(Err(err)) => {
+            let safe_detail = redact_sensitive_text(&err.to_string());
+            let msg = format!(
+                "Paid invoice recovery failed to query buyer get_payment for {drop_id}: {safe_detail}"
+            );
+            return if is_transient_fiber_transport_error(&err) {
+                BuyerPreimageProbe::TransportOrTimeout(msg)
+            } else {
+                BuyerPreimageProbe::Unrecoverable(msg)
+            };
+        }
+        Err(_) => {
+            return BuyerPreimageProbe::TransportOrTimeout(format!(
+                "Paid invoice recovery timed out querying buyer get_payment for {drop_id}"
+            ));
+        }
+    };
+
+    let Some(raw_hex) = payment.payment_preimage_hex.as_deref() else {
+        return BuyerPreimageProbe::Unrecoverable(format!(
+            "Paid invoice recovery missing preimage in both PreimageVault and buyer get_payment for {drop_id}"
+        ));
+    };
+    let trimmed = raw_hex
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw_hex.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| raw_hex.trim());
+    let normalized = match normalize_preimage_hex(trimmed) {
+        Ok(val) => Zeroizing::new(val),
+        Err(err) => return BuyerPreimageProbe::Unrecoverable(err.to_string()),
+    };
+    let decoded = match hex::decode(&*normalized) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(err) => {
+            return BuyerPreimageProbe::Unrecoverable(format!(
+                "Paid invoice recovery received non-hex preimage for {drop_id}: {err}"
+            ));
+        }
+    };
+    if sha256_hex(&decoded) != payment_hash {
+        tracing::error!(
+            drop_id = %drop_id,
+            "Recovered buyer get_payment preimage SHA-256 digest does not match payment_hash"
+        );
+        return BuyerPreimageProbe::Unrecoverable(format!(
+            "Paid invoice recovery preimage SHA-256 mismatch for {drop_id}"
+        ));
+    }
+    BuyerPreimageProbe::Recovered(normalized)
+}
+
+/// Queries `Buyer fnn` `get_payment` within `timeout` to recover and verify a `64`-char
+/// lowercase hex preimage `K` whose `SHA-256` digest matches `payment_hash`.
+pub async fn recover_preimage_from_buyer_payment(
+    fiber_gateway: &Arc<dyn FiberGateway>,
+    drop_id: &DropId,
+    payment_hash: &str,
+    timeout: Duration,
+) -> Result<Zeroizing<String>, DomainError> {
+    match probe_preimage_from_buyer_payment(fiber_gateway, drop_id, payment_hash, timeout).await {
+        BuyerPreimageProbe::Recovered(hex) => Ok(hex),
+        BuyerPreimageProbe::TransportOrTimeout(msg) | BuyerPreimageProbe::Unrecoverable(msg) => {
+            Err(DomainError::Internal(msg))
+        }
+    }
 }
 
 /// Broadcast payload emitted on every committed drop status transition (`AD-7`, `FR-9`).
@@ -329,6 +434,55 @@ impl DropStateCoordinator {
     pub async fn commit_transition(&self, req: StateTransitionRequest) -> Result<bool, DomainError> {
         let lock = self.acquire_lifecycle_lock(&req.drop_id).await;
         self.commit_transition_locked(&lock, req).await
+    }
+
+    /// Commits a SQLite CAS invoice reissue (`Expired -> Pending`) under a caller-held per-drop
+    /// `lifecycle_lock` and broadcasts [`DropStatusEvent`] (`Pending`) iff `rows_affected == 1` (`AD-7`).
+    pub async fn commit_reissue_locked(
+        &self,
+        _lock: &OwnedMutexGuard<()>,
+        drop_id: &DropId,
+        hold_invoice: &str,
+        manifest_json: &str,
+        expiry_unix: i64,
+        updated_at: i64,
+    ) -> Result<bool, DomainError> {
+        if hold_invoice.trim().is_empty() || manifest_json.trim().is_empty() || expiry_unix <= 0 {
+            return Err(DomainError::Internal(
+                "reissue commit requires non-empty hold_invoice, manifest_json, and positive expiry_unix"
+                    .to_string(),
+            ));
+        }
+
+        let reissued = self
+            .drop_repo
+            .update_reissued_invoice(drop_id, hold_invoice, manifest_json, expiry_unix, updated_at)
+            .await?;
+
+        if !reissued {
+            return Ok(false);
+        }
+
+        // Clear any stale `withhold_settle` flag so future TLCs on the reissued invoice can settle cleanly.
+        self.preimage_vault.set_withhold_settle(drop_id, false).await;
+
+        self.publish_event(
+            drop_id,
+            DropStatusEvent {
+                status: DropStatus::Pending,
+                preimage_hex: None,
+            },
+        )
+        .await;
+
+        tracing::info!(
+            drop_id = %drop_id,
+            status = ?DropStatus::Pending,
+            expiry_unix,
+            "committed drop invoice reissue"
+        );
+
+        Ok(true)
     }
 
     /// Subscribes to live [`DropStatusEvent`] broadcasts for `drop_id` (`AD-7`).

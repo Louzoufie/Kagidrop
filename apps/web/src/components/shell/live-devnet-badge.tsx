@@ -35,7 +35,10 @@ export function LiveDevnetBadge({
           className="h-2 w-2 shrink-0 rounded-full bg-status-positive"
           aria-hidden="true"
         />
-        <span>Live fnn · Devnet</span>
+        <span aria-hidden="true" className="sm:hidden">
+          Devnet
+        </span>
+        <span className="sr-only sm:not-sr-only">Live fnn · Devnet</span>
       </span>
     </button>
   );

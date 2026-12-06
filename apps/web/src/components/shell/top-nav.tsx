@@ -27,7 +27,7 @@ export function TopNav() {
         data-testid="top-nav"
         className="fixed inset-x-0 top-0 z-40 h-14 border-b border-border-hairline bg-bg-deep"
       >
-        <div className="mx-auto flex h-full max-w-[1360px] items-center justify-between gap-2 px-2 sm:gap-3 sm:px-6">
+        <div className="mx-auto flex h-full max-w-[1360px] items-center justify-between gap-2 px-4 sm:gap-3 sm:px-6">
           <Link
             href="/"
             className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[6px] text-[14px] font-medium tracking-[-0.01em] text-text-primary sm:gap-2 sm:text-[15px] md:min-h-[36px]"
