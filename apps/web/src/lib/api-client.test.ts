@@ -3,14 +3,20 @@ import assert from "node:assert/strict";
 import {
   cancelAtomicDrop,
   createAtomicDrop,
+  fetchDashboardTelemetry,
   fetchDemoDrops,
   fetchPublicConfig,
   fetchPublicDrop,
   isSafeDropResourceUrl,
   KagiDropApiError,
   reissueAtomicDrop,
+  resetDemoChannels,
   triggerDemoPay,
+  triggerDemoTimeout,
   validateDemoDropsResponse,
+  validateDemoTimeoutResponse,
+  validateResetChannelsResponse,
+  validateTelemetrySnapshot,
 } from "./api-client.ts";
 
 test("fetchPublicConfig requests /api/config with cache no-store and validates payload", async () => {
@@ -1158,5 +1164,627 @@ test("fetchDemoDrops requests /api/demo-drops with cache no-store and validates 
       err.status === 503 &&
       err.code === "SERVICE_UNAVAILABLE" &&
       err.retryAfterSecs === 5
+  );
+});
+
+test("fetchDashboardTelemetry requests GET /api/dashboard/telemetry with cache no-store, validates snapshot, and maps 429/502/503", async () => {
+  let capturedUrl = "";
+  let capturedInit: RequestInit | undefined;
+
+  const validSnapshotPayload = {
+    nodes: [
+      {
+        name: "Buyer",
+        online: true,
+        status_label: "Online",
+        local_balance_base: "1000000000000",
+        remote_balance_base: "1000000000000",
+        capacity_base: "2000000000000",
+        outbound_percent: 50,
+        channel_count: 1,
+      },
+      {
+        name: "KagiDrop_LSP",
+        online: true,
+        status_label: "Online",
+        local_balance_base: "2000000000000",
+        remote_balance_base: "2000000000000",
+        capacity_base: "4000000000000",
+        outbound_percent: 50,
+        channel_count: 2,
+      },
+      {
+        name: "Seller",
+        online: false,
+        status_label: "Offline / Degraded",
+        local_balance_base: null,
+        remote_balance_base: null,
+        capacity_base: null,
+        outbound_percent: null,
+        channel_count: null,
+      },
+    ],
+    channels: [
+      {
+        node_name: "Buyer",
+        channel_id: "0xchan_buyer_lsp",
+        online: true,
+        local_balance_base: "1000000000000",
+        remote_balance_base: "1000000000000",
+        capacity_base: "2000000000000",
+      },
+      {
+        node_name: "KagiDrop_LSP",
+        channel_id: "0xchan_buyer_lsp",
+        online: true,
+        local_balance_base: "1000000000000",
+        remote_balance_base: "1000000000000",
+        capacity_base: "2000000000000",
+      },
+      {
+        node_name: "KagiDrop_LSP",
+        channel_id: "0xchan_lsp_seller",
+        online: true,
+        local_balance_base: "1000000000000",
+        remote_balance_base: "1000000000000",
+        capacity_base: "2000000000000",
+      },
+    ],
+    kpis: {
+      cumulative_lsp_fees_base: "18450000",
+      settled_drops: 12,
+      auto_refunds_verified: 3,
+    },
+    rebalancer_mode: "auto",
+    rebalancer_status: "Idle (Healthy)",
+    last_rebalance_unix: 1_800_000_000,
+    buyer_below_threshold: false,
+    threshold_percent: 25,
+    target_percent: 60,
+    recent_drops: [
+      {
+        drop_id: "kd_01JE0ABC1234567890DEMO1",
+        filename: "bali-brand-kit-v3.zip",
+        file_type: "zip",
+        is_demo: true,
+        status: "Pending",
+        net_udt_base: "150000000",
+        fee_base: "2250000",
+        buyer_total_base: "152250000",
+        created_at: 1_800_000_010,
+        expires_at: 1_800_086_410,
+        updated_at: 1_800_000_010,
+      },
+    ],
+  };
+
+  const snapshot = await fetchDashboardTelemetry({
+    fetchImpl: async (input, init) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return new Response(JSON.stringify(validSnapshotPayload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  assert.equal(capturedUrl, "/api/dashboard/telemetry");
+  assert.equal(capturedInit?.method, "GET");
+  assert.equal(capturedInit?.cache, "no-store");
+  assert.equal(snapshot.nodes.length, 3);
+  assert.equal(snapshot.nodes[2].online, false);
+  assert.equal(snapshot.nodes[2].local_balance_base, null);
+  assert.equal(snapshot.channels.length, 3);
+  assert.equal(snapshot.recent_drops.length, 1);
+
+  // Empty recent_drops and null last_rebalance_unix validate cleanly
+  const emptyDrops = validateTelemetrySnapshot({
+    ...validSnapshotPayload,
+    last_rebalance_unix: null,
+    rebalancer_mode: "manual",
+    recent_drops: [],
+  });
+  assert.equal(emptyDrops.recent_drops.length, 0);
+  assert.equal(emptyDrops.last_rebalance_unix, null);
+  assert.equal(emptyDrops.rebalancer_mode, "manual");
+
+  // Reject malformed node, channel, pricing, status, or non-null balances alongside online: false
+  for (const badPayload of [
+    null,
+    [],
+    {
+      ...validSnapshotPayload,
+      nodes: [
+        {
+          ...validSnapshotPayload.nodes[2],
+          local_balance_base: "100",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      nodes: [
+        {
+          ...validSnapshotPayload.nodes[2],
+          outbound_percent: 0,
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      nodes: [
+        {
+          ...validSnapshotPayload.nodes[0],
+          outbound_percent: 101,
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      nodes: [
+        {
+          ...validSnapshotPayload.nodes[0],
+          local_balance_base: "-5",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      channels: [
+        {
+          node_name: "Seller",
+          channel_id: "0xchan_lsp_seller",
+          online: false,
+          local_balance_base: "0",
+          remote_balance_base: null,
+          capacity_base: null,
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      channels: [
+        {
+          node_name: "Buyer",
+          channel_id: "0xchan_buyer_lsp",
+          online: true,
+          local_balance_base: "100",
+          remote_balance_base: "100",
+          capacity_base: "200",
+        },
+        {
+          node_name: "Buyer",
+          channel_id: "0xchan_buyer_lsp",
+          online: true,
+          local_balance_base: "100",
+          remote_balance_base: "100",
+          capacity_base: "200",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      kpis: { ...validSnapshotPayload.kpis, settled_drops: -1 },
+    },
+    {
+      ...validSnapshotPayload,
+      rebalancer_mode: "bogus",
+    },
+    {
+      ...validSnapshotPayload,
+      threshold_percent: 105,
+    },
+    {
+      ...validSnapshotPayload,
+      recent_drops: [
+        {
+          ...validSnapshotPayload.recent_drops[0],
+          status: "UnknownStatus",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      recent_drops: [
+        {
+          ...validSnapshotPayload.recent_drops[0],
+          file_type: "exe",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      recent_drops: [
+        {
+          ...validSnapshotPayload.recent_drops[0],
+          fee_base: "1",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      nodes: [
+        {
+          ...validSnapshotPayload.nodes[0],
+          status_label: "Offline / Degraded",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      nodes: [
+        {
+          ...validSnapshotPayload.nodes[2],
+          status_label: "Online",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      nodes: [
+        {
+          ...validSnapshotPayload.nodes[0],
+          name: "Buyer ",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      nodes: [
+        validSnapshotPayload.nodes[0],
+        validSnapshotPayload.nodes[0],
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      recent_drops: [
+        {
+          ...validSnapshotPayload.recent_drops[0],
+          drop_id: "../escape",
+        },
+      ],
+    },
+    {
+      ...validSnapshotPayload,
+      recent_drops: [
+        validSnapshotPayload.recent_drops[0],
+        validSnapshotPayload.recent_drops[0],
+      ],
+    },
+  ]) {
+    assert.throws(
+      () => validateTelemetrySnapshot(badPayload),
+      (err: unknown) =>
+        err instanceof KagiDropApiError &&
+        err.status === 502 &&
+        err.code === "INVALID_RESPONSE"
+    );
+  }
+
+  // 429 Retry-After, 503 Retry-After, and 502 dashboard preserve hint
+  await assert.rejects(
+    () =>
+      fetchDashboardTelemetry({
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "RATE_LIMITED",
+                message: "Telemetry concurrency saturated",
+                retry_after_secs: 5,
+              },
+            }),
+            { status: 429, headers: { "Retry-After": "5" } }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 429 &&
+      err.code === "RATE_LIMITED" &&
+      err.retryAfterSecs === 5 &&
+      err.message.includes("Retry after 5 seconds.")
+  );
+
+  await assert.rejects(
+    () =>
+      fetchDashboardTelemetry({
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Telemetry service unavailable",
+                retry_after_secs: 7,
+              },
+            }),
+            { status: 503, headers: { "Retry-After": "7" } }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 503 &&
+      err.code === "SERVICE_UNAVAILABLE" &&
+      err.retryAfterSecs === 7
+  );
+
+  await assert.rejects(
+    () =>
+      fetchDashboardTelemetry({
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "FIBER_RPC_ERROR",
+                message: "Upstream Fiber node error",
+              },
+            }),
+            { status: 502 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 502 &&
+      err.message.includes("Live Fiber node telemetry and channel state are preserved")
+  );
+
+  // Non-string error code/message & non-finite retry_after_secs fall back safely
+  await assert.rejects(
+    () =>
+      fetchDashboardTelemetry({
+        fetchImpl: async () =>
+          new Response(
+            '{"error":{"code":{"nested":1},"message":["bad"],"retry_after_secs":1e400}}',
+            { status: 503 }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 503 &&
+      err.code === "HTTP_503" &&
+      err.message === "Request failed with status 503." &&
+      err.retryAfterSecs === undefined
+  );
+
+  // Non-JSON 200 response and AbortSignal forwarding on fetchDashboardTelemetry
+  await assert.rejects(
+    () =>
+      fetchDashboardTelemetry({
+        fetchImpl: async () => new Response("<html>bad gateway</html>", { status: 200 }),
+      }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 502 &&
+      err.code === "INVALID_RESPONSE"
+  );
+
+  const telemetryAbort = new AbortController();
+  telemetryAbort.abort();
+  await assert.rejects(
+    () =>
+      fetchDashboardTelemetry({
+        signal: telemetryAbort.signal,
+        fetchImpl: async (_url, init) => {
+          assert.equal(init?.signal?.aborted, true);
+          throw new DOMException("Aborted", "AbortError");
+        },
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === "AbortError"
+  );
+});
+
+test("triggerDemoTimeout posts POST /api/drops/:id/demo-timeout, validates 202, propagates 403/404/409/429/502/503, and forwards AbortSignal", async () => {
+  let capturedUrl = "";
+  let capturedInit: RequestInit | undefined;
+
+  const res = await triggerDemoTimeout({
+    dropId: "kd_01JE0ABC1234567890DEMO1",
+    fetchImpl: async (input, init) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return new Response(JSON.stringify({ status: "SimulatingTimeout" }), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  assert.equal(
+    capturedUrl,
+    "/api/drops/kd_01JE0ABC1234567890DEMO1/demo-timeout"
+  );
+  assert.equal(capturedInit?.method, "POST");
+  assert.equal(capturedInit?.body, "{}");
+  assert.equal(capturedInit?.cache, "no-store");
+  assert.equal(
+    new Headers(capturedInit?.headers).get("Content-Type"),
+    "application/json"
+  );
+  assert.equal(res.status, "SimulatingTimeout");
+
+  assert.throws(
+    () => validateDemoTimeoutResponse({ status: "Pending" }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 502 &&
+      err.code === "INVALID_RESPONSE"
+  );
+
+  for (const unsafeDropId of ["", "   ", ".", "..", "a/b", "kd_1#s=x", "kd_1?q=1"]) {
+    let fetchCalled = false;
+    await assert.rejects(
+      () =>
+        triggerDemoTimeout({
+          dropId: unsafeDropId,
+          fetchImpl: async () => {
+            fetchCalled = true;
+            throw new Error("should not be reached");
+          },
+        }),
+      (err: unknown) =>
+        err instanceof KagiDropApiError &&
+        err.status === 400 &&
+        err.code === "INVALID_DROP_ID"
+    );
+    assert.equal(fetchCalled, false);
+  }
+
+  for (const [status, code] of [
+    [403, "FORBIDDEN"],
+    [404, "NOT_FOUND"],
+    [409, "STATE_CONFLICT"],
+    [429, "RATE_LIMITED"],
+    [502, "FIBER_RPC_ERROR"],
+    [503, "SERVICE_UNAVAILABLE"],
+  ] as const) {
+    await assert.rejects(
+      () =>
+        triggerDemoTimeout({
+          dropId: "kd_01JE0ABC1234567890DEMO1",
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ error: { code, message: `Err ${status}` } }),
+              {
+                status,
+                headers:
+                  status === 429 || status === 503
+                    ? { "Retry-After": "5" }
+                    : undefined,
+              }
+            ),
+        }),
+      (err: unknown) =>
+        err instanceof KagiDropApiError &&
+        err.status === status &&
+        err.code === code &&
+        ((status !== 429 && status !== 503) ||
+          (err.retryAfterSecs === 5 &&
+            err.message.includes("Retry after 5 seconds."))) &&
+        (status !== 502 ||
+          err.message.includes("Live Fiber node telemetry and channel state are preserved"))
+    );
+  }
+
+  const abortController = new AbortController();
+  abortController.abort();
+  await assert.rejects(
+    () =>
+      triggerDemoTimeout({
+        dropId: "kd_01JE0ABC1234567890DEMO1",
+        signal: abortController.signal,
+        fetchImpl: async (_url, init) => {
+          assert.equal(init?.signal?.aborted, true);
+          throw new DOMException("Aborted", "AbortError");
+        },
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === "AbortError"
+  );
+});
+
+test("resetDemoChannels posts POST /api/dashboard/reset-channels, validates 200 zero and positive payloads, and rejects errors", async () => {
+  let capturedUrl = "";
+  let capturedInit: RequestInit | undefined;
+
+  const positive = await resetDemoChannels({
+    fetchImpl: async (input, init) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return new Response(
+        JSON.stringify({
+          rebalanced_base: "700000000000",
+          rebalancer_status: "Rebalanced +700000000000 base UDT",
+        }),
+        { status: 200 }
+      );
+    },
+  });
+
+  assert.equal(capturedUrl, "/api/dashboard/reset-channels");
+  assert.equal(capturedInit?.method, "POST");
+  assert.equal(capturedInit?.body, "{}");
+  assert.equal(capturedInit?.cache, "no-store");
+  assert.equal(
+    new Headers(capturedInit?.headers).get("Content-Type"),
+    "application/json"
+  );
+  assert.equal(positive.rebalanced_base, "700000000000");
+
+  const skippedZero = validateResetChannelsResponse({
+    rebalanced_base: "0",
+    rebalancer_status: "Skipped (Healthy >= 60%)",
+  });
+  assert.equal(skippedZero.rebalanced_base, "0");
+
+  for (const bad of [
+    null,
+    Object.create({ rebalanced_base: "0", rebalancer_status: "ok" }),
+    { rebalanced_base: "-1", rebalancer_status: "ok" },
+    { rebalanced_base: "100", rebalancer_status: "   " },
+  ]) {
+    assert.throws(
+      () => validateResetChannelsResponse(bad),
+      (err: unknown) =>
+        err instanceof KagiDropApiError &&
+        err.status === 502 &&
+        err.code === "INVALID_RESPONSE"
+    );
+  }
+
+  for (const [status, code] of [
+    [409, "STATE_CONFLICT"],
+    [429, "RATE_LIMITED"],
+    [502, "FIBER_RPC_ERROR"],
+    [503, "SERVICE_UNAVAILABLE"],
+  ] as const) {
+    await assert.rejects(
+      () =>
+        resetDemoChannels({
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ error: { code, message: `Err ${status}` } }),
+              {
+                status,
+                headers:
+                  status === 429 || status === 503
+                    ? { "Retry-After": "5" }
+                    : undefined,
+              }
+            ),
+        }),
+      (err: unknown) =>
+        err instanceof KagiDropApiError &&
+        err.status === status &&
+        err.code === code &&
+        ((status !== 429 && status !== 503) ||
+          (err.retryAfterSecs === 5 &&
+            err.message.includes("Retry after 5 seconds."))) &&
+        (status !== 502 ||
+          err.message.includes("Live Fiber node telemetry and channel state are preserved"))
+    );
+  }
+
+  await assert.rejects(
+    () =>
+      resetDemoChannels({
+        fetchImpl: async () => new Response("not-json", { status: 200 }),
+      }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 502 &&
+      err.code === "INVALID_RESPONSE"
+  );
+
+  const resetAbort = new AbortController();
+  resetAbort.abort();
+  await assert.rejects(
+    () =>
+      resetDemoChannels({
+        signal: resetAbort.signal,
+        fetchImpl: async (_url, init) => {
+          assert.equal(init?.signal?.aborted, true);
+          throw new DOMException("Aborted", "AbortError");
+        },
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === "AbortError"
   );
 });

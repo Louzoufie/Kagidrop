@@ -1,6 +1,7 @@
 /**
- * Typed HTTP client for KagiDrop Studio & Buyer Delivery (`GET /api/config`, `POST /api/drops`,
- * `GET /api/drops/:id`, `POST /api/drops/:id/demo-pay`, and lifecycle endpoints `/cancel`, `/reissue`).
+ * Typed HTTP client for KagiDrop Studio, Buyer Delivery, and LSP Telemetry Dashboard (`GET /api/config`,
+ * `POST /api/drops`, `GET /api/drops/:id`, `POST /api/drops/:id/demo-pay`, `/demo-timeout`,
+ * `/cancel`, `/reissue`, `GET /api/dashboard/telemetry`, and `POST /api/dashboard/reset-channels`).
  */
 
 import {
@@ -77,6 +78,68 @@ export interface DemoPayResponseDto {
   status: "Inflight";
 }
 
+export interface DemoTimeoutResponseDto {
+  status: "SimulatingTimeout";
+}
+
+export interface ResetChannelsResponseDto {
+  rebalanced_base: string;
+  rebalancer_status: string;
+}
+
+export interface TelemetryNodeViewDto {
+  name: string;
+  online: boolean;
+  status_label: string;
+  local_balance_base: string | null;
+  remote_balance_base: string | null;
+  capacity_base: string | null;
+  outbound_percent: number | null;
+  channel_count: number | null;
+}
+
+export interface TelemetryChannelViewDto {
+  node_name: string;
+  channel_id: string;
+  online: boolean;
+  local_balance_base: string | null;
+  remote_balance_base: string | null;
+  capacity_base: string | null;
+}
+
+export interface TelemetryKpisDto {
+  cumulative_lsp_fees_base: string;
+  settled_drops: number;
+  auto_refunds_verified: number;
+}
+
+export interface TelemetryDropSummaryDto {
+  drop_id: string;
+  filename: string;
+  file_type: AcceptedFileType;
+  is_demo: boolean;
+  status: DropStatus;
+  net_udt_base: string;
+  fee_base: string;
+  buyer_total_base: string;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+}
+
+export interface TelemetrySnapshotDto {
+  nodes: TelemetryNodeViewDto[];
+  channels: TelemetryChannelViewDto[];
+  kpis: TelemetryKpisDto;
+  rebalancer_mode: "auto" | "manual";
+  rebalancer_status: string;
+  last_rebalance_unix: number | null;
+  buyer_below_threshold: boolean;
+  threshold_percent: number;
+  target_percent: number;
+  recent_drops: TelemetryDropSummaryDto[];
+}
+
 export interface DemoDropItemDto {
   drop_id: string;
   filename: string;
@@ -128,8 +191,12 @@ const ACTION_TIMEOUT_MS = 15_000;
 const STATUS_TIMEOUT_MS = 10_000;
 const MAX_ZIP_ENTRIES = 5_000;
 const MAX_DEMO_DROPS = 16;
+const MAX_TELEMETRY_NODES = 16;
+const MAX_TELEMETRY_CHANNELS = 128;
+const MAX_RECENT_TELEMETRY_DROPS = 100;
 const UNSIGNED_DIGITS_RE = /^\d+$/;
 const LOWERCASE_HEX_64_RE = /^[0-9a-f]{64}$/;
+const SAFE_DROP_ID_RE = /^[A-Za-z0-9_-]+$/;
 const VALID_FILE_TYPES = new Set<AcceptedFileType>([
   "png",
   "jpeg",
@@ -303,7 +370,15 @@ export class KagiDropApiError extends Error {
 
 interface ParseErrorContext {
   maxUploadBytes?: number;
-  surface?: "seller" | "buyer" | "seller-confirmation";
+  surface?: "seller" | "buyer" | "seller-confirmation" | "dashboard";
+}
+
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 async function parseErrorResponse(
@@ -324,19 +399,30 @@ async function parseErrorResponse(
   }
 
   try {
-    const body = (await res.json()) as ApiErrorEnvelope;
-    if (body.error?.code) {
-      code = body.error.code;
-    }
-    if (body.error?.message) {
-      message = body.error.message;
-      hasServerMessage = true;
-    }
-    if (
-      typeof body.error?.retry_after_secs === "number" &&
-      body.error.retry_after_secs > 0
-    ) {
-      retryAfterSecs = body.error.retry_after_secs;
+    const parsed = (await res.json()) as unknown;
+    if (isPlainObjectRecord(parsed) && isPlainObjectRecord(parsed.error)) {
+      const errObj = parsed.error as {
+        code?: unknown;
+        message?: unknown;
+        retry_after_secs?: unknown;
+      };
+      if (typeof errObj.code === "string" && errObj.code.trim().length > 0) {
+        code = errObj.code.trim();
+      }
+      if (
+        typeof errObj.message === "string" &&
+        errObj.message.trim().length > 0
+      ) {
+        message = errObj.message;
+        hasServerMessage = true;
+      }
+      if (
+        typeof errObj.retry_after_secs === "number" &&
+        Number.isFinite(errObj.retry_after_secs) &&
+        errObj.retry_after_secs > 0
+      ) {
+        retryAfterSecs = errObj.retry_after_secs;
+      }
     }
   } catch {
     // Non-JSON proxy/gateway response falls back to HTTP status handling below.
@@ -361,7 +447,9 @@ async function parseErrorResponse(
         ? "Your #s decryption link is preserved — retry shortly."
         : ctx.surface === "seller-confirmation"
           ? "Your #s delivery link and drop state are preserved — retry shortly."
-          : "Your selected file and price are preserved — retry shortly.";
+          : ctx.surface === "dashboard"
+            ? "Live Fiber node telemetry and channel state are preserved — retry shortly."
+            : "Your selected file and price are preserved — retry shortly.";
     message = `${detail}. ${preserveHint}`;
   }
 
@@ -470,6 +558,383 @@ function validateDemoPayResponse(raw: unknown): DemoPayResponseDto {
     );
   }
   return { status: "Inflight" };
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPercentSafeInt(value: unknown): value is number {
+  return isNonNegativeSafeInt(value) && value <= 100;
+}
+
+function isUnsignedDigitString(value: unknown): value is string {
+  return typeof value === "string" && UNSIGNED_DIGITS_RE.test(value);
+}
+
+function validateTelemetryNode(raw: unknown): TelemetryNodeViewDto {
+  if (!isPlainObjectRecord(raw)) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Dashboard telemetry node entry failed validation."
+    );
+  }
+  const node = raw as Partial<TelemetryNodeViewDto>;
+  if (
+    typeof node.name !== "string" ||
+    node.name !== node.name.trim() ||
+    node.name.length === 0 ||
+    typeof node.online !== "boolean" ||
+    node.status_label !== (node.online ? "Online" : "Offline / Degraded")
+  ) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Dashboard telemetry node entry failed validation."
+    );
+  }
+
+  if (node.online) {
+    if (
+      !isUnsignedDigitString(node.local_balance_base) ||
+      !isUnsignedDigitString(node.remote_balance_base) ||
+      !isUnsignedDigitString(node.capacity_base) ||
+      !isPercentSafeInt(node.outbound_percent) ||
+      !isNonNegativeSafeInt(node.channel_count)
+    ) {
+      throw new KagiDropApiError(
+        502,
+        "INVALID_RESPONSE",
+        "Online dashboard node balances failed validation."
+      );
+    }
+    return {
+      name: node.name,
+      online: true,
+      status_label: node.status_label,
+      local_balance_base: node.local_balance_base,
+      remote_balance_base: node.remote_balance_base,
+      capacity_base: node.capacity_base,
+      outbound_percent: node.outbound_percent,
+      channel_count: node.channel_count,
+    };
+  }
+
+  if (
+    node.local_balance_base !== null ||
+    node.remote_balance_base !== null ||
+    node.capacity_base !== null ||
+    node.outbound_percent !== null ||
+    node.channel_count !== null
+  ) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Offline dashboard node must not expose non-null balances."
+    );
+  }
+
+  return {
+    name: node.name,
+    online: false,
+    status_label: node.status_label,
+    local_balance_base: null,
+    remote_balance_base: null,
+    capacity_base: null,
+    outbound_percent: null,
+    channel_count: null,
+  };
+}
+
+function validateTelemetryChannel(raw: unknown): TelemetryChannelViewDto {
+  if (!isPlainObjectRecord(raw)) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Dashboard telemetry channel entry failed validation."
+    );
+  }
+  const ch = raw as Partial<TelemetryChannelViewDto>;
+  if (
+    typeof ch.node_name !== "string" ||
+    ch.node_name !== ch.node_name.trim() ||
+    ch.node_name.length === 0 ||
+    typeof ch.channel_id !== "string" ||
+    ch.channel_id !== ch.channel_id.trim() ||
+    ch.channel_id.length === 0 ||
+    typeof ch.online !== "boolean"
+  ) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Dashboard telemetry channel entry failed validation."
+    );
+  }
+
+  if (ch.online) {
+    if (
+      !isUnsignedDigitString(ch.local_balance_base) ||
+      !isUnsignedDigitString(ch.remote_balance_base) ||
+      !isUnsignedDigitString(ch.capacity_base)
+    ) {
+      throw new KagiDropApiError(
+        502,
+        "INVALID_RESPONSE",
+        "Online dashboard channel balances failed validation."
+      );
+    }
+    return {
+      node_name: ch.node_name,
+      channel_id: ch.channel_id,
+      online: true,
+      local_balance_base: ch.local_balance_base,
+      remote_balance_base: ch.remote_balance_base,
+      capacity_base: ch.capacity_base,
+    };
+  }
+
+  if (
+    ch.local_balance_base !== null ||
+    ch.remote_balance_base !== null ||
+    ch.capacity_base !== null
+  ) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Offline dashboard channel must not expose non-null balances."
+    );
+  }
+
+  return {
+    node_name: ch.node_name,
+    channel_id: ch.channel_id,
+    online: false,
+    local_balance_base: null,
+    remote_balance_base: null,
+    capacity_base: null,
+  };
+}
+
+function validateTelemetryDropSummary(raw: unknown): TelemetryDropSummaryDto {
+  if (!isPlainObjectRecord(raw)) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Dashboard telemetry drop summary failed validation."
+    );
+  }
+  const drop = raw as Partial<TelemetryDropSummaryDto>;
+  if (
+    typeof drop.drop_id !== "string" ||
+    !SAFE_DROP_ID_RE.test(drop.drop_id) ||
+    typeof drop.filename !== "string" ||
+    drop.filename.trim().length === 0 ||
+    typeof drop.file_type !== "string" ||
+    !VALID_FILE_TYPES.has(drop.file_type as AcceptedFileType) ||
+    typeof drop.is_demo !== "boolean" ||
+    !isValidDropStatus(drop.status) ||
+    !isUnsignedDigitString(drop.net_udt_base) ||
+    !isUnsignedDigitString(drop.fee_base) ||
+    !isUnsignedDigitString(drop.buyer_total_base) ||
+    !isExactAdditivePricing(
+      BigInt(drop.net_udt_base),
+      BigInt(drop.fee_base),
+      BigInt(drop.buyer_total_base)
+    ) ||
+    !isNonNegativeSafeInt(drop.created_at) ||
+    !isNonNegativeSafeInt(drop.expires_at) ||
+    !isNonNegativeSafeInt(drop.updated_at)
+  ) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Dashboard telemetry drop summary failed validation."
+    );
+  }
+
+  return {
+    drop_id: drop.drop_id,
+    filename: drop.filename,
+    file_type: drop.file_type as AcceptedFileType,
+    is_demo: drop.is_demo,
+    status: drop.status,
+    net_udt_base: drop.net_udt_base,
+    fee_base: drop.fee_base,
+    buyer_total_base: drop.buyer_total_base,
+    created_at: drop.created_at,
+    expires_at: drop.expires_at,
+    updated_at: drop.updated_at,
+  };
+}
+
+/**
+ * Validates a `GET /api/dashboard/telemetry` snapshot fail-closed.
+ */
+export function validateTelemetrySnapshot(raw: unknown): TelemetrySnapshotDto {
+  if (!isPlainObjectRecord(raw)) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Unexpected server response loading dashboard telemetry."
+    );
+  }
+  const obj = raw as Partial<TelemetrySnapshotDto>;
+
+  if (
+    !Array.isArray(obj.nodes) ||
+    obj.nodes.length > MAX_TELEMETRY_NODES ||
+    !Array.isArray(obj.channels) ||
+    obj.channels.length > MAX_TELEMETRY_CHANNELS ||
+    !isPlainObjectRecord(obj.kpis) ||
+    (obj.rebalancer_mode !== "auto" && obj.rebalancer_mode !== "manual") ||
+    typeof obj.rebalancer_status !== "string" ||
+    obj.rebalancer_status.trim().length === 0 ||
+    (obj.last_rebalance_unix !== null &&
+      !isNonNegativeSafeInt(obj.last_rebalance_unix)) ||
+    typeof obj.buyer_below_threshold !== "boolean" ||
+    !isPercentSafeInt(obj.threshold_percent) ||
+    !isPercentSafeInt(obj.target_percent) ||
+    !Array.isArray(obj.recent_drops) ||
+    obj.recent_drops.length > MAX_RECENT_TELEMETRY_DROPS
+  ) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Dashboard telemetry payload failed validation."
+    );
+  }
+
+  const kpis = obj.kpis as Partial<TelemetryKpisDto>;
+  if (
+    !isUnsignedDigitString(kpis.cumulative_lsp_fees_base) ||
+    !isNonNegativeSafeInt(kpis.settled_drops) ||
+    !isNonNegativeSafeInt(kpis.auto_refunds_verified)
+  ) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Dashboard telemetry KPIs failed validation."
+    );
+  }
+
+  const seenNodeNames = new Set<string>();
+  const nodes: TelemetryNodeViewDto[] = [];
+  for (const item of obj.nodes) {
+    const validatedNode = validateTelemetryNode(item);
+    if (seenNodeNames.has(validatedNode.name)) {
+      throw new KagiDropApiError(
+        502,
+        "INVALID_RESPONSE",
+        "Dashboard telemetry contained duplicate node entries."
+      );
+    }
+    seenNodeNames.add(validatedNode.name);
+    nodes.push(validatedNode);
+  }
+
+  const seenChannelKeys = new Set<string>();
+  const channels: TelemetryChannelViewDto[] = [];
+  for (const item of obj.channels) {
+    const validatedChannel = validateTelemetryChannel(item);
+    const compositeKey = `${validatedChannel.node_name}:${validatedChannel.channel_id}`;
+    if (seenChannelKeys.has(compositeKey)) {
+      throw new KagiDropApiError(
+        502,
+        "INVALID_RESPONSE",
+        "Dashboard telemetry contained duplicate channel entries."
+      );
+    }
+    seenChannelKeys.add(compositeKey);
+    channels.push(validatedChannel);
+  }
+
+  const seenDropIds = new Set<string>();
+  const recentDrops: TelemetryDropSummaryDto[] = [];
+  for (const item of obj.recent_drops) {
+    const validatedDrop = validateTelemetryDropSummary(item);
+    if (seenDropIds.has(validatedDrop.drop_id)) {
+      throw new KagiDropApiError(
+        502,
+        "INVALID_RESPONSE",
+        "Dashboard telemetry contained duplicate drop entries."
+      );
+    }
+    seenDropIds.add(validatedDrop.drop_id);
+    recentDrops.push(validatedDrop);
+  }
+
+  return {
+    nodes,
+    channels,
+    kpis: {
+      cumulative_lsp_fees_base: kpis.cumulative_lsp_fees_base,
+      settled_drops: kpis.settled_drops,
+      auto_refunds_verified: kpis.auto_refunds_verified,
+    },
+    rebalancer_mode: obj.rebalancer_mode,
+    rebalancer_status: obj.rebalancer_status,
+    last_rebalance_unix: obj.last_rebalance_unix,
+    buyer_below_threshold: obj.buyer_below_threshold,
+    threshold_percent: obj.threshold_percent,
+    target_percent: obj.target_percent,
+    recent_drops: recentDrops,
+  };
+}
+
+/**
+ * Validates a `POST /api/drops/:id/demo-timeout` `202` payload.
+ */
+export function validateDemoTimeoutResponse(
+  raw: unknown
+): DemoTimeoutResponseDto {
+  if (!isPlainObjectRecord(raw)) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Unexpected server response starting demo timeout simulation."
+    );
+  }
+  const obj = raw as { status?: unknown };
+  if (obj.status !== "SimulatingTimeout") {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Demo timeout response did not confirm SimulatingTimeout status."
+    );
+  }
+  return { status: "SimulatingTimeout" };
+}
+
+/**
+ * Validates a `POST /api/dashboard/reset-channels` `200` payload.
+ */
+export function validateResetChannelsResponse(
+  raw: unknown
+): ResetChannelsResponseDto {
+  if (!isPlainObjectRecord(raw)) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Unexpected server response resetting demo channels."
+    );
+  }
+  const obj = raw as Partial<ResetChannelsResponseDto>;
+  if (
+    !isUnsignedDigitString(obj.rebalanced_base) ||
+    typeof obj.rebalancer_status !== "string" ||
+    obj.rebalancer_status.trim().length === 0
+  ) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Channel reset response failed validation."
+    );
+  }
+  return {
+    rebalanced_base: obj.rebalanced_base,
+    rebalancer_status: obj.rebalancer_status,
+  };
 }
 
 export function validateDemoDropsResponse(raw: unknown): DemoDropsResponseDto {
@@ -843,6 +1308,116 @@ export async function triggerDemoPay({
     }
     return validateDemoPayResponse(
       await parseJsonPayload(res, "Unexpected server response starting demo payment.")
+    );
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+/**
+ * Fetches live 3-node telemetry, KPI counters, rebalancer state, and recent drops via
+ * `GET /api/dashboard/telemetry` (`cache: "no-store"`).
+ */
+export async function fetchDashboardTelemetry({
+  signal,
+  fetchImpl = fetch,
+}: {
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+} = {}): Promise<TelemetrySnapshotDto> {
+  const timeout = createTimeoutSignal(STATUS_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchImpl("/api/dashboard/telemetry", {
+      method: "GET",
+      cache: "no-store",
+      signal: timeout.signal,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res, { surface: "dashboard" });
+    }
+    return validateTelemetrySnapshot(
+      await parseJsonPayload(
+        res,
+        "Unexpected server response loading dashboard telemetry."
+      )
+    );
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+/**
+ * Triggers isolated demo Seller timeout / cancel refund simulation via `POST /api/drops/:id/demo-timeout`.
+ */
+export async function triggerDemoTimeout({
+  dropId,
+  signal,
+  fetchImpl = fetch,
+}: {
+  dropId: string;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<DemoTimeoutResponseDto> {
+  if (typeof dropId !== "string" || !SAFE_DROP_ID_RE.test(dropId)) {
+    throw new KagiDropApiError(400, "INVALID_DROP_ID", "Invalid drop identifier.");
+  }
+  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchImpl(
+      `/api/drops/${encodeURIComponent(dropId)}/demo-timeout`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+        cache: "no-store",
+        signal: timeout.signal,
+      }
+    );
+    if (!res.ok) {
+      throw await parseErrorResponse(res, { surface: "dashboard" });
+    }
+    return validateDemoTimeoutResponse(
+      await parseJsonPayload(
+        res,
+        "Unexpected server response starting demo timeout simulation."
+      )
+    );
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+/**
+ * Executes Emergency Cut #2 manual circular liquidity reset via `POST /api/dashboard/reset-channels`.
+ */
+export async function resetDemoChannels({
+  signal,
+  fetchImpl = fetch,
+}: {
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+} = {}): Promise<ResetChannelsResponseDto> {
+  const timeout = createTimeoutSignal(ACTION_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchImpl("/api/dashboard/reset-channels", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+      cache: "no-store",
+      signal: timeout.signal,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res, { surface: "dashboard" });
+    }
+    return validateResetChannelsResponse(
+      await parseJsonPayload(
+        res,
+        "Unexpected server response resetting demo channels."
+      )
     );
   } finally {
     timeout.cleanup();

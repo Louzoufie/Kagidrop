@@ -126,11 +126,42 @@ assert.equal(
   "/d/[id] SSR response must never contain #s fragment"
 );
 
-await fetchHtmlCheck("/dashboard", 200);
-await fetchHtmlCheck("/dashboard", 200, {
+const dash = await fetchHtmlCheck("/dashboard", 200);
+assert.ok(
+  dash.body.includes("LSP Telemetry &amp; Demo Ops"),
+  "/dashboard missing LSP Telemetry & Demo Ops SSR heading"
+);
+for (const testId of [
+  "topology-strip",
+  "node-card-buyer",
+  "node-card-lsp",
+  "node-card-seller",
+  "kpi-lsp-fees",
+  "kpi-settled-drops",
+  "kpi-auto-refunds",
+  "drops-telemetry-table",
+  "rebalancer-card",
+  "reset-channels-btn",
+]) {
+  assert.ok(
+    dash.body.includes(`data-testid="${testId}"`),
+    `/dashboard missing data-testid=${testId}`
+  );
+}
+assert.equal(
+  dash.body.includes("#s="),
+  false,
+  "/dashboard SSR response must never contain #s fragment"
+);
+const dash2 = await fetchHtmlCheck("/dashboard", 200, {
   purpose: "prefetch",
   "next-router-prefetch": "1",
 });
+assert.notEqual(
+  dash.nonce,
+  dash2.nonce,
+  "Consecutive /dashboard requests reused nonce"
+);
 await fetchHtmlCheck("/nonexistent-404", 404);
 
 const iconRes = await fetch(`${baseUrl}/icon.svg`);

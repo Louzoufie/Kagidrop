@@ -11,9 +11,25 @@ import {
 } from "react";
 import { useReducedMotion } from "motion/react";
 
+export type SpotlightCardSurfaceVariant = "raised" | "surface";
+export type SpotlightCardBorderVariant = "hairline" | "brass";
+
 export interface SpotlightCardProps extends HTMLAttributes<HTMLDivElement> {
   children: ReactNode;
+  surfaceVariant?: SpotlightCardSurfaceVariant;
+  borderVariant?: SpotlightCardBorderVariant;
+  radiusClassName?: string;
 }
+
+const SURFACE_VARIANT_CLASSES: Record<SpotlightCardSurfaceVariant, string> = {
+  raised: "bg-bg-raised",
+  surface: "bg-bg-surface",
+};
+
+const BORDER_VARIANT_CLASSES: Record<SpotlightCardBorderVariant, string> = {
+  hairline: "border-border-hairline",
+  brass: "border-accent-brass",
+};
 
 /**
  * React Bits primitive #3 (`DESIGN.md`): restrained `1px` neutral hairline highlight
@@ -23,6 +39,9 @@ export interface SpotlightCardProps extends HTMLAttributes<HTMLDivElement> {
 export function SpotlightCard({
   children,
   className,
+  surfaceVariant = "raised",
+  borderVariant = "hairline",
+  radiusClassName = "rounded-[8px]",
   onPointerEnter,
   onPointerLeave,
   onPointerMove,
@@ -37,8 +56,9 @@ export function SpotlightCard({
   const pendingCoordsRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const [hovered, setHovered] = useState(false);
   const [focusVisibleWithin, setFocusVisibleWithin] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
 
-  const allowPointerSweep = prefersReducedMotion === false;
+  const allowPointerSweep = hydrated && prefersReducedMotion === false;
 
   const cancelPendingRaf = useCallback(() => {
     if (rafRef.current !== null) {
@@ -48,7 +68,10 @@ export function SpotlightCard({
     pendingCoordsRef.current = null;
   }, []);
 
-  useEffect(() => cancelPendingRaf, [cancelPendingRaf]);
+  useEffect(() => {
+    setHydrated(true);
+    return cancelPendingRaf;
+  }, [cancelPendingRaf]);
 
   function scheduleSpotlightCoords(event: PointerEvent<HTMLDivElement>) {
     if (!allowPointerSweep || !cardRef.current) {
@@ -122,7 +145,10 @@ export function SpotlightCard({
         onBlur?.(event);
       }}
       className={[
-        "relative overflow-hidden rounded-[8px] border border-border-hairline bg-bg-raised",
+        "relative overflow-hidden border",
+        radiusClassName,
+        BORDER_VARIANT_CLASSES[borderVariant],
+        SURFACE_VARIANT_CLASSES[surfaceVariant],
         className,
       ]
         .filter(Boolean)
@@ -155,7 +181,7 @@ export function SpotlightCard({
         />
       ) : null}
 
-      <div className="relative z-10">{children}</div>
+      <div className="relative z-10 h-full">{children}</div>
     </div>
   );
 }
