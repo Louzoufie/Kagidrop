@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::AppConfig;
 use crate::application::state_coordinator::{
-    DropStateCoordinator, StateTransitionRequest, current_unix_secs, is_ttl_expired,
-    recover_preimage_from_buyer_payment,
+    DropStateCoordinator, StateTransitionRequest, current_unix_secs,
+    is_transient_fiber_transport_error, is_ttl_expired, recover_preimage_from_buyer_payment,
 };
 use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
@@ -25,6 +25,12 @@ pub const SETTLE_SLA_DURATION: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_DROP_CHECKS: usize = 16;
 const MAX_CONCURRENT_BACKGROUND_TICKS: usize = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelInvoiceOutcome {
+    Cancelled,
+    TransientFailure,
+    NonTransientRpcError,
+}
 /// RAII guard releasing `drop_id` from `in_flight` on early return or panic.
 struct InFlightGuard {
     drop_id: DropId,
@@ -213,33 +219,40 @@ impl SettlementWatcher {
         payment_hash: &str,
         is_demo: bool,
         context: &str,
-    ) -> Result<(), ()> {
+    ) -> CancelInvoiceOutcome {
         match tokio::time::timeout(
             SETTLE_SLA_DURATION,
             self.fiber_gateway.seller_cancel_invoice(payment_hash),
         )
         .await
         {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => CancelInvoiceOutcome::Cancelled,
             Ok(Err(err)) => {
                 let scrubbed = redact_sensitive_text(&err.to_string());
+                let transient = is_transient_fiber_transport_error(&err);
                 tracing::warn!(
                     drop_id = %drop_id,
                     is_demo,
                     context,
+                    transient,
                     error = %scrubbed,
                     "seller_cancel_invoice failed"
                 );
-                Err(())
+                if transient {
+                    CancelInvoiceOutcome::TransientFailure
+                } else {
+                    CancelInvoiceOutcome::NonTransientRpcError
+                }
             }
             Err(_) => {
                 tracing::warn!(
                     drop_id = %drop_id,
                     is_demo,
                     context,
+                    transient = true,
                     "seller_cancel_invoice exceeded 3s SLA timeout"
                 );
-                Err(())
+                CancelInvoiceOutcome::TransientFailure
             }
         }
     }
@@ -465,7 +478,7 @@ impl SettlementWatcher {
                 "ttl_expired_received",
             )
             .await
-            .is_ok()
+            == CancelInvoiceOutcome::Cancelled
         {
             self.state_coordinator
                 .commit_transition_locked(
@@ -500,12 +513,15 @@ impl SettlementWatcher {
                     "open_past_expiry",
                 )
                 .await
-                .is_err()
+                != CancelInvoiceOutcome::Cancelled
             {
                 return Ok(());
             }
         } else if invoice_status == FiberInvoiceStatus::Expired {
-            let _ = self
+            // Fiber v0.11.0 does not auto-clean expired Hold Invoices; when the drop is Held
+            // (TLCs may still be locked), retry transient RPC/timeout errors across 500ms ticks
+            // instead of prematurely finalizing SQLite.
+            let outcome = self
                 .cancel_invoice_with_sla(
                     &fresh.drop_id,
                     &fresh.payment_hash,
@@ -513,6 +529,9 @@ impl SettlementWatcher {
                     "best_effort_expired",
                 )
                 .await;
+            if fresh.status == DropStatus::Held && outcome == CancelInvoiceOutcome::TransientFailure {
+                return Ok(());
+            }
         }
 
         let target_status = if invoice_status == FiberInvoiceStatus::Cancelled {
@@ -659,7 +678,7 @@ impl SettlementWatcher {
                 "received_cutoff_or_missing_k",
             )
             .await
-            .is_ok()
+            == CancelInvoiceOutcome::Cancelled
         {
             let target_status = if now_unix >= fresh.expiry_unix {
                 DropStatus::Expired

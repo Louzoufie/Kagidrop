@@ -9,6 +9,7 @@ import {
   StatusBanner,
 } from "@/components/ui/primitives";
 import type { DropStatus } from "@/lib/api-client";
+import { resolveHoldInvoiceControls } from "@/lib/buyer-vault-state";
 import { formatExpiryCountdown } from "@/lib/expiry";
 import { formatUdtTwoDecimals } from "@/lib/pricing";
 import { useClipboardFeedback } from "@/lib/use-clipboard-feedback";
@@ -30,19 +31,6 @@ export interface HoldInvoiceCardProps {
 }
 
 export const formatBuyerExpiryLabel = formatExpiryCountdown;
-
-function getPayCtaLabel(
-  status: DropStatus,
-  isLocallyExpired: boolean,
-  isPaying: boolean
-): string {
-  if (isPaying && status === "Pending") return "Submitting payment...";
-  if (status === "Held") return "Payment locked in flight";
-  if (status === "Settled") return "Invoice settled";
-  if (status === "Cancelled") return "Drop cancelled";
-  if (status === "Expired" || isLocallyExpired) return "Hold Invoice expired";
-  return "Pay with Demo Buyer Wallet";
-}
 
 /**
  * Buyer settlement panel displaying the 3-cell UDT breakdown, `80x80px` QR code
@@ -71,22 +59,27 @@ export function HoldInvoiceCard({
   const feeFormatted = formatUdtTwoDecimals(BigInt(feeBase));
   const totalFormatted = formatUdtTwoDecimals(BigInt(buyerTotalBase));
 
-  const isLocallyExpired =
-    status === "Pending" && Number.isFinite(expiresAt) && expiresAt <= nowSec;
-  const isClosedDrop =
-    status === "Cancelled" || status === "Expired" || isLocallyExpired;
+  const {
+    isLocallyExpired,
+    isClosedDrop,
+    canPay,
+    canCopyInvoice,
+    showPayMessages,
+    payCtaLabel,
+  } = resolveHoldInvoiceControls({
+    status,
+    expiresAt,
+    nowSec,
+    manifestVerified,
+    saltValid,
+    isPaying,
+  });
   const qrPayloadWithinLimit =
     new TextEncoder().encode(holdInvoice).length <= 2953;
   const expiryLabel = formatExpiryCountdown(status, expiresAt, nowSec);
-  const canPay =
-    manifestVerified &&
-    saltValid &&
-    status === "Pending" &&
-    !isLocallyExpired &&
-    !isPaying;
 
   async function handleCopyInvoice() {
-    if (!manifestVerified || isClosedDrop) {
+    if (!canCopyInvoice) {
       clearCopyError();
       return;
     }
@@ -247,21 +240,21 @@ export function HoldInvoiceCard({
       <PrimaryButton
         data-testid="demo-pay-btn"
         disabled={!canPay}
-        aria-busy={isPaying ? "true" : undefined}
+        aria-busy={isPaying && showPayMessages ? "true" : undefined}
         onClick={onDemoPay}
         className="w-full"
       >
         <Lock size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span>{getPayCtaLabel(status, isLocallyExpired, isPaying)}</span>
+        <span>{payCtaLabel}</span>
       </PrimaryButton>
 
-      {payNotice ? (
+      {showPayMessages && payNotice ? (
         <StatusBanner variant="warning" role="status">
           <p className="text-[13px] leading-[1.45]">{payNotice}</p>
         </StatusBanner>
       ) : null}
 
-      {payError ? (
+      {showPayMessages && payError ? (
         <StatusBanner variant="destructive" role="alert">
           <p className="text-[13px] leading-[1.45]">{payError}</p>
         </StatusBanner>

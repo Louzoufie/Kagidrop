@@ -5,6 +5,7 @@ import {
   StatusBanner,
 } from "@/components/ui/primitives";
 import type { PublicDropMetadataDto } from "@/lib/api-client";
+import { resolveBuyerStatusBannerConfig } from "@/lib/buyer-vault-state";
 import { formatFileSize } from "@/lib/file-validation";
 import type { SaltParseResult } from "@/lib/salt";
 import { formatShortHash } from "@/lib/zip-filter";
@@ -53,6 +54,15 @@ export function BuyerStatusBanners({
 }: BuyerStatusBannersProps) {
   const { manifest } = drop;
   const settledPreimageHex = drop.settled_preimage_hex;
+  const primaryBanner = resolveBuyerStatusBannerConfig({
+    status: drop.status,
+    manifestVerified,
+    isLocallyExpired,
+    decryptStatus: decryptState.status,
+    effectiveSaltOk,
+    settledPreimageHex,
+    canReissue: drop.can_reissue,
+  });
   const showMobileOomBanner =
     manifestVerified &&
     manifest.plaintext_size_bytes > MOBILE_OOM_THRESHOLD_BYTES &&
@@ -61,77 +71,21 @@ export function BuyerStatusBanners({
 
   return (
     <>
-      {manifestVerified && drop.status === "Cancelled" ? (
+      {primaryBanner ? (
         <StatusBanner
-          variant="destructive"
-          role="alert"
-          title="Atomic Drop cancelled"
+          variant={primaryBanner.variant}
+          role={primaryBanner.role}
+          title={primaryBanner.title}
         >
-          <p className="text-[13px] leading-[1.45]">
-            This Hold Invoice was cancelled and 100% of any locked UDT remains
-            safely in the Buyer channel.
-          </p>
-        </StatusBanner>
-      ) : manifestVerified &&
-        (drop.status === "Expired" || isLocallyExpired) &&
-        decryptState.status !== "decrypted" ? (
-        <StatusBanner
-          variant="warning"
-          role="status"
-          title="Hold Invoice expired"
-        >
-          <p className="text-[13px] leading-[1.45]">
-            The 24-hour invoice window elapsed before settlement. Ask the Seller
-            to reissue or recreate the drop.
-          </p>
-        </StatusBanner>
-      ) : manifestVerified &&
-        drop.status === "Held" &&
-        decryptState.status !== "decrypted" ? (
-        <StatusBanner
-          variant="warning"
-          role="status"
-          title="Payment locked in flight"
-        >
-          <p className="text-[13px] leading-[1.45]">
-            A Fiber TLC is currently held for this invoice while settlement
-            finalizes.
-          </p>
-        </StatusBanner>
-      ) : manifestVerified &&
-        drop.status === "Settled" &&
-        !effectiveSaltOk &&
-        decryptState.status === "idle" ? (
-        <StatusBanner
-          variant="positive"
-          role="status"
-          title="Hold Invoice settled"
-        >
-          <p className="text-[13px] leading-[1.45]">
-            Preimage revealed. Paste the #s salt below or expand Manual Offline
-            Decrypt to verify and save the file.
-          </p>
-        </StatusBanner>
-      ) : manifestVerified &&
-        drop.status === "Settled" &&
-        !settledPreimageHex &&
-        effectiveSaltOk &&
-        decryptState.status === "idle" ? (
-        <StatusBanner
-          variant="warning"
-          role="status"
-          title="Hold Invoice settled — awaiting preimage sync"
-        >
-          <p className="text-[13px] leading-[1.45]">
-            Settlement succeeded, but the revealed preimage is still syncing.
-            Retry shortly or paste Preimage (K) inside Manual Offline Decrypt.
-          </p>
-          <div className="mt-3">
-            <SecondaryButton onClick={onRefreshMetadata}>
-              <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
-              <span>Retry sync</span>
-            </SecondaryButton>
-          </div>
+          <p className="text-[13px] leading-[1.45]">{primaryBanner.body}</p>
+          {primaryBanner.showRetrySync ? (
+            <div className="mt-3">
+              <SecondaryButton onClick={onRefreshMetadata}>
+                <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
+                <span>Retry sync</span>
+              </SecondaryButton>
+            </div>
+          ) : null}
         </StatusBanner>
       ) : null}
 

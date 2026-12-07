@@ -18,37 +18,12 @@ import {
   extractSaltFromManualInput,
 } from "@/lib/salt";
 import { subscribeDropEvents } from "@/lib/sse";
-import { STATUS_RANK, type VaultLoadState } from "./buyer-types";
+import { isMonotonicDropRegression } from "@/lib/buyer-vault-state";
+import type { VaultLoadState } from "./buyer-types";
 
 export interface UseBuyerDropSessionOptions {
   dropId: string;
   onManifestInvalidated?: () => void;
-}
-
-function isMonotonicRegression(
-  prev: PublicDropMetadataDto | null,
-  nextStatus: DropStatus,
-  reconciledDrop?: PublicDropMetadataDto
-): boolean {
-  if (!prev) {
-    return false;
-  }
-  const prevRank = STATUS_RANK[prev.status];
-  const nextRank = STATUS_RANK[nextStatus];
-
-  if (prev.status === "Settled" || prev.status === "Cancelled") {
-    return nextStatus !== prev.status;
-  }
-
-  if (prev.status === "Expired" && nextStatus === "Pending") {
-    const isGenuineReissue =
-      Boolean(reconciledDrop) &&
-      (reconciledDrop!.expires_at !== prev.expires_at ||
-        reconciledDrop!.hold_invoice !== prev.hold_invoice);
-    return !isGenuineReissue;
-  }
-
-  return nextRank < prevRank;
 }
 
 /**
@@ -276,7 +251,7 @@ export function useBuyerDropSession({
       }
 
       const previousDrop = latestDropRef.current;
-      if (isMonotonicRegression(previousDrop, status, reconciledDrop)) {
+      if (isMonotonicDropRegression(previousDrop, status, reconciledDrop)) {
         return;
       }
 
@@ -317,6 +292,10 @@ export function useBuyerDropSession({
           : (reconciledDrop?.settled_preimage_hex ??
             previousDrop?.settled_preimage_hex ??
             null);
+
+      if (reconciledDrop) {
+        setNowSec(Math.floor(Date.now() / 1000));
+      }
 
       setState((prev) => {
         if (prev.phase !== "ready") {
@@ -594,7 +573,11 @@ export function useBuyerDropSession({
               preimageHex: fresh.settled_preimage_hex,
               drop: fresh,
             });
-            if (isAlreadyInflight && fresh.status === "Pending") {
+            if (
+              isAlreadyInflight &&
+              fresh.status === "Pending" &&
+              prevStatusRef.current === "Pending"
+            ) {
               keepPayLocked = true;
             }
           } catch {
@@ -606,8 +589,10 @@ export function useBuyerDropSession({
               mountedRef.current &&
               activeDropIdRef.current === targetDropId
             ) {
-              payingRef.current = keepPayLocked;
-              setIsPaying(keepPayLocked);
+              const lockPay =
+                keepPayLocked && prevStatusRef.current === "Pending";
+              payingRef.current = lockPay;
+              setIsPaying(lockPay);
             }
           }
           return;

@@ -59,6 +59,8 @@ pub fn is_transient_fiber_transport_error(err: &DomainError) -> bool {
     match err {
         DomainError::UpstreamRpc(msg) => {
             msg.contains("transport error:")
+                || msg.contains("HTTP 429")
+                || msg.contains("HTTP 500")
                 || msg.contains("HTTP 502")
                 || msg.contains("HTTP 503")
                 || msg.contains("HTTP 504")

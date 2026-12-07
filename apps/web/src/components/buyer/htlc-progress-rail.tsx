@@ -3,8 +3,13 @@
 import { AlertCircle, Ban, Check, Clock } from "lucide-react";
 import { motion } from "motion/react";
 import type { DropStatus } from "@/lib/api-client";
+import {
+  resolveHtlcRailState,
+  type BuyerDecryptPhase,
+  type StepVisualState,
+} from "@/lib/buyer-vault-state";
 
-export type HtlcDecryptionPhase = "idle" | "decrypting" | "decrypted" | "failed";
+export type HtlcDecryptionPhase = BuyerDecryptPhase;
 
 export interface HtlcProgressRailProps {
   status: DropStatus | null;
@@ -12,14 +17,6 @@ export interface HtlcProgressRailProps {
   decryptionState: HtlcDecryptionPhase;
   isLocallyExpired?: boolean;
 }
-
-type StepVisualState =
-  | "done"
-  | "active"
-  | "cancelled"
-  | "expired"
-  | "failed"
-  | "waiting";
 
 const STEP_LABELS = [
   "1. Created",
@@ -45,67 +42,6 @@ const STEP_HIGHLIGHT_BORDER: Record<StepVisualState, string> = {
   failed: "border-status-destructive",
   waiting: "border-border-hairline",
 };
-
-function resolveRailState({
-  status,
-  wasHeld,
-  decryptionState,
-  isLocallyExpired,
-}: HtlcProgressRailProps): {
-  steps: [StepVisualState, StepVisualState, StepVisualState, StepVisualState];
-  currentStepIndex: number;
-} {
-  const effectiveStatus =
-    status === "Pending" && isLocallyExpired ? "Expired" : status;
-
-  if (effectiveStatus === null || effectiveStatus === "Pending") {
-    return {
-      steps: ["active", "waiting", "waiting", "waiting"],
-      currentStepIndex: 0,
-    };
-  }
-
-  if (effectiveStatus === "Held") {
-    return {
-      steps: ["done", "active", "waiting", "waiting"],
-      currentStepIndex: 1,
-    };
-  }
-
-  if (effectiveStatus === "Settled") {
-    if (decryptionState === "decrypted") {
-      return {
-        steps: ["done", "done", "done", "done"],
-        currentStepIndex: 3,
-      };
-    }
-    if (decryptionState === "failed") {
-      return {
-        steps: ["done", "done", "done", "failed"],
-        currentStepIndex: 3,
-      };
-    }
-    return {
-      steps: ["done", "done", "done", "active"],
-      currentStepIndex: 3,
-    };
-  }
-
-  const closedState: StepVisualState =
-    effectiveStatus === "Cancelled" ? "cancelled" : "expired";
-
-  if (wasHeld) {
-    return {
-      steps: ["done", closedState, "waiting", "waiting"],
-      currentStepIndex: 1,
-    };
-  }
-
-  return {
-    steps: [closedState, "waiting", "waiting", "waiting"],
-    currentStepIndex: 0,
-  };
-}
 
 function renderStepBadge(stepIndex: number, state: StepVisualState) {
   if (state === "done") {
@@ -168,7 +104,7 @@ function renderStepBadge(stepIndex: number, state: StepVisualState) {
  * Pairs non-color icons + explicit state tags with `aria-current="step"` and `motion/react` `layoutId`.
  */
 export function HtlcProgressRail(props: HtlcProgressRailProps) {
-  const { steps, currentStepIndex } = resolveRailState(props);
+  const { steps, currentStepIndex } = resolveHtlcRailState(props);
 
   return (
     <section

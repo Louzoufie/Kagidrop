@@ -5,6 +5,7 @@ import { Lock, ShieldAlert } from "lucide-react";
 import { BlenderStateVignette } from "@/components/ui/blender-state-vignette";
 import { StatusBanner } from "@/components/ui/primitives";
 import type { DropStatus } from "@/lib/api-client";
+import { resolveHoldInvoiceControls } from "@/lib/buyer-vault-state";
 import { formatExpiryCountdown } from "@/lib/expiry";
 import { formatFileSize } from "@/lib/file-validation";
 import {
@@ -82,14 +83,14 @@ export function BuyerDeliveryVault({ dropId }: BuyerDeliveryVaultProps) {
   const { drop, verification } = session.state;
   const manifestVerified = verification.ok;
   const { manifest } = drop;
-  const isLocallyExpired =
-    drop.status === "Pending" &&
-    Number.isFinite(drop.expires_at) &&
-    drop.expires_at <= session.nowSec;
-  const isClosedDrop =
-    drop.status === "Cancelled" ||
-    drop.status === "Expired" ||
-    isLocallyExpired;
+  const { isLocallyExpired, isClosedDrop } = resolveHoldInvoiceControls({
+    status: drop.status,
+    expiresAt: drop.expires_at,
+    nowSec: session.nowSec,
+    manifestVerified,
+    saltValid: session.effectiveSalt.ok,
+    isPaying: session.isPaying,
+  });
 
   const railDecryptionPhase: HtlcDecryptionPhase =
     decrypt.decryptState.status === "decrypted"

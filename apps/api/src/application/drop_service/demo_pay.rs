@@ -9,7 +9,8 @@ use crate::domain::models::{DropId, DropRecord, DropStatus, FiberPaymentStatus};
 
 use super::{
     DEMO_PAY_GET_PAYMENT_TIMEOUT, DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD,
-    DEMO_PAY_MAX_FEE_OVERHEAD_BASE, DEMO_PAY_PRUNE_COOLDOWN, DemoPayInflightEntry, DropService,
+    DEMO_PAY_MAX_FEE_OVERHEAD_BASE, DEMO_PAY_PRUNE_COOLDOWN, DemoInflightKind,
+    DemoPayInflightEntry, DropService,
 };
 
 impl DropService {
@@ -45,68 +46,20 @@ impl DropService {
             ));
         };
 
-        self.validate_demo_pay_window(&record, now_unix).await?;
+        self.validate_demo_action_window(&record, now_unix, "demo-pay")
+            .await?;
 
         let inflight_key = (drop_id.clone(), record.expiry_unix);
 
         // 3. Sequential sub-500ms duplicate guard keyed by `(DropId, expiry_unix)`.
-        let (already_inflight, prune_cutoff_seq) = {
-            let mut guard = self.demo_pay_inflight.lock().await;
-            if guard.entries.len() >= DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD {
-                guard.entries.retain(|(_, exp), _| now_unix < *exp);
-            }
-            let contains = guard.entries.contains_key(&inflight_key);
-            let should_prune = guard.entries.len() >= DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD
-                && guard
-                    .last_prune
-                    .is_none_or(|t| t.elapsed() >= DEMO_PAY_PRUNE_COOLDOWN);
-            let cutoff_seq = if should_prune {
-                Some(guard.next_seq)
-            } else {
-                None
-            };
-            (contains, cutoff_seq)
-        };
-
-        if already_inflight {
-            let check = tokio::time::timeout(
-                DEMO_PAY_GET_PAYMENT_TIMEOUT,
-                self.fiber_gateway.buyer_get_payment(&record.payment_hash),
-            )
-            .await;
-            match check {
-                Ok(Ok(res)) if res.status == FiberPaymentStatus::Failed => {
-                    self.demo_pay_inflight
-                        .lock()
-                        .await
-                        .entries
-                        .remove(&inflight_key);
-                }
-                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
-                    return Err(DomainError::AlreadyInflight(format!(
-                        "drop {drop_id} demo-pay is already in flight"
-                    )));
-                }
-            }
-        }
-
-        if let Some(cutoff_seq) = prune_cutoff_seq
-            && let Ok(active_drops) = self.drop_repo.list_active_drops().await
-        {
-            let active_pending: HashSet<(DropId, i64)> = active_drops
-                .into_iter()
-                .filter(|d| {
-                    d.status == DropStatus::Pending
-                        && !is_ttl_expired(d.created_at, self.config.blob_ttl_secs, now_unix)
-                })
-                .map(|d| (d.drop_id, d.expiry_unix))
-                .collect();
-            let mut guard = self.demo_pay_inflight.lock().await;
-            guard.last_prune = Some(Instant::now());
-            guard
-                .entries
-                .retain(|key, entry| entry.seq >= cutoff_seq || active_pending.contains(key));
-        }
+        self.check_and_prune_demo_inflight(
+            &drop_id,
+            &record.payment_hash,
+            &inflight_key,
+            now_unix,
+            "demo-pay",
+        )
+        .await?;
 
         let fee_base = record.fee_base.parse::<u64>().map_err(|err| {
             DomainError::Internal(format!(
@@ -123,16 +76,11 @@ impl DropService {
         let rebalance_read = self.rebalance_lock.clone().read_owned().await;
         let waited_secs = i64::try_from(wait_start.elapsed().as_secs()).unwrap_or(i64::MAX);
         let now_after = now_unix.saturating_add(waited_secs);
-        self.validate_demo_pay_window(&record, now_after).await?;
+        self.validate_demo_action_window(&record, now_after, "demo-pay")
+            .await?;
 
-        {
-            let mut guard = self.demo_pay_inflight.lock().await;
-            let seq = guard.next_seq;
-            guard.next_seq = guard.next_seq.saturating_add(1);
-            guard
-                .entries
-                .insert(inflight_key.clone(), DemoPayInflightEntry { seq });
-        }
+        self.insert_demo_inflight(inflight_key.clone(), DemoInflightKind::DemoPay)
+            .await;
 
         let fiber_gateway = Arc::clone(&self.fiber_gateway);
         let demo_pay_inflight = Arc::clone(&self.demo_pay_inflight);
@@ -204,28 +152,29 @@ impl DropService {
         }
     }
 
-    async fn validate_demo_pay_window(
+    pub(super) async fn validate_demo_action_window(
         &self,
         record: &DropRecord,
         now_unix: i64,
+        action_name: &str,
     ) -> Result<(), DomainError> {
         if is_ttl_expired(record.created_at, self.config.blob_ttl_secs, now_unix) {
-            self.remove_inflight_for_drop(&record.drop_id).await;
+            self.remove_demo_pay_inflight_for_drop(&record.drop_id).await;
             return Err(DomainError::NotFound(
                 "Requested drop has expired".to_string(),
             ));
         }
 
         if record.status != DropStatus::Pending {
-            self.remove_inflight_for_drop(&record.drop_id).await;
+            self.remove_demo_pay_inflight_for_drop(&record.drop_id).await;
             return Err(DomainError::Conflict(format!(
-                "drop {} cannot initiate demo-pay from status {:?}",
+                "drop {} cannot initiate {action_name} from status {:?}",
                 record.drop_id, record.status
             )));
         }
 
         if now_unix >= record.expiry_unix {
-            self.remove_inflight_for_drop(&record.drop_id).await;
+            self.remove_demo_pay_inflight_for_drop(&record.drop_id).await;
             return Err(DomainError::Conflict(
                 "Hold Invoice has already expired".to_string(),
             ));
@@ -242,11 +191,117 @@ impl DropService {
         Ok(())
     }
 
+    pub(super) async fn check_and_prune_demo_inflight(
+        &self,
+        drop_id: &DropId,
+        payment_hash: &str,
+        inflight_key: &(DropId, i64),
+        now_unix: i64,
+        action_name: &str,
+    ) -> Result<(), DomainError> {
+        let (existing_kind, prune_cutoff_seq) = {
+            let mut guard = self.demo_pay_inflight.lock().await;
+            if guard.entries.len() >= DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD {
+                guard.entries.retain(|(_, exp), entry| {
+                    now_unix < *exp || entry.kind == DemoInflightKind::DemoTimeout
+                });
+            }
+            let kind = guard.entries.get(inflight_key).map(|entry| entry.kind);
+            let should_prune = guard.entries.len() >= DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD
+                && guard
+                    .last_prune
+                    .is_none_or(|t| t.elapsed() >= DEMO_PAY_PRUNE_COOLDOWN);
+            let cutoff_seq = if should_prune {
+                Some(guard.next_seq)
+            } else {
+                None
+            };
+            (kind, cutoff_seq)
+        };
+
+        match existing_kind {
+            Some(DemoInflightKind::DemoTimeout) => {
+                return Err(DomainError::AlreadyInflight(format!(
+                    "drop {drop_id} demo-timeout simulation is already in flight"
+                )));
+            }
+            Some(DemoInflightKind::DemoPay) => {
+                let check = tokio::time::timeout(
+                    DEMO_PAY_GET_PAYMENT_TIMEOUT,
+                    self.fiber_gateway.buyer_get_payment(payment_hash),
+                )
+                .await;
+                match check {
+                    Ok(Ok(res)) if res.status == FiberPaymentStatus::Failed => {
+                        let mut guard = self.demo_pay_inflight.lock().await;
+                        if guard
+                            .entries
+                            .get(inflight_key)
+                            .is_some_and(|e| e.kind == DemoInflightKind::DemoPay)
+                        {
+                            guard.entries.remove(inflight_key);
+                        }
+                    }
+                    Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                        return Err(DomainError::AlreadyInflight(format!(
+                            "drop {drop_id} {action_name} is already in flight"
+                        )));
+                    }
+                }
+            }
+            None => {}
+        }
+
+        if let Some(cutoff_seq) = prune_cutoff_seq
+            && let Ok(active_drops) = self.drop_repo.list_active_drops().await
+        {
+            let active_pending: HashSet<(DropId, i64)> = active_drops
+                .into_iter()
+                .filter(|d| {
+                    d.status == DropStatus::Pending
+                        && !is_ttl_expired(d.created_at, self.config.blob_ttl_secs, now_unix)
+                })
+                .map(|d| (d.drop_id, d.expiry_unix))
+                .collect();
+            let mut guard = self.demo_pay_inflight.lock().await;
+            guard.last_prune = Some(Instant::now());
+            guard.entries.retain(|key, entry| {
+                entry.seq >= cutoff_seq
+                    || entry.kind == DemoInflightKind::DemoTimeout
+                    || active_pending.contains(key)
+            });
+        }
+
+        Ok(())
+    }
+
+    pub(super) async fn insert_demo_inflight(
+        &self,
+        inflight_key: (DropId, i64),
+        kind: DemoInflightKind,
+    ) -> u64 {
+        let mut guard = self.demo_pay_inflight.lock().await;
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        guard
+            .entries
+            .insert(inflight_key, DemoPayInflightEntry { seq, kind });
+        seq
+    }
+
     pub(super) async fn remove_inflight_for_drop(&self, drop_id: &DropId) {
         self.demo_pay_inflight
             .lock()
             .await
             .entries
             .retain(|(id, _), _| id != drop_id);
+    }
+
+    pub(super) async fn remove_demo_pay_inflight_for_drop(&self, drop_id: &DropId) {
+        self.demo_pay_inflight
+            .lock()
+            .await
+            .entries
+            .retain(|(id, _), entry| id != drop_id || entry.kind == DemoInflightKind::DemoTimeout);
     }
 }

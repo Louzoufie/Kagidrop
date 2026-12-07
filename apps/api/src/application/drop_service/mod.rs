@@ -3,9 +3,11 @@
 
 mod create;
 mod demo_pay;
+mod demo_timeout;
 mod lifecycle;
 mod recovery;
 
+pub use demo_timeout::DemoTimeoutOutcome;
 pub use lifecycle::ReissueDropOutput;
 pub use recovery::{StartupRecoveryReport, run_startup_recovery};
 
@@ -31,9 +33,18 @@ const DEMO_PAY_MAX_FEE_OVERHEAD_BASE: u64 = 1_000;
 const DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD: usize = 64;
 const DEMO_PAY_PRUNE_COOLDOWN: Duration = Duration::from_secs(5);
 const DEMO_PAY_GET_PAYMENT_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_DEMO_TIMEOUT_HOLD_DURATION: Duration = Duration::from_millis(1_500);
+const DEFAULT_DEMO_TIMEOUT_OVERALL_DEADLINE: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DemoInflightKind {
+    DemoPay,
+    DemoTimeout,
+}
 
 pub(super) struct DemoPayInflightEntry {
     seq: u64,
+    kind: DemoInflightKind,
 }
 
 #[derive(Default)]
@@ -130,6 +141,8 @@ pub struct DropService {
     pub(super) attestation_semaphore: Arc<Semaphore>,
     pub(super) rebalance_lock: Arc<RwLock<()>>,
     pub(super) demo_pay_inflight: Arc<Mutex<DemoPayInflightMap>>,
+    pub(super) demo_timeout_hold_duration: Duration,
+    pub(super) demo_timeout_overall_deadline: Duration,
 }
 
 impl DropService {
@@ -177,7 +190,25 @@ impl DropService {
             attestation_semaphore: Arc::new(Semaphore::new(1)),
             rebalance_lock: Arc::new(RwLock::new(())),
             demo_pay_inflight: Arc::new(Mutex::new(DemoPayInflightMap::default())),
+            demo_timeout_hold_duration: DEFAULT_DEMO_TIMEOUT_HOLD_DURATION,
+            demo_timeout_overall_deadline: DEFAULT_DEMO_TIMEOUT_OVERALL_DEADLINE,
         }
+    }
+
+    /// Overrides the `Held` pause duration for `POST /api/drops/{id}/demo-timeout`
+    /// (primarily for deterministic tests).
+    #[must_use]
+    pub fn with_demo_timeout_hold_duration(mut self, duration: Duration) -> Self {
+        self.demo_timeout_hold_duration = duration;
+        self
+    }
+
+    /// Overrides the bounded overall simulation deadline for `POST /api/drops/{id}/demo-timeout`
+    /// (clamped to `>= 10ms`, primarily for deterministic deadline/cleanup tests).
+    #[must_use]
+    pub fn with_demo_timeout_overall_deadline(mut self, deadline: Duration) -> Self {
+        self.demo_timeout_overall_deadline = deadline.max(Duration::from_millis(10));
+        self
     }
 
     /// Attaches a shared `rebalance_lock` so `demo-pay` acquires `.read().await`

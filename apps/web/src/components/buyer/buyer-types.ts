@@ -29,11 +29,3 @@ export type DecryptState =
       code: WebCryptoErrorCode;
       source: "auto" | "manual";
     };
-
-export const STATUS_RANK: Record<DropStatus, number> = {
-  Pending: 0,
-  Held: 1,
-  Expired: 2,
-  Settled: 3,
-  Cancelled: 3,
-};

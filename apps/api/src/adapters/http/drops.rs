@@ -47,6 +47,11 @@ struct DemoPayResponseDto {
 }
 
 #[derive(Serialize)]
+struct DemoTimeoutResponseDto {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
 struct CancelDropResponseDto {
     status: &'static str,
 }
@@ -184,6 +189,44 @@ pub(super) async fn post_demo_pay(
         StatusCode::ACCEPTED,
         resp_headers,
         Json(DemoPayResponseDto { status: "Inflight" }),
+    )
+        .into_response())
+}
+
+pub(super) async fn post_demo_timeout(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let Some(drop_service) = state.drop_service.as_ref() else {
+        return Err(ApiError::from(DomainError::ServiceUnavailable {
+            message: "Demo timeout simulation service is not configured".to_string(),
+            retry_after_secs: Some(5),
+        }));
+    };
+
+    let client_ip = extract_client_ip(&headers, connect_info.map(|ext| ext.0.0));
+    state.demo_pay_rate_limiter.check(client_ip).await?;
+
+    parse_empty_json_object_body(body, "demo-timeout").await?;
+
+    let outcome = drop_service.demo_timeout(&id).await?;
+
+    let resp_headers = [
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    Ok((
+        StatusCode::ACCEPTED,
+        resp_headers,
+        Json(DemoTimeoutResponseDto {
+            status: outcome.status,
+        }),
     )
         .into_response())
 }
