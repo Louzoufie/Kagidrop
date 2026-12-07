@@ -1,4 +1,7 @@
+use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use tokio::sync::OwnedSemaphorePermit;
@@ -17,7 +20,68 @@ use crate::domain::models::{
 use crate::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 use crate::domain::pricing::calculate_pricing;
 
-use super::{CreateDropInput, CreateDropOutput, DropService, WORKER_BUSY_RETRY_AFTER_SECS};
+use super::{
+    AttestationPriorityState, CreateDropInput, CreateDropOutput, DropService,
+    WORKER_BUSY_RETRY_AFTER_SECS,
+};
+
+const DEMO_NEW_INVOICE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// RAII guard marking an interactive `POST /api/drops` request as active/waiting so
+/// `DemoBootstrapper` yields priority on the 1-slot attestation semaphore.
+pub struct InteractivePriorityGuard {
+    priority: Arc<AttestationPriorityState>,
+}
+
+impl InteractivePriorityGuard {
+    fn acquire(priority: Arc<AttestationPriorityState>) -> Self {
+        priority
+            .active_interactive_uploads
+            .fetch_add(1, Ordering::SeqCst);
+        Self { priority }
+    }
+}
+
+impl Drop for InteractivePriorityGuard {
+    fn drop(&mut self) {
+        self.priority
+            .active_interactive_uploads
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl fmt::Debug for InteractivePriorityGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InteractivePriorityGuard").finish()
+    }
+}
+
+/// RAII guard held by `DemoBootstrapper` across a single demo slot attestation.
+///
+/// Clears `demo_attestation_active` and wakes waiting interactive uploads only after the
+/// underlying `OwnedSemaphorePermit` has been released.
+pub struct DemoPermitGuard {
+    permit: Option<OwnedSemaphorePermit>,
+    priority: Arc<AttestationPriorityState>,
+}
+
+impl Drop for DemoPermitGuard {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.priority
+            .demo_attestation_active
+            .store(false, Ordering::SeqCst);
+        self.priority.demo_released_notify.notify_waiters();
+    }
+}
+
+impl fmt::Debug for DemoPermitGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DemoPermitGuard")
+            .field("holds_permit", &self.permit.is_some())
+            .finish()
+    }
+}
 
 impl DropService {
     /// Attempts non-blocking acquisition of the single-slot attestation `Semaphore`.
@@ -31,6 +95,98 @@ impl DropService {
             })
     }
 
+    /// Acquires the 1-slot attestation semaphore for an interactive `POST /api/drops` request.
+    ///
+    /// If `DemoBootstrapper` currently holds the semaphore, waits up to `max_demo_yield` for the
+    /// demo slot to finish and yield; if an interactive upload holds the semaphore, returns
+    /// immediate `HTTP 429 WORKER_BUSY` without waiting.
+    pub async fn acquire_interactive_attestation_permit(
+        &self,
+        max_demo_yield: Duration,
+    ) -> Result<(InteractivePriorityGuard, OwnedSemaphorePermit), DomainError> {
+        let priority_guard =
+            InteractivePriorityGuard::acquire(Arc::clone(&self.attestation_priority));
+        let deadline = tokio::time::Instant::now() + max_demo_yield;
+
+        loop {
+            let mut notified = Box::pin(self.attestation_priority.demo_released_notify.notified());
+            notified.as_mut().enable();
+
+            let (permit_opt, demo_active) = {
+                let _gate = self
+                    .attestation_priority
+                    .acquire_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let permit_opt = self.attestation_semaphore.clone().try_acquire_owned().ok();
+                let demo_active = if permit_opt.is_none() {
+                    self.attestation_priority
+                        .demo_attestation_active
+                        .load(Ordering::SeqCst)
+                } else {
+                    false
+                };
+                (permit_opt, demo_active)
+            };
+
+            if let Some(permit) = permit_opt {
+                return Ok((priority_guard, permit));
+            }
+
+            if !demo_active {
+                return Err(DomainError::WorkerBusy {
+                    retry_after_secs: WORKER_BUSY_RETRY_AFTER_SECS,
+                });
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
+
+        if let Ok(permit) = self.attestation_semaphore.clone().try_acquire_owned() {
+            Ok((priority_guard, permit))
+        } else {
+            Err(DomainError::WorkerBusy {
+                retry_after_secs: WORKER_BUSY_RETRY_AFTER_SECS,
+            })
+        }
+    }
+
+    /// Attempts to acquire the 1-slot attestation semaphore for `DemoBootstrapper`, yielding
+    /// immediately (`None`) whenever any interactive `POST /api/drops` request is active or waiting.
+    pub fn acquire_demo_attestation_permit(&self) -> Option<DemoPermitGuard> {
+        let _gate = self
+            .attestation_priority
+            .acquire_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if self
+            .attestation_priority
+            .active_interactive_uploads
+            .load(Ordering::SeqCst)
+            > 0
+        {
+            return None;
+        }
+
+        let permit = self.attestation_semaphore.clone().try_acquire_owned().ok()?;
+
+        self.attestation_priority
+            .demo_attestation_active
+            .store(true, Ordering::SeqCst);
+
+        Some(DemoPermitGuard {
+            permit: Some(permit),
+            priority: Arc::clone(&self.attestation_priority),
+        })
+    }
+
     /// Executes the full zero-retention attestation, Hold Invoice issuance, blob upload,
     /// volatile `PreimageVault` insertion, and SQLite commit while holding the semaphore permit.
     ///
@@ -39,6 +195,25 @@ impl DropService {
     pub async fn create_drop_with_permit(
         &self,
         permit: OwnedSemaphorePermit,
+        input: CreateDropInput,
+    ) -> Result<CreateDropOutput, DomainError> {
+        self.create_drop_internal(permit, input).await
+    }
+
+    /// Executes zero-retention demo drop creation while owning [`DemoPermitGuard`] inside the
+    /// non-cancellable attestation and commit tasks, keeping `demo_attestation_active = true`
+    /// until the underlying semaphore permit is actually dropped.
+    pub async fn create_demo_drop_with_guard(
+        &self,
+        guard: DemoPermitGuard,
+        input: CreateDropInput,
+    ) -> Result<CreateDropOutput, DomainError> {
+        self.create_drop_internal(guard, input).await
+    }
+
+    async fn create_drop_internal<G: Send + 'static>(
+        &self,
+        permit_guard: G,
         input: CreateDropInput,
     ) -> Result<CreateDropOutput, DomainError> {
         let payload_len = u64::try_from(input.plaintext_buf.len())
@@ -73,10 +248,10 @@ impl DropService {
             expiry_unix,
         };
 
-        let (attest_res, permit) = tokio::task::spawn_blocking(move || {
+        let (attest_res, permit_guard) = tokio::task::spawn_blocking(move || {
             let signing_key = SigningKey::from_bytes(&privkey_bytes);
             let res = attest_and_encrypt(attest_input, &signing_key);
-            (res, permit)
+            (res, permit_guard)
         })
         .await
         .map_err(|err| DomainError::Internal(format!("attestation worker panicked: {err}")))?;
@@ -95,7 +270,7 @@ impl DropService {
         };
 
         tokio::spawn(async move {
-            let _permit = permit;
+            let _permit_guard = permit_guard;
             commit_drop_or_rollback(ctx, attest_out).await
         })
         .await
@@ -124,7 +299,7 @@ async fn commit_drop_or_rollback(
     let effective_expiry_secs = ctx.default_invoice_expiry_secs.saturating_sub(elapsed_secs).max(1);
 
     // Issue Seller Hold Invoice first so RPC failure leaves zero blobs, vault entries, or DB rows.
-    let hold_invoice_created = ctx
+    let invoice_fut = ctx
         .fiber_gateway
         .seller_new_hold_invoice(HoldInvoiceParams {
             amount_udt_base: attest_out.pricing.net_udt_base,
@@ -133,8 +308,16 @@ async fn commit_drop_or_rollback(
             expiry_secs: effective_expiry_secs,
             final_expiry_delta_ms: DEFAULT_FINAL_EXPIRY_DELTA_MS,
             udt_type_script: ctx.udt_type_script,
-        })
-        .await?;
+        });
+    let hold_invoice_created = if ctx.is_demo {
+        tokio::time::timeout(DEMO_NEW_INVOICE_TIMEOUT, invoice_fut)
+            .await
+            .map_err(|_| {
+                DomainError::UpstreamRpc("demo seller_new_hold_invoice timed out".to_string())
+            })??
+    } else {
+        invoice_fut.await?
+    };
 
     let ct_ref = match ctx
         .blob_store

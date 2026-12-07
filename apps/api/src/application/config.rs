@@ -74,6 +74,7 @@ pub struct AppConfig {
     pub rebalancer_mode: RebalancerMode,
     pub max_upload_bytes: u64,
     pub can_reissue_enabled: bool,
+    pub demo_bootstrapper_enabled: bool,
     pub default_invoice_expiry_secs: u64,
     pub settle_safety_margin_secs: u64,
     pub blob_ttl_secs: u64,
@@ -107,6 +108,7 @@ impl fmt::Debug for AppConfig {
             .field("rebalancer_mode", &self.rebalancer_mode)
             .field("max_upload_bytes", &self.max_upload_bytes)
             .field("can_reissue_enabled", &self.can_reissue_enabled)
+            .field("demo_bootstrapper_enabled", &self.demo_bootstrapper_enabled)
             .field(
                 "default_invoice_expiry_secs",
                 &self.default_invoice_expiry_secs,
@@ -402,6 +404,9 @@ impl AppConfig {
             }
         }
 
+        let demo_bootstrapper_enabled =
+            parse_bool(vars, "DEMO_BOOTSTRAPPER_ENABLED", kagidrop_env != "test")?;
+
         Ok(Self {
             kagidrop_env,
             bind_addr,
@@ -410,6 +415,7 @@ impl AppConfig {
             rebalancer_mode,
             max_upload_bytes,
             can_reissue_enabled: parse_bool(vars, "ENABLE_HOLD_INVOICE_REISSUE", false)?,
+            demo_bootstrapper_enabled,
             default_invoice_expiry_secs,
             settle_safety_margin_secs,
             blob_ttl_secs,

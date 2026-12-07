@@ -83,6 +83,15 @@ assert.ok(
   home1.body.includes("Seller Studio"),
   "/ missing Seller Studio SSR heading"
 );
+assert.ok(
+  home1.body.includes('data-testid="demo-drop-cards"'),
+  "/ missing data-testid=demo-drop-cards"
+);
+assert.equal(
+  home1.body.includes("#s="),
+  false,
+  "/ SSR response must never contain #s fragment"
+);
 
 const buyer = await fetchHtmlCheck("/d/demo-drop", 200);
 assert.ok(

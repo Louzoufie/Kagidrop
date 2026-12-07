@@ -14,11 +14,16 @@ use kagidrop_api::adapters::{
     sqlite::SqliteDropRepository,
 };
 use kagidrop_api::application::config::AppConfig;
+use kagidrop_api::application::demo_registry::DemoDropRegistry;
 use kagidrop_api::application::drop_service::{DropService, run_startup_recovery};
 use kagidrop_api::application::state_coordinator::{DropStateCoordinator, current_unix_secs};
-use kagidrop_api::domain::models::StorageBackend;
+use kagidrop_api::application::telemetry_service::TelemetryService;
+use kagidrop_api::domain::models::{RebalancerMode, StorageBackend};
 use kagidrop_api::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
-use kagidrop_api::workers::{settlement_watcher::SettlementWatcher, ttl_sweeper::TtlSweeper};
+use kagidrop_api::workers::{
+    auto_rebalancer::AutoRebalancer, demo_bootstrapper::DemoBootstrapper,
+    settlement_watcher::SettlementWatcher, ttl_sweeper::TtlSweeper,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -79,11 +84,15 @@ async fn main() -> ExitCode {
 
     let preimage_vault: Arc<dyn PreimageVault> = Arc::new(RamPreimageVault::new());
     let rebalance_lock = Arc::new(tokio::sync::RwLock::new(()));
-    let state_coordinator = Arc::new(DropStateCoordinator::new(
-        Arc::clone(&drop_repo),
-        Arc::clone(&preimage_vault),
-        config.can_reissue_enabled,
-    ));
+    let demo_registry = Arc::new(DemoDropRegistry::new());
+    let state_coordinator = Arc::new(
+        DropStateCoordinator::new(
+            Arc::clone(&drop_repo),
+            Arc::clone(&preimage_vault),
+            config.can_reissue_enabled,
+        )
+        .with_demo_registry(Arc::clone(&demo_registry)),
+    );
     let drop_service = Arc::new(
         DropService::new_with_coordinator(
             Arc::clone(&config),
@@ -93,8 +102,14 @@ async fn main() -> ExitCode {
             Arc::clone(&preimage_vault),
             Arc::clone(&state_coordinator),
         )
-        .with_rebalance_lock(rebalance_lock),
+        .with_rebalance_lock(Arc::clone(&rebalance_lock)),
     );
+    let telemetry_service = Arc::new(TelemetryService::new(
+        Arc::clone(&fiber_gateway),
+        Arc::clone(&drop_repo),
+        Arc::clone(&rebalance_lock),
+        config.rebalancer_mode,
+    ));
 
     match run_startup_recovery(
         &config,
@@ -127,6 +142,11 @@ async fn main() -> ExitCode {
         }
     }
 
+    if let Err(err) = TelemetryService::clear_stale_running_status(&drop_repo).await {
+        let safe_err = redact_sensitive_text(&err.to_string());
+        tracing::warn!(error = %safe_err, "failed clearing stale rebalance Running status on startup");
+    }
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let watcher_handle = SettlementWatcher::new(
         Arc::clone(&config),
@@ -146,12 +166,41 @@ async fn main() -> ExitCode {
     .with_fiber_gateway(Arc::clone(&fiber_gateway))
     .with_state_coordinator(Arc::clone(&state_coordinator))
     .spawn(shutdown_rx.clone());
+    let demo_bootstrapper_handle = if config.demo_bootstrapper_enabled {
+        Some(
+            DemoBootstrapper::new(
+                Arc::clone(&config),
+                Arc::clone(&drop_repo),
+                Arc::clone(&drop_service),
+                Arc::clone(&state_coordinator),
+            )
+            .spawn(shutdown_rx.clone()),
+        )
+    } else {
+        None
+    };
+    let auto_rebalancer_handle = if config.rebalancer_mode == RebalancerMode::Auto {
+        Some(
+            AutoRebalancer::new(
+                Arc::clone(&fiber_gateway),
+                Arc::clone(&drop_repo),
+                Arc::clone(&rebalance_lock),
+                Arc::clone(state_coordinator.transition_notifier()),
+                config.rebalancer_mode,
+                shutdown_rx.clone(),
+            )
+            .spawn(),
+        )
+    } else {
+        None
+    };
 
     let bind_addr = config.bind_addr.clone();
     let app = build_router_with_deps(
         RouterDeps::new(Arc::clone(&config))
             .with_storage(blob_store, drop_repo)
             .with_drop_service(drop_service)
+            .with_telemetry_service(Arc::clone(&telemetry_service))
             .with_shutdown_rx(shutdown_rx),
     );
 
@@ -160,7 +209,14 @@ async fn main() -> ExitCode {
         Err(err) => {
             tracing::error!(bind_addr = %bind_addr, error = %err, "failed to bind TCP listener");
             let _ = shutdown_tx.send(true);
-            let _ = tokio::join!(sweeper_handle, watcher_handle);
+            join_workers(
+                sweeper_handle,
+                watcher_handle,
+                demo_bootstrapper_handle,
+                auto_rebalancer_handle,
+                &telemetry_service,
+            )
+            .await;
             return ExitCode::FAILURE;
         }
     };
@@ -184,13 +240,44 @@ async fn main() -> ExitCode {
     .await
     {
         tracing::error!(error = %err, "HTTP server terminated with error");
-        let _ = tokio::join!(sweeper_handle, watcher_handle);
+        join_workers(
+            sweeper_handle,
+            watcher_handle,
+            demo_bootstrapper_handle,
+            auto_rebalancer_handle,
+            &telemetry_service,
+        )
+        .await;
         return ExitCode::FAILURE;
     }
 
-    let _ = tokio::join!(sweeper_handle, watcher_handle);
+    join_workers(
+        sweeper_handle,
+        watcher_handle,
+        demo_bootstrapper_handle,
+        auto_rebalancer_handle,
+        &telemetry_service,
+    )
+    .await;
     tracing::info!("kagidrop-api shutdown complete");
     ExitCode::SUCCESS
+}
+
+async fn join_workers(
+    sweeper_handle: tokio::task::JoinHandle<()>,
+    watcher_handle: tokio::task::JoinHandle<()>,
+    demo_bootstrapper_handle: Option<tokio::task::JoinHandle<()>>,
+    auto_rebalancer_handle: Option<tokio::task::JoinHandle<()>>,
+    telemetry_service: &TelemetryService,
+) {
+    let _ = tokio::join!(sweeper_handle, watcher_handle);
+    if let Some(handle) = demo_bootstrapper_handle {
+        let _ = handle.await;
+    }
+    if let Some(handle) = auto_rebalancer_handle {
+        let _ = handle.await;
+    }
+    telemetry_service.drain_pending_resets().await;
 }
 
 async fn shutdown_signal() {

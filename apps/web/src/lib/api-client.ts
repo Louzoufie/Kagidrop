@@ -8,7 +8,11 @@ import {
   formatByteLimit,
   type AcceptedFileType,
 } from "./file-validation.ts";
-import { isExactAdditivePricing } from "./pricing.ts";
+import {
+  isExactAdditivePricing,
+  MAX_NET_UDT_BASE,
+  MIN_NET_UDT_BASE,
+} from "./pricing.ts";
 import { SALT_B64URL_RE } from "./salt.ts";
 
 export type DropStatus =
@@ -73,6 +77,22 @@ export interface DemoPayResponseDto {
   status: "Inflight";
 }
 
+export interface DemoDropItemDto {
+  drop_id: string;
+  filename: string;
+  file_type: AcceptedFileType;
+  plaintext_size_bytes: number;
+  net_udt_base: string;
+  fee_base: string;
+  buyer_total_base: string;
+  salt_b64url: string;
+  status: "Pending";
+}
+
+export interface DemoDropsResponseDto {
+  drops: DemoDropItemDto[];
+}
+
 export interface PublicDropMetadataDto {
   drop_id: string;
   status: DropStatus;
@@ -107,6 +127,7 @@ const UPLOAD_TIMEOUT_MS = 120_000;
 const ACTION_TIMEOUT_MS = 15_000;
 const STATUS_TIMEOUT_MS = 10_000;
 const MAX_ZIP_ENTRIES = 5_000;
+const MAX_DEMO_DROPS = 16;
 const UNSIGNED_DIGITS_RE = /^\d+$/;
 const LOWERCASE_HEX_64_RE = /^[0-9a-f]{64}$/;
 const VALID_FILE_TYPES = new Set<AcceptedFileType>([
@@ -451,6 +472,95 @@ function validateDemoPayResponse(raw: unknown): DemoPayResponseDto {
   return { status: "Inflight" };
 }
 
+export function validateDemoDropsResponse(raw: unknown): DemoDropsResponseDto {
+  if (!raw || typeof raw !== "object") {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Unexpected server response loading demo drops."
+    );
+  }
+  const obj = raw as { drops?: unknown };
+  if (!Array.isArray(obj.drops) || obj.drops.length > MAX_DEMO_DROPS) {
+    throw new KagiDropApiError(
+      502,
+      "INVALID_RESPONSE",
+      "Demo drops payload must include a bounded drops array."
+    );
+  }
+
+  const seenIds = new Set<string>();
+  const validated: DemoDropItemDto[] = [];
+  for (const item of obj.drops) {
+    if (!item || typeof item !== "object") {
+      throw new KagiDropApiError(
+        502,
+        "INVALID_RESPONSE",
+        "Demo drops payload failed validation."
+      );
+    }
+    const drop = item as Partial<DemoDropItemDto>;
+    if (
+      typeof drop.drop_id !== "string" ||
+      drop.drop_id !== drop.drop_id.trim() ||
+      drop.drop_id.length === 0 ||
+      seenIds.has(drop.drop_id) ||
+      typeof drop.filename !== "string" ||
+      drop.filename.trim().length === 0 ||
+      typeof drop.file_type !== "string" ||
+      !VALID_FILE_TYPES.has(drop.file_type as AcceptedFileType) ||
+      typeof drop.plaintext_size_bytes !== "number" ||
+      !Number.isSafeInteger(drop.plaintext_size_bytes) ||
+      drop.plaintext_size_bytes < 0 ||
+      typeof drop.net_udt_base !== "string" ||
+      !UNSIGNED_DIGITS_RE.test(drop.net_udt_base) ||
+      typeof drop.fee_base !== "string" ||
+      !UNSIGNED_DIGITS_RE.test(drop.fee_base) ||
+      typeof drop.buyer_total_base !== "string" ||
+      !UNSIGNED_DIGITS_RE.test(drop.buyer_total_base) ||
+      typeof drop.salt_b64url !== "string" ||
+      !SALT_B64URL_RE.test(drop.salt_b64url) ||
+      drop.status !== "Pending"
+    ) {
+      throw new KagiDropApiError(
+        502,
+        "INVALID_RESPONSE",
+        "Demo drops payload failed validation."
+      );
+    }
+
+    const netBase = BigInt(drop.net_udt_base);
+    const feeBase = BigInt(drop.fee_base);
+    const totalBase = BigInt(drop.buyer_total_base);
+    if (
+      netBase < MIN_NET_UDT_BASE ||
+      netBase > MAX_NET_UDT_BASE ||
+      !isExactAdditivePricing(netBase, feeBase, totalBase)
+    ) {
+      throw new KagiDropApiError(
+        502,
+        "INVALID_RESPONSE",
+        "Demo drops payload failed validation."
+      );
+    }
+
+    seenIds.add(drop.drop_id);
+    validated.push({
+      drop_id: drop.drop_id,
+      filename: drop.filename,
+      file_type: drop.file_type as AcceptedFileType,
+      plaintext_size_bytes: drop.plaintext_size_bytes,
+      net_udt_base: drop.net_udt_base,
+      fee_base: drop.fee_base,
+      buyer_total_base: drop.buyer_total_base,
+      salt_b64url: drop.salt_b64url,
+      status: "Pending",
+    });
+  }
+
+  return { drops: validated };
+}
+
 function validatePublicDropMetadataDto(raw: unknown): PublicDropMetadataDto {
   if (!raw || typeof raw !== "object") {
     throw new KagiDropApiError(502, "INVALID_RESPONSE", "Unexpected server response loading drop metadata.");
@@ -668,6 +778,34 @@ export async function reissueAtomicDrop({
     }
     return validateReissueDropResponse(
       await parseJsonPayload(res, "Unexpected server response reissuing invoice.")
+    );
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+/**
+ * Fetches active pre-seeded demo Atomic Drops (`GET /api/demo-drops`) strictly client-side with `no-store`.
+ */
+export async function fetchDemoDrops({
+  signal,
+  fetchImpl = fetch,
+}: {
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+} = {}): Promise<DemoDropsResponseDto> {
+  const timeout = createTimeoutSignal(STATUS_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchImpl("/api/demo-drops", {
+      method: "GET",
+      cache: "no-store",
+      signal: timeout.signal,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res, { surface: "seller" });
+    }
+    return validateDemoDropsResponse(
+      await parseJsonPayload(res, "Unexpected server response loading demo drops.")
     );
   } finally {
     timeout.cleanup();

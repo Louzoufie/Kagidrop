@@ -165,10 +165,11 @@ pub fn init_json_tracing() {
 
 /// Scrubs `#s=...`, `%23s=...`, `%23s%3d...`, `salt=...`, `salt_b64url=...`, `preimage_hex=...`,
 /// `payment_preimage=...`, `seller_token=...`, `worker_ed25519_privkey=...`, `X-Seller-Token`,
-/// `Authorization`, and JSON/escaped-JSON secret fields case-insensitively from log text.
+/// `Authorization`, URL userinfo (`http(s)://user:pass@...`), and JSON/escaped-JSON secret fields
+/// case-insensitively from log text.
 #[must_use]
 pub fn redact_sensitive_text(input: &str) -> String {
-    let mut out = input.to_string();
+    let mut out = redact_url_userinfo(input);
     for key in JSON_SECRET_KEYS {
         out = redact_json_field(&out, key);
         out = redact_escaped_json_field(&out, key);
@@ -180,6 +181,45 @@ pub fn redact_sensitive_text(input: &str) -> String {
         out = redact_header_marker(&out, marker);
     }
     out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let next_http = ascii_find_ci(rest, "http://");
+        let next_https = ascii_find_ci(rest, "https://");
+        let (idx, scheme_len) = match (next_http, next_https) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, 7)
+                } else {
+                    (b, 8)
+                }
+            }
+            (Some(a), None) => (a, 7),
+            (None, Some(b)) => (b, 8),
+            (None, None) => break,
+        };
+        let authority_start = idx + scheme_len;
+        result.push_str(&rest[..authority_start]);
+        let after_scheme = &rest[authority_start..];
+        let authority_end = after_scheme
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '\\' | ')')
+            })
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            result.push_str("[REDACTED]@");
+            result.push_str(&authority[at_pos + 1..]);
+        } else {
+            result.push_str(authority);
+        }
+        rest = &after_scheme[authority_end..];
+    }
+    result.push_str(rest);
+    result
 }
 
 fn ascii_find_ci(haystack: &str, needle_lower: &str) -> Option<usize> {

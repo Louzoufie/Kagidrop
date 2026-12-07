@@ -28,6 +28,7 @@ const DEFAULT_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RPC_ERROR_BODY_BYTES: usize = 4_096;
+const MAX_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const REBALANCE_INVOICE_EXPIRY_SECS: u64 = 300;
 const REBALANCE_FEE_HEADROOM_BASE: u64 = 1_000;
 const REBALANCE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,13 +49,40 @@ pub struct FnnRpcClient {
 impl fmt::Debug for FnnRpcClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FnnRpcClient")
-            .field("buyer_rpc_url", &self.buyer_rpc_url)
-            .field("lsp_rpc_url", &self.lsp_rpc_url)
-            .field("seller_rpc_url", &self.seller_rpc_url)
+            .field("buyer_rpc_url", &redact_sensitive_text(&self.buyer_rpc_url))
+            .field("lsp_rpc_url", &redact_sensitive_text(&self.lsp_rpc_url))
+            .field("seller_rpc_url", &redact_sensitive_text(&self.seller_rpc_url))
             .field("network_currency", &self.network_currency)
             .field("udt_type_script", &self.udt_type_script)
             .finish()
     }
+}
+
+fn validate_rpc_url(label: &str, raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|err| {
+        DomainError::Internal(format!(
+            "invalid {label} RPC URL: {}",
+            redact_sensitive_text(&err.to_string())
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DomainError::Internal(format!(
+            "invalid {label} RPC URL scheme '{}': expected http or https",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DomainError::Internal(format!(
+            "refusing {label} RPC URL containing embedded userinfo credentials"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(DomainError::Internal(format!(
+            "refusing {label} RPC URL containing query string or fragment"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 impl FnnRpcClient {
@@ -73,6 +101,10 @@ impl FnnRpcClient {
             )));
         }
 
+        let buyer_rpc_url = validate_rpc_url("buyer", &buyer_rpc_url.into())?;
+        let lsp_rpc_url = validate_rpc_url("lsp", &lsp_rpc_url.into())?;
+        let seller_rpc_url = validate_rpc_url("seller", &seller_rpc_url.into())?;
+
         let http = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(DEFAULT_RPC_CONNECT_TIMEOUT)
@@ -82,9 +114,9 @@ impl FnnRpcClient {
 
         Ok(Self {
             http,
-            buyer_rpc_url: buyer_rpc_url.into(),
-            lsp_rpc_url: lsp_rpc_url.into(),
-            seller_rpc_url: seller_rpc_url.into(),
+            buyer_rpc_url,
+            lsp_rpc_url,
+            seller_rpc_url,
             network_currency,
             udt_type_script,
             request_seq: AtomicU64::new(1),
@@ -154,17 +186,26 @@ impl FnnRpcClient {
             )));
         }
 
-        let mut obj: serde_json::Map<String, Value> = response.json().await.map_err(|err| {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
             let detail = redact_sensitive_text(&err.to_string());
-            if err.is_timeout() || err.is_connect() || err.is_body() {
-                DomainError::UpstreamRpc(format!(
-                    "[{node_name}] RPC '{method}' transport error: {detail}"
-                ))
-            } else {
-                DomainError::UpstreamRpc(format!(
-                    "[{node_name}] RPC '{method}' invalid JSON-RPC response: {detail}"
-                ))
+            DomainError::UpstreamRpc(format!(
+                "[{node_name}] RPC '{method}' transport error: {detail}"
+            ))
+        })? {
+            if body_buf.len().saturating_add(chunk.len()) > MAX_RPC_RESPONSE_BYTES {
+                return Err(DomainError::UpstreamRpc(format!(
+                    "[{node_name}] RPC '{method}' response body exceeded {MAX_RPC_RESPONSE_BYTES} byte cap"
+                )));
             }
+            body_buf.extend_from_slice(&chunk);
+        }
+
+        let mut obj: serde_json::Map<String, Value> = serde_json::from_slice(&body_buf).map_err(|err| {
+            let detail = redact_sensitive_text(&err.to_string());
+            DomainError::UpstreamRpc(format!(
+                "[{node_name}] RPC '{method}' invalid JSON-RPC response: {detail}"
+            ))
         })?;
 
         if let Some(resp_id) = obj.get("id")
@@ -176,7 +217,15 @@ impl FnnRpcClient {
         }
 
         if let Some(err_obj) = obj.get("error").filter(|v| !v.is_null()) {
-            let detail = redact_sensitive_text(&err_obj.to_string());
+            let mut detail = redact_sensitive_text(&err_obj.to_string());
+            if detail.len() > MAX_RPC_ERROR_BODY_BYTES {
+                let mut end = MAX_RPC_ERROR_BODY_BYTES;
+                while !detail.is_char_boundary(end) {
+                    end -= 1;
+                }
+                detail.truncate(end);
+                detail.push_str("...[truncated]");
+            }
             return Err(DomainError::UpstreamRpc(format!(
                 "[{node_name}] RPC '{method}' error: {detail}"
             )));
@@ -196,11 +245,12 @@ impl FnnRpcClient {
         })
     }
 
-    async fn cancel_invoice_on_node(
+    async fn cancel_invoice_on_node_with_timeout(
         &self,
         node_name: &str,
         url: &str,
         payment_hash_hex: &str,
+        timeout: Duration,
     ) -> Result<(), DomainError> {
         let payment_hash = normalize_hex_32_prefixed(payment_hash_hex, "payment_hash")?;
         let _: Value = self
@@ -211,38 +261,93 @@ impl FnnRpcClient {
                 vec![PaymentHashRequest {
                     payment_hash: &payment_hash,
                 }],
-                DEFAULT_RPC_REQUEST_TIMEOUT,
+                timeout,
             )
             .await?;
         Ok(())
     }
 
-    async fn fetch_single_node_health(&self, node_name: &str, url: &str) -> NodeHealth {
-        let result: Result<ListChannelsResponse, DomainError> = self
-            .call_rpc(
-                node_name,
-                url,
-                "list_channels",
-                vec![serde_json::json!({})],
-                HEALTH_RPC_TIMEOUT,
-            )
-            .await;
+    async fn cancel_invoice_on_node(
+        &self,
+        node_name: &str,
+        url: &str,
+        payment_hash_hex: &str,
+    ) -> Result<(), DomainError> {
+        self.cancel_invoice_on_node_with_timeout(
+            node_name,
+            url,
+            payment_hash_hex,
+            DEFAULT_RPC_REQUEST_TIMEOUT,
+        )
+        .await
+    }
 
-        match result {
-            Ok(resp) => {
-                let channels = resp
-                    .channels
+    async fn fetch_single_node_health(&self, node_name: &str, url: &str) -> NodeHealth {
+        self.fetch_single_node_health_with_timeout(node_name, url, HEALTH_RPC_TIMEOUT)
+            .await
+    }
+
+    async fn fetch_single_node_health_with_timeout(
+        &self,
+        node_name: &str,
+        url: &str,
+        budget: Duration,
+    ) -> NodeHealth {
+        let mut list_channels_result: Option<Result<Vec<ChannelBalance>, DomainError>> = None;
+        let deadline = Instant::now() + budget;
+
+        let outer = tokio::time::timeout(budget, async {
+            let res: Result<ListChannelsResponse, DomainError> = self
+                .call_rpc(
+                    node_name,
+                    url,
+                    "list_channels",
+                    vec![serde_json::json!({})],
+                    budget,
+                )
+                .await;
+
+            let mapped = res.map(|resp| {
+                resp.channels
                     .into_iter()
                     .filter(|ch| is_ready_udt_channel(ch, &self.udt_type_script))
                     .filter_map(|ch| ch.into_channel_balance())
-                    .collect();
-                NodeHealth {
-                    name: node_name.to_string(),
-                    online: true,
-                    channels,
+                    .collect::<Vec<_>>()
+            });
+            let is_ok = mapped.is_ok();
+            list_channels_result = Some(mapped);
+
+            if is_ok {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero()
+                    && let Err(err) = self
+                        .call_rpc::<Value, Value>(
+                            node_name,
+                            url,
+                            "node_info",
+                            Vec::new(),
+                            remaining,
+                        )
+                        .await
+                {
+                    let detail = redact_sensitive_text(&err.to_string());
+                    tracing::debug!(
+                        node = node_name,
+                        error = %detail,
+                        "best-effort fnn node_info probe failed; preserving healthy list_channels"
+                    );
                 }
             }
-            Err(err) => {
+        })
+        .await;
+
+        match (outer, list_channels_result) {
+            (_, Some(Ok(channels))) => NodeHealth {
+                name: node_name.to_string(),
+                online: true,
+                channels,
+            },
+            (_, Some(Err(err))) => {
                 let detail = redact_sensitive_text(&err.to_string());
                 tracing::warn!(node = node_name, error = %detail, "fnn node_health check failed");
                 NodeHealth {
@@ -251,6 +356,23 @@ impl FnnRpcClient {
                     channels: Vec::new(),
                 }
             }
+            (Err(_), None) => {
+                tracing::warn!(
+                    node = node_name,
+                    timeout_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+                    "fnn node_health check timed out"
+                );
+                NodeHealth {
+                    name: node_name.to_string(),
+                    online: false,
+                    channels: Vec::new(),
+                }
+            }
+            (Ok(()), None) => NodeHealth {
+                name: node_name.to_string(),
+                online: false,
+                channels: Vec::new(),
+            },
         }
     }
 }
@@ -512,9 +634,15 @@ impl FiberGateway for FnnRpcClient {
 
         let deadline = Instant::now() + REBALANCE_POLL_TIMEOUT;
         while parsed.status == FiberPaymentStatus::Inflight {
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 let _ = self
-                    .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
+                    .cancel_invoice_on_node_with_timeout(
+                        "fnn-buyer",
+                        &self.buyer_rpc_url,
+                        &payment_hash,
+                        HEALTH_RPC_TIMEOUT,
+                    )
                     .await;
                 if let Ok(final_resp) = self
                     .call_rpc::<_, Value>(
@@ -524,7 +652,7 @@ impl FiberGateway for FnnRpcClient {
                         vec![PaymentHashRequest {
                             payment_hash: &payment_hash,
                         }],
-                        DEFAULT_RPC_REQUEST_TIMEOUT,
+                        HEALTH_RPC_TIMEOUT,
                     )
                     .await
                     && let Ok(final_parsed) = parse_payment_result(&final_resp)
@@ -537,7 +665,11 @@ impl FiberGateway for FnnRpcClient {
                         .to_string(),
                 ));
             }
-            tokio::time::sleep(REBALANCE_POLL_INTERVAL).await;
+            tokio::time::sleep(REBALANCE_POLL_INTERVAL.min(remaining)).await;
+            let poll_budget = deadline.saturating_duration_since(Instant::now());
+            if poll_budget.is_zero() {
+                continue;
+            }
             let poll_resp: Value = match self
                 .call_rpc(
                     "fnn-seller",
@@ -546,14 +678,19 @@ impl FiberGateway for FnnRpcClient {
                     vec![PaymentHashRequest {
                         payment_hash: &payment_hash,
                     }],
-                    DEFAULT_RPC_REQUEST_TIMEOUT,
+                    poll_budget,
                 )
                 .await
             {
                 Ok(resp) => resp,
                 Err(err) => {
                     let _ = self
-                        .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
+                        .cancel_invoice_on_node_with_timeout(
+                            "fnn-buyer",
+                            &self.buyer_rpc_url,
+                            &payment_hash,
+                            HEALTH_RPC_TIMEOUT,
+                        )
                         .await;
                     return Err(err);
                 }
@@ -562,7 +699,12 @@ impl FiberGateway for FnnRpcClient {
                 Ok(p) => p,
                 Err(err) => {
                     let _ = self
-                        .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
+                        .cancel_invoice_on_node_with_timeout(
+                            "fnn-buyer",
+                            &self.buyer_rpc_url,
+                            &payment_hash,
+                            HEALTH_RPC_TIMEOUT,
+                        )
                         .await;
                     return Err(err);
                 }
@@ -673,8 +815,20 @@ impl RawFiberChannel {
         if channel_id.is_empty() {
             return None;
         }
-        let local_balance_base = parse_value_u64(self.local_balance.as_ref()?)?;
-        let remote_balance_base = parse_value_u64(self.remote_balance.as_ref()?)?;
+        let Some(local_balance_base) = self.local_balance.as_ref().and_then(parse_value_u64) else {
+            tracing::warn!(
+                channel_id = %channel_id,
+                "omitting ready UDT channel because local_balance is missing or exceeds u64::MAX"
+            );
+            return None;
+        };
+        let Some(remote_balance_base) = self.remote_balance.as_ref().and_then(parse_value_u64) else {
+            tracing::warn!(
+                channel_id = %channel_id,
+                "omitting ready UDT channel because remote_balance is missing or exceeds u64::MAX"
+            );
+            return None;
+        };
         let pending_tlc_sum = self
             .pending_tlcs
             .unwrap_or_default()
@@ -895,4 +1049,272 @@ fn parse_payment_result(val: &Value) -> Result<PaymentResult, DomainError> {
         fee_base,
         payment_preimage_hex,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, extract::State, response::IntoResponse, routing::post};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    struct MockHealthNodeConfig {
+        list_channels_delay: Duration,
+        node_info_mode: NodeInfoTestMode,
+        node_info_calls: Arc<AtomicUsize>,
+        udt: UdtTypeScript,
+    }
+
+    #[derive(Clone, Copy)]
+    enum NodeInfoTestMode {
+        Ok,
+        Unsupported,
+        MalformedJson,
+        Hang,
+    }
+
+    async fn spawn_mock_health_server(cfg: MockHealthNodeConfig) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/",
+                post(
+                    |State(cfg): State<MockHealthNodeConfig>, axum::Json(req): axum::Json<Value>| async move {
+                        let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "list_channels" => {
+                                if !cfg.list_channels_delay.is_zero() {
+                                    tokio::time::sleep(cfg.list_channels_delay).await;
+                                }
+                                axum::Json(serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "channels": [
+                                            {
+                                                "channel_id": "0xaa",
+                                                "state": "ChannelReady",
+                                                "local_balance": "0x64",
+                                                "remote_balance": "0xc8",
+                                                "pending_tlcs": [],
+                                                "funding_udt_type_script": {
+                                                    "code_hash": cfg.udt.code_hash,
+                                                    "hash_type": cfg.udt.hash_type,
+                                                    "args": cfg.udt.args
+                                                }
+                                            },
+                                            {
+                                                "channel_id": "0xbb",
+                                                "state": "ShuttingDown",
+                                                "local_balance": "0x64",
+                                                "remote_balance": "0x64",
+                                                "funding_udt_type_script": {
+                                                    "code_hash": cfg.udt.code_hash,
+                                                    "hash_type": cfg.udt.hash_type,
+                                                    "args": cfg.udt.args
+                                                }
+                                            },
+                                            {
+                                                "channel_id": "0xcc",
+                                                "state": "CHANNEL_READY",
+                                                "local_balance": "0x10",
+                                                "remote_balance": "0x20"
+                                            }
+                                        ]
+                                    }
+                                }))
+                                .into_response()
+                            }
+                            "node_info" => {
+                                cfg.node_info_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                                match cfg.node_info_mode {
+                                    NodeInfoTestMode::Ok => axum::Json(serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "version": "0.11.0-rc1" }
+                                    }))
+                                    .into_response(),
+                                    NodeInfoTestMode::Unsupported => axum::Json(serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32601, "message": "method not found" }
+                                    }))
+                                    .into_response(),
+                                    NodeInfoTestMode::MalformedJson => {
+                                        (axum::http::StatusCode::OK, "{not-valid-json").into_response()
+                                    }
+                                    NodeInfoTestMode::Hang => {
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                        axum::Json(serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {}
+                                        }))
+                                        .into_response()
+                                    }
+                                }
+                            }
+                            _ => axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "unsupported" }
+                            }))
+                            .into_response(),
+                        }
+                    },
+                ),
+            )
+            .with_state(cfg);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn test_udt() -> UdtTypeScript {
+        UdtTypeScript {
+            code_hash: format!("0x{}", "11".repeat(32)),
+            hash_type: "type".to_string(),
+            args: "0xabcd".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn node_health_enforces_2s_cap_and_preserves_channels_when_node_info_fails_or_hangs() {
+        let udt = test_udt();
+        let buyer_info_calls = Arc::new(AtomicUsize::new(0));
+        let lsp_info_calls = Arc::new(AtomicUsize::new(0));
+        let seller_info_calls = Arc::new(AtomicUsize::new(0));
+
+        // Buyer: list_channels succeeds, node_info returns -32601 -> still online + called node_info
+        let buyer_url = spawn_mock_health_server(MockHealthNodeConfig {
+            list_channels_delay: Duration::ZERO,
+            node_info_mode: NodeInfoTestMode::Unsupported,
+            node_info_calls: Arc::clone(&buyer_info_calls),
+            udt: udt.clone(),
+        })
+        .await;
+
+        // KagiDrop_LSP: list_channels succeeds fast, node_info hangs 5s -> outer 2s cap returns online: true
+        let lsp_url = spawn_mock_health_server(MockHealthNodeConfig {
+            list_channels_delay: Duration::from_millis(50),
+            node_info_mode: NodeInfoTestMode::Hang,
+            node_info_calls: Arc::clone(&lsp_info_calls),
+            udt: udt.clone(),
+        })
+        .await;
+
+        // Seller: list_channels hangs 5s -> outer 2s cap marks offline with empty channels
+        let seller_url = spawn_mock_health_server(MockHealthNodeConfig {
+            list_channels_delay: Duration::from_secs(5),
+            node_info_mode: NodeInfoTestMode::Ok,
+            node_info_calls: Arc::clone(&seller_info_calls),
+            udt: udt.clone(),
+        })
+        .await;
+
+        let client = FnnRpcClient::new(buyer_url, lsp_url, seller_url, "Fibt", udt).unwrap();
+        let start = Instant::now();
+        let nodes = client.node_health().await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(2_400),
+            "concurrent 3-node health check exceeded 2.4s cap: {elapsed:?}"
+        );
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].name, "Buyer");
+        assert!(nodes[0].online);
+        assert_eq!(nodes[0].channels.len(), 1);
+        assert_eq!(nodes[0].channels[0].channel_id, "0xaa");
+        assert_eq!(nodes[0].channels[0].local_balance_base, 100);
+        assert_eq!(nodes[0].channels[0].remote_balance_base, 200);
+        assert_eq!(nodes[0].channels[0].capacity_base, 300);
+        assert_eq!(buyer_info_calls.load(AtomicOrdering::SeqCst), 1);
+
+        assert_eq!(nodes[1].name, "KagiDrop_LSP");
+        assert!(nodes[1].online);
+        assert_eq!(nodes[1].channels.len(), 1);
+        assert_eq!(lsp_info_calls.load(AtomicOrdering::SeqCst), 1);
+
+        assert_eq!(nodes[2].name, "Seller");
+        assert!(!nodes[2].online);
+        assert!(nodes[2].channels.is_empty());
+        assert_eq!(seller_info_calls.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn node_health_tolerates_malformed_node_info_json() {
+        let udt = test_udt();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let url = spawn_mock_health_server(MockHealthNodeConfig {
+            list_channels_delay: Duration::ZERO,
+            node_info_mode: NodeInfoTestMode::MalformedJson,
+            node_info_calls: Arc::clone(&calls),
+            udt: udt.clone(),
+        })
+        .await;
+
+        let client = FnnRpcClient::new(url.clone(), url.clone(), url, "Fibt", udt).unwrap();
+        let health = client.fetch_single_node_health("Buyer", &client.buyer_rpc_url).await;
+        assert!(health.online);
+        assert_eq!(health.channels.len(), 1);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn node_health_handles_slow_list_channels_with_hanging_node_info_and_rejects_userinfo_urls() {
+        let udt = test_udt();
+        let userinfo_err = FnnRpcClient::new(
+            "http://rpcuser:rpcpass@127.0.0.1:8227",
+            "http://127.0.0.1:8228",
+            "http://127.0.0.1:8229",
+            "Fibt",
+            udt.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(userinfo_err, DomainError::Internal(_)));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow_url = spawn_mock_health_server(MockHealthNodeConfig {
+            list_channels_delay: Duration::from_millis(1_100),
+            node_info_mode: NodeInfoTestMode::Hang,
+            node_info_calls: Arc::clone(&calls),
+            udt: udt.clone(),
+        })
+        .await;
+
+        let listener_err = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = listener_err.local_addr().unwrap();
+        let err_app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "upstream failure seller_token=hidden999",
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_err, err_app).await;
+        });
+        let err_url = format!("http://{err_addr}");
+
+        let client = FnnRpcClient::new(slow_url.clone(), err_url, slow_url, "Fibt", udt).unwrap();
+        let started = Instant::now();
+        let nodes = client.node_health().await;
+        let elapsed = started.elapsed();
+
+        assert!(elapsed < Duration::from_millis(2_400), "exceeded 2.4s: {elapsed:?}");
+        assert!(nodes[0].online);
+        assert_eq!(nodes[0].channels.len(), 1);
+        assert!(!nodes[1].online);
+        assert!(nodes[1].channels.is_empty());
+        assert!(nodes[2].online);
+        assert!(calls.load(AtomicOrdering::SeqCst) >= 1);
+    }
 }

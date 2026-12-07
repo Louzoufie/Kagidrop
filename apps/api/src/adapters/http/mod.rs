@@ -1,5 +1,6 @@
 //! Axum HTTP router and canonical routes (`AD-1`, `AD-10`, `AD-12`).
 
+pub mod dashboard;
 pub mod error;
 pub mod rate_limit;
 
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderName, HeaderValue, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -25,6 +26,7 @@ use crate::application::drop_service::DropService;
 use crate::application::state_coordinator::{
     DropStateCoordinator, current_unix_secs, is_ttl_expired,
 };
+use crate::application::telemetry_service::TelemetryService;
 use crate::domain::error::DomainError;
 use crate::domain::models::{DropId, DropRecord};
 use crate::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
@@ -34,6 +36,7 @@ use rate_limit::IpRateLimiter;
 /// 265 MiB multipart framing ceiling matching Caddy's `max_size` (`AD-4`, `NFR-7`).
 pub const MAX_MULTIPART_BODY_BYTES: usize = 265 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_SSE_CONNECTIONS: usize = 256;
+pub const DEFAULT_MAX_CONCURRENT_TELEMETRY_REQUESTS: usize = 32;
 
 /// Dependency container configuring the Axum HTTP router via [`build_router_with_deps`].
 #[derive(Clone)]
@@ -42,6 +45,7 @@ pub struct RouterDeps {
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub drop_repo: Option<Arc<dyn DropRepository>>,
     pub drop_service: Option<Arc<DropService>>,
+    pub telemetry_service: Option<Arc<TelemetryService>>,
     pub state_coordinator: Option<Arc<DropStateCoordinator>>,
     pub shutdown_rx: Option<watch::Receiver<bool>>,
     pub max_sse_connections: usize,
@@ -56,6 +60,7 @@ impl RouterDeps {
             blob_store: None,
             drop_repo: None,
             drop_service: None,
+            telemetry_service: None,
             state_coordinator: None,
             shutdown_rx: None,
             max_sse_connections: DEFAULT_MAX_CONCURRENT_SSE_CONNECTIONS,
@@ -79,6 +84,13 @@ impl RouterDeps {
     pub fn with_drop_service(mut self, drop_service: Arc<DropService>) -> Self {
         self.state_coordinator = Some(Arc::clone(drop_service.state_coordinator()));
         self.drop_service = Some(drop_service);
+        self
+    }
+
+    /// Attaches an explicit [`TelemetryService`] for `/api/dashboard/*` routes.
+    #[must_use]
+    pub fn with_telemetry_service(mut self, telemetry_service: Arc<TelemetryService>) -> Self {
+        self.telemetry_service = Some(telemetry_service);
         self
     }
 
@@ -110,12 +122,14 @@ pub struct AppState {
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub drop_repo: Option<Arc<dyn DropRepository>>,
     pub drop_service: Option<Arc<DropService>>,
+    pub telemetry_service: Option<Arc<TelemetryService>>,
     pub state_coordinator: Option<Arc<DropStateCoordinator>>,
     pub shutdown_rx: Option<watch::Receiver<bool>>,
     pub drops_rate_limiter: Arc<IpRateLimiter>,
     pub demo_pay_rate_limiter: Arc<IpRateLimiter>,
     pub lifecycle_rate_limiter: Arc<IpRateLimiter>,
     pub sse_connection_semaphore: Arc<Semaphore>,
+    pub telemetry_semaphore: Arc<Semaphore>,
 }
 
 fn build_rate_limiters(
@@ -141,17 +155,30 @@ fn build_rate_limiters(
 pub fn build_router_with_deps(deps: RouterDeps) -> Router {
     let (drops_rate_limiter, demo_pay_rate_limiter, lifecycle_rate_limiter) =
         build_rate_limiters(&deps.config);
+    let telemetry_service = deps.telemetry_service.or_else(|| {
+        deps.drop_service.as_ref().map(|ds| {
+            let repo = deps.drop_repo.as_ref().unwrap_or_else(|| ds.drop_repo());
+            Arc::new(TelemetryService::new(
+                Arc::clone(ds.fiber_gateway()),
+                Arc::clone(repo),
+                Arc::clone(ds.rebalance_lock()),
+                deps.config.rebalancer_mode,
+            ))
+        })
+    });
     build_router_with_state(AppState {
         config: deps.config,
         blob_store: deps.blob_store,
         drop_repo: deps.drop_repo,
         drop_service: deps.drop_service,
+        telemetry_service,
         state_coordinator: deps.state_coordinator,
         shutdown_rx: deps.shutdown_rx,
         drops_rate_limiter,
         demo_pay_rate_limiter,
         lifecycle_rate_limiter,
         sse_connection_semaphore: Arc::new(Semaphore::new(deps.max_sse_connections.max(1))),
+        telemetry_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_TELEMETRY_REQUESTS)),
     })
 }
 
@@ -236,9 +263,14 @@ fn build_router_with_state(state: AppState) -> Router {
         post(drops::post_cancel_drop).layer(DefaultBodyLimit::max(drops::MAX_ACTION_BODY_BYTES));
     let reissue_route =
         post(drops::post_reissue_drop).layer(DefaultBodyLimit::max(drops::MAX_ACTION_BODY_BYTES));
+    let reset_channels_route = post(dashboard::reset_channels)
+        .layer(DefaultBodyLimit::max(drops::MAX_ACTION_BODY_BYTES));
 
     Router::new()
         .route("/api/config", get(get_config))
+        .route("/api/demo-drops", get(drops::get_demo_drops))
+        .route("/api/dashboard/telemetry", get(dashboard::get_telemetry))
+        .route("/api/dashboard/reset-channels", reset_channels_route)
         .route("/api/drops", post_drop_route)
         .route("/api/drops/{id}", get(drops::get_drop_metadata))
         .route("/api/drops/{id}/demo-pay", demo_pay_route)
@@ -278,12 +310,19 @@ pub(super) async fn load_active_drop(
     Ok(record)
 }
 
+pub(super) fn no_store_headers() -> [(HeaderName, HeaderValue); 2] {
+    [
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ]
+}
+
 async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
     let dto = state.config.to_public_dto();
-    (
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(dto),
-    )
+    (no_store_headers(), Json(dto))
 }
 
 async fn not_found() -> ApiError {

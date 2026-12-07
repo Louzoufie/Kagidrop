@@ -156,7 +156,12 @@ impl From<DomainError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let retry_after = self.body.retry_after_secs;
-        let mut resp = (self.status, Json(ErrorEnvelope { error: self.body })).into_response();
+        let mut resp = (
+            self.status,
+            super::no_store_headers(),
+            Json(ErrorEnvelope { error: self.body }),
+        )
+            .into_response();
         if let Some(secs) = retry_after
             && let Ok(val) = HeaderValue::from_str(&secs.to_string())
         {

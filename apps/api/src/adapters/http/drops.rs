@@ -6,13 +6,14 @@ use axum::{
     body::{Body, to_bytes},
     extract::multipart::{Field, Multipart, MultipartError, MultipartRejection},
     extract::{ConnectInfo, Path, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::application::drop_service::CreateDropInput;
+use crate::application::demo_registry::DemoDropDto;
+use crate::application::drop_service::{CreateDropInput, DEFAULT_INTERACTIVE_DEMO_YIELD};
 use crate::domain::attest::validate_and_clean_filename;
 use crate::domain::crypto::AES_GCM_OVERHEAD_BYTES;
 use crate::domain::error::DomainError;
@@ -56,14 +57,9 @@ struct CancelDropResponseDto {
     status: &'static str,
 }
 
-fn no_store_headers() -> [(HeaderName, HeaderValue); 2] {
-    [
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ]
+#[derive(Serialize)]
+struct DemoDropsResponseDto {
+    drops: Vec<DemoDropDto>,
 }
 
 #[derive(Serialize)]
@@ -89,7 +85,9 @@ pub(super) async fn post_drop(
     // Enforce per-IP token bucket and 1-slot worker semaphore BEFORE reading multipart payload.
     let client_ip = extract_client_ip(&headers, connect_info.map(|ext| ext.0.0));
     state.drops_rate_limiter.check(client_ip).await?;
-    let permit = drop_service.try_acquire_attestation_permit()?;
+    let (_interactive_guard, permit) = drop_service
+        .acquire_interactive_attestation_permit(DEFAULT_INTERACTIVE_DEMO_YIELD)
+        .await?;
 
     let mut multipart = multipart.map_err(map_multipart_rejection)?;
 
@@ -134,7 +132,24 @@ pub(super) async fn post_drop(
         manifest: &created.manifest,
     };
 
-    Ok((StatusCode::CREATED, no_store_headers(), Json(dto)).into_response())
+    Ok((StatusCode::CREATED, super::no_store_headers(), Json(dto)).into_response())
+}
+
+pub(super) async fn get_demo_drops(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let Some(drop_service) = state.drop_service.as_ref() else {
+        return Err(ApiError::from(DomainError::ServiceUnavailable {
+            message: "Demo drops service is not configured".to_string(),
+            retry_after_secs: Some(5),
+        }));
+    };
+
+    let drops = drop_service.list_demo_drops().await?;
+    Ok((
+        StatusCode::OK,
+        super::no_store_headers(),
+        Json(DemoDropsResponseDto { drops }),
+    )
+        .into_response())
 }
 
 pub(super) async fn get_drop_metadata(
@@ -149,7 +164,7 @@ pub(super) async fn get_drop_metadata(
     };
 
     let metadata = drop_service.get_public_drop(&id).await?;
-    Ok((StatusCode::OK, no_store_headers(), Json(metadata)).into_response())
+    Ok((StatusCode::OK, super::no_store_headers(), Json(metadata)).into_response())
 }
 
 pub(super) async fn post_demo_pay(
@@ -175,7 +190,7 @@ pub(super) async fn post_demo_pay(
 
     Ok((
         StatusCode::ACCEPTED,
-        no_store_headers(),
+        super::no_store_headers(),
         Json(DemoPayResponseDto { status: "Inflight" }),
     )
         .into_response())
@@ -204,7 +219,7 @@ pub(super) async fn post_demo_timeout(
 
     Ok((
         StatusCode::ACCEPTED,
-        no_store_headers(),
+        super::no_store_headers(),
         Json(DemoTimeoutResponseDto {
             status: outcome.status,
         }),
@@ -238,7 +253,7 @@ pub(super) async fn post_cancel_drop(
 
     Ok((
         StatusCode::OK,
-        no_store_headers(),
+        super::no_store_headers(),
         Json(CancelDropResponseDto {
             status: "Cancelled",
         }),
@@ -272,7 +287,7 @@ pub(super) async fn post_reissue_drop(
 
     Ok((
         StatusCode::OK,
-        no_store_headers(),
+        super::no_store_headers(),
         Json(ReissueDropResponseDto {
             hold_invoice: reissued.hold_invoice,
             expires_at: reissued.expires_at,
@@ -311,7 +326,7 @@ fn extract_seller_token(headers: &HeaderMap) -> Result<Zeroizing<String>, ApiErr
     Ok(Zeroizing::new(trimmed.to_string()))
 }
 
-async fn parse_empty_json_object_body(
+pub(super) async fn parse_empty_json_object_body(
     body: Body,
     endpoint_label: &str,
 ) -> Result<(), ApiError> {
@@ -327,9 +342,14 @@ async fn parse_empty_json_object_body(
                 "invalid JSON body for {endpoint_label}: {err}"
             )))
         })?;
-        if !parsed.is_object() {
+        let Some(obj) = parsed.as_object() else {
             return Err(ApiError::from(DomainError::InvalidInput(format!(
                 "{endpoint_label} request body must be a JSON object"
+            ))));
+        };
+        if !obj.is_empty() {
+            return Err(ApiError::from(DomainError::InvalidInput(format!(
+                "{endpoint_label} request body must be an empty JSON object {{}}"
             ))));
         }
     }

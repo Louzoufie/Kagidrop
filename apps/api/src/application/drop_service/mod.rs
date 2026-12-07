@@ -7,6 +7,7 @@ mod demo_timeout;
 mod lifecycle;
 mod recovery;
 
+pub use create::{DemoPermitGuard, InteractivePriorityGuard};
 pub use demo_timeout::DemoTimeoutOutcome;
 pub use lifecycle::ReissueDropOutput;
 pub use recovery::{StartupRecoveryReport, run_startup_recovery};
@@ -14,13 +15,15 @@ pub use recovery::{StartupRecoveryReport, run_startup_recovery};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::application::config::AppConfig;
+use crate::application::demo_registry::{DemoDropDto, DemoDropRegistry, DemoSlot};
 use crate::application::state_coordinator::{
     DropStateCoordinator, DropStatusEvent, current_unix_secs, is_ttl_expired,
 };
@@ -28,6 +31,7 @@ use crate::domain::error::DomainError;
 use crate::domain::models::{AttestationManifest, DropId, DropStatus};
 use crate::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 
+pub const DEFAULT_INTERACTIVE_DEMO_YIELD: Duration = Duration::from_secs(5);
 const WORKER_BUSY_RETRY_AFTER_SECS: u64 = 5;
 const DEMO_PAY_MAX_FEE_OVERHEAD_BASE: u64 = 1_000;
 const DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD: usize = 64;
@@ -130,6 +134,14 @@ impl fmt::Debug for PublicDropMetadata {
     }
 }
 
+#[derive(Default)]
+pub(super) struct AttestationPriorityState {
+    pub active_interactive_uploads: AtomicUsize,
+    pub demo_attestation_active: AtomicBool,
+    pub demo_released_notify: Notify,
+    pub acquire_gate: std::sync::Mutex<()>,
+}
+
 /// Application service orchestrating zero-retention drop creation under a 1-slot semaphore.
 pub struct DropService {
     pub(super) config: Arc<AppConfig>,
@@ -139,6 +151,7 @@ pub struct DropService {
     pub(super) preimage_vault: Arc<dyn PreimageVault>,
     pub(super) state_coordinator: Arc<DropStateCoordinator>,
     pub(super) attestation_semaphore: Arc<Semaphore>,
+    pub(super) attestation_priority: Arc<AttestationPriorityState>,
     pub(super) rebalance_lock: Arc<RwLock<()>>,
     pub(super) demo_pay_inflight: Arc<Mutex<DemoPayInflightMap>>,
     pub(super) demo_timeout_hold_duration: Duration,
@@ -188,11 +201,18 @@ impl DropService {
             preimage_vault,
             state_coordinator,
             attestation_semaphore: Arc::new(Semaphore::new(1)),
+            attestation_priority: Arc::new(AttestationPriorityState::default()),
             rebalance_lock: Arc::new(RwLock::new(())),
             demo_pay_inflight: Arc::new(Mutex::new(DemoPayInflightMap::default())),
             demo_timeout_hold_duration: DEFAULT_DEMO_TIMEOUT_HOLD_DURATION,
             demo_timeout_overall_deadline: DEFAULT_DEMO_TIMEOUT_OVERALL_DEADLINE,
         }
+    }
+
+    /// Returns the volatile [`DemoDropRegistry`] shared via [`DropStateCoordinator`].
+    #[must_use]
+    pub fn demo_registry(&self) -> &Arc<DemoDropRegistry> {
+        self.state_coordinator.demo_registry()
     }
 
     /// Overrides the `Held` pause duration for `POST /api/drops/{id}/demo-timeout`
@@ -229,6 +249,87 @@ impl DropService {
     #[must_use]
     pub fn state_coordinator(&self) -> &Arc<DropStateCoordinator> {
         &self.state_coordinator
+    }
+
+    /// Returns the [`FiberGateway`] wired into this service.
+    #[must_use]
+    pub fn fiber_gateway(&self) -> &Arc<dyn FiberGateway> {
+        &self.fiber_gateway
+    }
+
+    /// Returns the [`DropRepository`] wired into this service.
+    #[must_use]
+    pub fn drop_repo(&self) -> &Arc<dyn DropRepository> {
+        &self.drop_repo
+    }
+
+    /// Returns active, non-expired `Pending` `is_demo = true` drops ordered deterministically
+    /// (`HdImage` then `ZipArchive`), pruning stale volatile RAM entries automatically.
+    pub async fn list_demo_drops(&self) -> Result<Vec<DemoDropDto>, DomainError> {
+        self.list_demo_drops_at(current_unix_secs()).await
+    }
+
+    /// Lists and reconciles active demo drops against SQLite, safety margin & TTL bounds at `now_unix`.
+    pub async fn list_demo_drops_at(&self, now_unix: i64) -> Result<Vec<DemoDropDto>, DomainError> {
+        let entries = self.demo_registry().snapshot_entries().await;
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let margin_secs =
+            i64::try_from(self.config.settle_safety_margin_secs).unwrap_or(i64::MAX);
+        let safe_cutoff = now_unix.saturating_add(margin_secs);
+
+        let mut active = Vec::with_capacity(entries.len());
+        let mut stale: Vec<(DemoSlot, DropId)> = Vec::new();
+
+        for entry in entries {
+            if safe_cutoff >= entry.expires_at
+                || is_ttl_expired(entry.created_at, self.config.blob_ttl_secs, now_unix)
+            {
+                stale.push((entry.slot, entry.drop_id));
+                continue;
+            }
+
+            let Some(record) = self.drop_repo.get_drop(&entry.drop_id).await? else {
+                stale.push((entry.slot, entry.drop_id));
+                continue;
+            };
+
+            if !record.is_demo
+                || record.status != DropStatus::Pending
+                || safe_cutoff >= record.expiry_unix
+                || is_ttl_expired(record.created_at, self.config.blob_ttl_secs, now_unix)
+            {
+                stale.push((entry.slot, entry.drop_id));
+                continue;
+            }
+
+            active.push(DemoDropDto {
+                drop_id: record.drop_id,
+                filename: entry.filename,
+                file_type: entry.file_type,
+                plaintext_size_bytes: entry.plaintext_size_bytes,
+                net_udt_base: record.net_udt_base,
+                fee_base: record.fee_base,
+                buyer_total_base: record.buyer_total_base,
+                salt_b64url: entry.salt_b64url,
+                status: record.status,
+            });
+        }
+
+        if !stale.is_empty() {
+            self.demo_registry()
+                .prune_stale_entries(|entry| {
+                    stale
+                        .iter()
+                        .any(|(slot, id)| *slot == entry.slot && id == &entry.drop_id)
+                })
+                .await;
+            self.state_coordinator.notify_lifecycle_changed();
+        }
+
+        Ok(active)
     }
 
     /// Loads public non-secret drop metadata using the current system Unix timestamp.

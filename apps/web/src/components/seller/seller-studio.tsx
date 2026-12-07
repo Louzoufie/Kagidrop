@@ -10,10 +10,14 @@ import {
 } from "@/components/ui/primitives";
 import {
   createAtomicDrop,
+  fetchDemoDrops,
   fetchPublicConfig,
   KagiDropApiError,
+  type DemoDropItemDto,
   type PublicConfigDto,
 } from "@/lib/api-client";
+import { getDemoDropsPollDelayMs } from "@/lib/demo-drops";
+import { isAbortError } from "@/lib/seller-confirmation";
 import {
   ACCEPTED_TYPES_LABEL,
   DEFAULT_MAX_UPLOAD_BYTES,
@@ -30,6 +34,7 @@ import {
   type SellerDropSessionRecord,
 } from "@/lib/seller-session";
 import { BlenderHeroSlot } from "./blender-assets";
+import { DemoDropCards } from "./demo-drop-cards";
 import { Dropzone, SelectedFileChip, type ValidatedFileState } from "./dropzone";
 import { FeeLedger, NetPriceInput } from "./pricing-panel";
 import { SellerConfirmation } from "./seller-confirmation";
@@ -53,6 +58,10 @@ export function SellerStudio() {
   const [configWarning, setConfigWarning] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
+  const [demoDrops, setDemoDrops] = useState<DemoDropItemDto[]>([]);
+  const [demoDropsLoaded, setDemoDropsLoaded] = useState(false);
+  const [demoDropsError, setDemoDropsError] = useState<string | null>(null);
+
   const [selectedFile, setSelectedFile] = useState<ValidatedFileState | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
 
@@ -69,6 +78,7 @@ export function SellerStudio() {
   const submittingRef = useRef(false);
   const fileSelectSeqRef = useRef(0);
   const uploadAbortRef = useRef<AbortController | null>(null);
+  const restoredSessionRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -82,6 +92,7 @@ export function SellerStudio() {
         ? loadSellerDropSession(queryDropId)
         : loadActiveSellerDropSession();
       if (restored) {
+        restoredSessionRef.current = true;
         setConfirmedDrop(restored);
       } else if (queryDropId) {
         setSessionNotice(
@@ -118,6 +129,115 @@ export function SellerStudio() {
       uploadAbortRef.current = null;
     };
   }, []);
+
+  const hasConfirmedDrop = confirmedDrop !== null;
+  useEffect(() => {
+    if (hasConfirmedDrop || restoredSessionRef.current) {
+      return;
+    }
+
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeController: AbortController | null = null;
+    let inFlight = false;
+
+    const clearTimer = () => {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const scheduleNext = (delayMs: number) => {
+      clearTimer();
+      if (cancelled) return;
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      pollTimer = setTimeout(() => {
+        void pollOnce();
+      }, delayMs);
+    };
+
+    async function pollOnce() {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+
+      let count = 0;
+      let hadError = false;
+      let retryAfterSecs: number | undefined;
+      try {
+        const res = await fetchDemoDrops({ signal: controller.signal });
+        if (cancelled) return;
+        count = res.drops.length;
+        setDemoDrops(res.drops);
+        setDemoDropsError(null);
+      } catch (err) {
+        if (cancelled || (isAbortError(err) && controller.signal.aborted)) {
+          return;
+        }
+        hadError = true;
+        if (err instanceof KagiDropApiError) {
+          retryAfterSecs = err.retryAfterSecs;
+          setDemoDropsError(
+            `Demo drops unavailable (${err.code}). File upload remains ready.`
+          );
+        } else if (isAbortError(err)) {
+          setDemoDropsError(
+            "Demo drops request timed out. File upload remains ready."
+          );
+        } else {
+          setDemoDropsError(
+            "Demo drops endpoint is unreachable. File upload remains ready."
+          );
+        }
+      } finally {
+        inFlight = false;
+        if (activeController === controller) {
+          activeController = null;
+        }
+        if (!cancelled) {
+          setDemoDropsLoaded(true);
+          scheduleNext(getDemoDropsPollDelayMs(count, hadError, retryAfterSecs));
+        }
+      }
+    }
+
+    const handleVisibilityChange = () => {
+      if (typeof document === "undefined" || cancelled) {
+        return;
+      }
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        clearTimer();
+        void pollOnce();
+      }
+    };
+
+    void pollOnce();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimer();
+      activeController?.abort();
+      activeController = null;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+  }, [hasConfirmedDrop]);
 
   const parsedPrice = parseNetPriceToBase(priceInput);
   const trimmedPrice = priceInput.trim();
@@ -283,8 +403,12 @@ export function SellerStudio() {
 
   function handleRecreateDrop() {
     clearActiveSellerDropPointer();
+    restoredSessionRef.current = false;
     fileSelectSeqRef.current += 1;
     setConfirmedDrop(null);
+    setDemoDrops([]);
+    setDemoDropsLoaded(false);
+    setDemoDropsError(null);
     setSelectedFile(null);
     setFileError(null);
     setSubmitError(null);
@@ -322,25 +446,6 @@ export function SellerStudio() {
     );
   }
 
-  if (!configLoaded) {
-    return (
-      <div
-        aria-label="Loading Seller Drop Studio"
-        className="grid grid-cols-1 overflow-hidden rounded-[12px] border border-border-hairline bg-bg-canvas lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]"
-      >
-        <div className="space-y-5 border-b border-border-hairline p-5 sm:p-6 lg:border-r lg:border-b-0">
-          <Skeleton className="h-44 w-full" />
-          <Skeleton className="h-11 w-full" />
-          <Skeleton className="h-28 w-full" />
-          <Skeleton className="h-11 w-full" />
-        </div>
-        <div className="space-y-5 bg-bg-deep p-5 sm:p-6">
-          <Skeleton className="h-[348px] w-full" />
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-4">
       {configWarning ? (
@@ -357,100 +462,130 @@ export function SellerStudio() {
 
       <div className="grid grid-cols-1 overflow-hidden rounded-[12px] border border-border-hairline bg-bg-canvas lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
         {/* Left Creation Column */}
-        <div className="flex flex-col gap-5 border-b border-border-hairline p-5 sm:p-6 lg:border-r lg:border-b-0">
-          <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
-            Package &amp; pricing
-          </h2>
-          <Dropzone
-            maxUploadBytes={config.max_upload_bytes}
-            disabled={isSubmitting}
-            onFileSelected={handleFileSelected}
-            onMultiFileRejected={handleMultiFileRejected}
-          />
-
-          {fileError ? (
-            <StatusBanner variant="destructive" role="alert">
-              <p className="text-[13px]">{fileError}</p>
-            </StatusBanner>
-          ) : null}
-
-          {selectedFile ? (
-            <SelectedFileChip
-              selected={selectedFile}
+        {!configLoaded ? (
+          <div
+            aria-busy="true"
+            className="flex flex-col gap-5 border-b border-border-hairline p-5 sm:p-6 lg:border-r lg:border-b-0"
+          >
+            <Skeleton className="h-6 w-40" />
+            <Skeleton className="h-44 w-full" />
+            <Skeleton className="h-11 w-full" />
+            <Skeleton className="h-28 w-full" />
+            <Skeleton className="h-11 w-full" />
+          </div>
+        ) : (
+          <div className="flex flex-col gap-5 border-b border-border-hairline p-5 sm:p-6 lg:border-r lg:border-b-0">
+            <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
+              Package &amp; pricing
+            </h2>
+            <Dropzone
               maxUploadBytes={config.max_upload_bytes}
               disabled={isSubmitting}
-              onRemove={handleRemoveFile}
+              onFileSelected={handleFileSelected}
+              onMultiFileRejected={handleMultiFileRejected}
             />
-          ) : null}
 
-          <NetPriceInput
-            value={priceInput}
-            disabled={isSubmitting}
-            showError={showPriceError}
-            assertiveError={assertivePriceError}
-            errorMessage={priceErrorMessage}
-            onChange={setPriceInput}
-            onBlur={() => setPriceTouched(true)}
+            {fileError ? (
+              <StatusBanner variant="destructive" role="alert">
+                <p className="text-[13px]">{fileError}</p>
+              </StatusBanner>
+            ) : null}
+
+            {selectedFile ? (
+              <SelectedFileChip
+                selected={selectedFile}
+                maxUploadBytes={config.max_upload_bytes}
+                disabled={isSubmitting}
+                onRemove={handleRemoveFile}
+              />
+            ) : null}
+
+            <NetPriceInput
+              value={priceInput}
+              disabled={isSubmitting}
+              showError={showPriceError}
+              assertiveError={assertivePriceError}
+              errorMessage={priceErrorMessage}
+              onChange={setPriceInput}
+              onBlur={() => setPriceTouched(true)}
+            />
+
+            <FeeLedger parsed={parsedPrice} hasInput={hasPriceText} />
+
+            {submitError ? (
+              <StatusBanner variant="destructive" role="alert">
+                <p className="text-[13px]">{submitError}</p>
+              </StatusBanner>
+            ) : null}
+
+            <PrimaryButton
+              data-testid="create-drop-btn"
+              disabled={!canCreateDrop}
+              aria-busy={isSubmitting ? "true" : undefined}
+              onClick={handleCreateDrop}
+              className="w-full"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2
+                    size={16}
+                    strokeWidth={1.5}
+                    className="animate-spin motion-reduce:animate-none"
+                    aria-hidden="true"
+                  />
+                  <span>Attesting in RAM &amp; issuing Hold Invoice...</span>
+                </>
+              ) : (
+                <>
+                  <Lock size={16} strokeWidth={1.5} aria-hidden="true" />
+                  <span>Create Atomic Drop</span>
+                </>
+              )}
+            </PrimaryButton>
+          </div>
+        )}
+
+        {/* Right Pre-Seeded Demo Drops & Atomic Flow Visual */}
+        <aside
+          aria-label="Pre-seeded demo drops and atomic delivery flow"
+          className="flex flex-col gap-5 bg-bg-deep p-5 sm:p-6"
+        >
+          <DemoDropCards
+            drops={demoDrops}
+            loading={!demoDropsLoaded}
+            errorMessage={demoDropsError}
           />
 
-          <FeeLedger parsed={parsedPrice} hasInput={hasPriceText} />
-
-          {submitError ? (
-            <StatusBanner variant="destructive" role="alert">
-              <p className="text-[13px]">{submitError}</p>
-            </StatusBanner>
-          ) : null}
-
-          <PrimaryButton
-            data-testid="create-drop-btn"
-            disabled={!canCreateDrop}
-            aria-busy={isSubmitting ? "true" : undefined}
-            onClick={handleCreateDrop}
-            className="w-full"
-          >
-            {isSubmitting ? (
+          <div className="flex flex-col gap-4 border-t border-border-hairline pt-5">
+            {!configLoaded ? (
               <>
-                <Loader2
-                  size={16}
-                  strokeWidth={1.5}
-                  className="animate-spin motion-reduce:animate-none"
-                  aria-hidden="true"
-                />
-                <span>Attesting in RAM &amp; issuing Hold Invoice...</span>
+                <Skeleton className="h-6 w-44" />
+                <Skeleton className="h-[348px] w-full" />
               </>
             ) : (
               <>
-                <Lock size={16} strokeWidth={1.5} aria-hidden="true" />
-                <span>Create Atomic Drop</span>
+                <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
+                  How atomic delivery works
+                </h2>
+                <BlenderHeroSlot
+                  filename={selectedFile?.cleanName}
+                  fileSizeLabel={
+                    selectedFile ? formatFileSize(selectedFile.sizeBytes) : undefined
+                  }
+                  netUdtLabel={
+                    parsedPrice.ok
+                      ? formatUdtTwoDecimals(parsedPrice.pricing.netUdtBase)
+                      : undefined
+                  }
+                  buyerTotalLabel={
+                    parsedPrice.ok
+                      ? formatUdtTwoDecimals(parsedPrice.pricing.buyerTotalBase)
+                      : undefined
+                  }
+                />
               </>
             )}
-          </PrimaryButton>
-        </div>
-
-        {/* Right Atomic Flow Visual */}
-        <aside
-          aria-label="How KagiDrop atomic delivery works"
-          className="flex flex-col gap-5 bg-bg-deep p-5 sm:p-6"
-        >
-          <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
-            How atomic delivery works
-          </h2>
-          <BlenderHeroSlot
-            filename={selectedFile?.cleanName}
-            fileSizeLabel={
-              selectedFile ? formatFileSize(selectedFile.sizeBytes) : undefined
-            }
-            netUdtLabel={
-              parsedPrice.ok
-                ? formatUdtTwoDecimals(parsedPrice.pricing.netUdtBase)
-                : undefined
-            }
-            buyerTotalLabel={
-              parsedPrice.ok
-                ? formatUdtTwoDecimals(parsedPrice.pricing.buyerTotalBase)
-                : undefined
-            }
-          />
+          </div>
         </aside>
       </div>
     </div>

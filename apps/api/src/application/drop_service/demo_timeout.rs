@@ -86,6 +86,10 @@ impl TimeoutSimulationGuard {
         self.payment_dispatched = true;
     }
 
+    fn has_rebalance_read(&self) -> bool {
+        self.rebalance_read.is_some()
+    }
+
     fn release_rebalance_read(&mut self) {
         self.rebalance_read = None;
     }
@@ -418,21 +422,8 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
             .await
             {
                 Ok(Ok(inv)) if inv.status == FiberInvoiceStatus::Received => {
-                    // Preserve strict lock ordering: drop rebalance_read BEFORE acquiring lifecycle_lock,
-                    // then re-acquire rebalance_read (bounded) under lifecycle_lock (`AD-6`, `AD-7`, `AD-8`).
-                    guard.release_rebalance_read();
-                    let lifecycle_lock = ctx
-                        .state_coordinator
-                        .acquire_lifecycle_lock(&ctx.drop_id)
-                        .await;
-                    if let Ok(reacquired) = tokio::time::timeout(
-                        REBALANCE_READ_LOCK_TIMEOUT,
-                        ctx.rebalance_lock.clone().read_owned(),
-                    )
-                    .await
-                    {
-                        guard.set_rebalance_read(reacquired);
-                    }
+                    let lifecycle_lock =
+                        acquire_lifecycle_preserving_rebalance_read(&ctx, guard).await;
 
                     if let Ok(Some(fresh)) = ctx.drop_repo.get_drop(&ctx.drop_id).await {
                         if fresh.expiry_unix != ctx.inflight_key.1 {
@@ -526,19 +517,8 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
         tokio::time::sleep(hold_duration).await;
     }
 
-    // Preserve strict lock ordering: drop rebalance_read BEFORE acquiring lifecycle_lock,
-    // then re-acquire rebalance_read (bounded) under lifecycle_lock while finalizing cancel_invoice.
-    guard.release_rebalance_read();
-    let lifecycle_lock = ctx
-        .state_coordinator
-        .acquire_lifecycle_lock(&ctx.drop_id)
-        .await;
-    let reacquired_rebalance = tokio::time::timeout(
-        REBALANCE_READ_LOCK_TIMEOUT,
-        ctx.rebalance_lock.clone().read_owned(),
-    )
-    .await
-    .ok();
+    let lifecycle_lock = acquire_lifecycle_preserving_rebalance_read(&ctx, guard).await;
+    let reacquired_rebalance = guard.rebalance_read.take();
 
     let fresh = match ctx.drop_repo.get_drop(&ctx.drop_id).await {
         Ok(Some(rec)) => rec,
@@ -592,6 +572,38 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
     .await;
 
     finalize_res.is_ok()
+}
+
+async fn acquire_lifecycle_preserving_rebalance_read(
+    ctx: &SimulationContext,
+    guard: &mut TimeoutSimulationGuard,
+) -> OwnedMutexGuard<()> {
+    // Try non-blocking lifecycle_lock first so uncontended simulations never drop `rebalance_read`
+    // and never expose transient TLC-depleted balances to `AutoRebalancer` / `reset-channels`.
+    if guard.has_rebalance_read()
+        && let Ok(lifecycle_lock) = ctx
+            .state_coordinator
+            .try_acquire_lifecycle_lock(&ctx.drop_id)
+            .await
+    {
+        return lifecycle_lock;
+    }
+    // Contended path: drop rebalance_read BEFORE blocking on `lifecycle_lock` (`AD-6`, `AD-7`, `AD-8`),
+    // then re-acquire `rebalance_read` (bounded) under `lifecycle_lock`.
+    guard.release_rebalance_read();
+    let lifecycle_lock = ctx
+        .state_coordinator
+        .acquire_lifecycle_lock(&ctx.drop_id)
+        .await;
+    if let Ok(reacquired) = tokio::time::timeout(
+        DEMO_TIMEOUT_SEND_PAYMENT_TIMEOUT,
+        ctx.rebalance_lock.clone().read_owned(),
+    )
+    .await
+    {
+        guard.set_rebalance_read(reacquired);
+    }
+    lifecycle_lock
 }
 
 async fn compensate_aborted_simulation(ctx: &SimulationContext, payment_dispatched: bool) {

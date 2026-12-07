@@ -21,6 +21,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use kagidrop_api::adapters::fnn_rpc::FnnRpcClient;
 use kagidrop_api::adapters::logging::ScrubbingWriter;
 use kagidrop_api::application::config::EXAMPLE_WORKER_PRIVKEY_HEX;
+use kagidrop_api::domain::crypto::sha256_hex;
 use kagidrop_api::domain::models::UdtTypeScript;
 use kagidrop_api::domain::pricing::{LSP_FEE_PPM, PPM_DENOMINATOR};
 
@@ -222,6 +223,35 @@ pub struct MockPaymentRecord {
     pub payment_preimage: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub enum MockNodeInfoMode {
+    #[default]
+    Unsupported,
+    Ok,
+    Delay(Duration),
+    Error(String),
+    MalformedJson,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MockReverseRebalanceMode {
+    #[default]
+    ImmediateSuccess,
+    InflightThenSuccess,
+    InflightThenFail,
+    ImmediateFail,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MockNodeRpcBehavior {
+    pub list_channels_delay: Option<Duration>,
+    pub list_channels_error: Option<String>,
+    pub node_info_mode: MockNodeInfoMode,
+    pub reverse_rebalance_error: Option<String>,
+    pub reverse_rebalance_delay: Option<Duration>,
+    pub reverse_rebalance_mode: MockReverseRebalanceMode,
+}
+
 pub struct MockFiberTrioState {
     pub udt_type_script: UdtTypeScript,
     pub ch_buyer_lsp: MockChannel,
@@ -229,9 +259,20 @@ pub struct MockFiberTrioState {
     pub invoices_by_hash: HashMap<String, MockInvoiceRecord>,
     pub hash_by_invoice: HashMap<String, String>,
     pub payments_by_hash: HashMap<String, MockPaymentRecord>,
+    pub buyer_invoices_by_hash: HashMap<String, MockInvoiceRecord>,
+    pub buyer_hash_by_invoice: HashMap<String, String>,
+    pub buyer_preimage_by_hash: HashMap<String, String>,
+    pub seller_payments_by_hash: HashMap<String, MockPaymentRecord>,
+    pub seller_poll_remaining: HashMap<String, u8>,
     pub captured_settle: Vec<Value>,
     pub captured_cancel: Vec<Value>,
+    pub captured_buyer_cancels: Vec<Value>,
+    pub captured_reverse_rebalances: Vec<u64>,
     pub tlc_expiry_offset_secs: i64,
+    pub allow_settle: bool,
+    pub buyer_behavior: MockNodeRpcBehavior,
+    pub lsp_behavior: MockNodeRpcBehavior,
+    pub seller_behavior: MockNodeRpcBehavior,
 }
 
 impl MockFiberTrioState {
@@ -253,14 +294,37 @@ impl MockFiberTrioState {
             invoices_by_hash: HashMap::new(),
             hash_by_invoice: HashMap::new(),
             payments_by_hash: HashMap::new(),
+            buyer_invoices_by_hash: HashMap::new(),
+            buyer_hash_by_invoice: HashMap::new(),
+            buyer_preimage_by_hash: HashMap::new(),
+            seller_payments_by_hash: HashMap::new(),
+            seller_poll_remaining: HashMap::new(),
             captured_settle: Vec::new(),
             captured_cancel: Vec::new(),
+            captured_buyer_cancels: Vec::new(),
+            captured_reverse_rebalances: Vec::new(),
             tlc_expiry_offset_secs: 3_600,
+            allow_settle: false,
+            buyer_behavior: MockNodeRpcBehavior::default(),
+            lsp_behavior: MockNodeRpcBehavior::default(),
+            seller_behavior: MockNodeRpcBehavior::default(),
+        }
+    }
+
+    pub fn behavior_mut(&mut self, role: TrioRole) -> &mut MockNodeRpcBehavior {
+        match role {
+            TrioRole::Buyer => &mut self.buyer_behavior,
+            TrioRole::Lsp => &mut self.lsp_behavior,
+            TrioRole::Seller => &mut self.seller_behavior,
         }
     }
 
     pub fn set_tlc_expiry_offset_secs(&mut self, offset: i64) {
         self.tlc_expiry_offset_secs = offset;
+    }
+
+    pub fn set_allow_settle(&mut self, allow: bool) {
+        self.allow_settle = allow;
     }
 
     fn format_channel(&self, channel: &MockChannel, perspective_is_a: bool) -> Value {
@@ -338,8 +402,8 @@ impl Drop for MockFiberTrio {
     }
 }
 
-#[derive(Clone, Copy)]
-enum TrioRole {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrioRole {
     Buyer,
     Lsp,
     Seller,
@@ -421,6 +485,18 @@ pub fn expected_fee_base(net_udt_base: u64) -> u64 {
     u64::try_from(fee_u128).expect("fee fits u64")
 }
 
+fn format_payment_json(pay: &MockPaymentRecord) -> Value {
+    let mut body = json!({
+        "payment_hash": format!("0x{}", pay.payment_hash),
+        "status": pay.status,
+        "fee": format!("0x{:x}", pay.fee_base),
+    });
+    if let Some(ref pre) = pay.payment_preimage {
+        body["payment_preimage"] = json!(pre);
+    }
+    body
+}
+
 async fn handle_trio_rpc(
     state: Arc<Mutex<MockFiberTrioState>>,
     role: TrioRole,
@@ -434,6 +510,47 @@ async fn handle_trio_rpc(
         .and_then(|a| a.first())
         .cloned()
         .unwrap_or_else(|| json!({}));
+
+    let behavior = {
+        let guard = state.lock().expect("trio lock");
+        match role {
+            TrioRole::Buyer => guard.buyer_behavior.clone(),
+            TrioRole::Lsp => guard.lsp_behavior.clone(),
+            TrioRole::Seller => guard.seller_behavior.clone(),
+        }
+    };
+
+    if method == "list_channels" {
+        if let Some(delay) = behavior.list_channels_delay {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(err_msg) = behavior.list_channels_error {
+            return rpc_err(id, -32050, err_msg);
+        }
+    } else if matches!(role, TrioRole::Seller) && method == "send_payment" {
+        if let Some(delay) = behavior.reverse_rebalance_delay {
+            tokio::time::sleep(delay).await;
+        }
+    } else if method == "node_info" {
+        match behavior.node_info_mode {
+            MockNodeInfoMode::Unsupported => {
+                return rpc_err(id, -32601, "unsupported RPC method 'node_info'");
+            }
+            MockNodeInfoMode::Ok => {
+                return rpc_ok(id, json!({ "version": "0.11.0-rc1", "currency": "Fibt" }));
+            }
+            MockNodeInfoMode::Delay(delay) => {
+                tokio::time::sleep(delay).await;
+                return rpc_ok(id, json!({ "version": "0.11.0-rc1", "currency": "Fibt" }));
+            }
+            MockNodeInfoMode::Error(err_msg) => {
+                return rpc_err(id, -32050, err_msg);
+            }
+            MockNodeInfoMode::MalformedJson => {
+                return (StatusCode::OK, "{malformed-node-info-json").into_response();
+            }
+        }
+    }
 
     let mut guard = state.lock().expect("trio lock");
 
@@ -459,6 +576,241 @@ async fn handle_trio_rpc(
                 "channels": [guard.format_channel(&guard.ch_lsp_seller, false)]
             }),
         ),
+        (TrioRole::Buyer, "new_invoice") => {
+            if let Some(err_msg) = guard.buyer_behavior.reverse_rebalance_error.clone() {
+                return rpc_err(id, -32050, err_msg);
+            }
+            if params.get("currency").and_then(Value::as_str) != Some("Fibt") {
+                return rpc_err(id, -32602, "rebalance currency must be Fibt");
+            }
+            if params.get("hash_algorithm").and_then(Value::as_str) != Some("sha256") {
+                return rpc_err(id, -32602, "rebalance hash_algorithm must be sha256");
+            }
+            let expected_udt = serde_json::to_value(&guard.udt_type_script).unwrap();
+            if params.get("udt_type_script") != Some(&expected_udt) {
+                return rpc_err(id, -32602, "rebalance udt_type_script mismatch");
+            }
+            let amount_base = match parse_0x_u64(params.get("amount")) {
+                Ok(v) if v > 0 => v,
+                _ => return rpc_err(id, -32602, "invalid amount"),
+            };
+            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
+                Ok(v) => v,
+                Err(e) => return rpc_err(id, -32602, e),
+            };
+            let preimage_hex = match normalize_0x_hash32(params.get("payment_preimage")) {
+                Ok(v) => v,
+                Err(e) => return rpc_err(id, -32602, e),
+            };
+            let Ok(preimage_bytes) = hex::decode(&preimage_hex) else {
+                return rpc_err(id, -32602, "invalid payment_preimage hex");
+            };
+            if sha256_hex(&preimage_bytes) != ph {
+                return rpc_err(id, -32602, "payment_preimage SHA-256 mismatch");
+            }
+            let invoice_address = format!("fib1rev_{}", &ph[..16]);
+            guard
+                .buyer_hash_by_invoice
+                .insert(invoice_address.clone(), ph.clone());
+            guard
+                .buyer_preimage_by_hash
+                .insert(ph.clone(), format!("0x{preimage_hex}"));
+            guard.buyer_invoices_by_hash.insert(
+                ph.clone(),
+                MockInvoiceRecord {
+                    payment_hash: ph,
+                    amount_base,
+                    status: "Open".to_string(),
+                    tlc_expiry_unix: None,
+                },
+            );
+            rpc_ok(
+                id,
+                json!({
+                    "invoice_address": invoice_address,
+                    "invoice": { "currency": "Fibt" }
+                }),
+            )
+        }
+        (TrioRole::Buyer, "cancel_invoice") => {
+            guard.captured_buyer_cancels.push(params.clone());
+            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
+                Ok(v) => v,
+                Err(e) => return rpc_err(id, -32602, e),
+            };
+            if let Some(inv) = guard.buyer_invoices_by_hash.get_mut(&ph) {
+                inv.status = "Cancelled".to_string();
+            }
+            rpc_ok(id, json!({}))
+        }
+        (TrioRole::Seller, "send_payment") => {
+            if let Some(err_msg) = guard
+                .seller_behavior
+                .reverse_rebalance_error
+                .clone()
+                .or_else(|| guard.lsp_behavior.reverse_rebalance_error.clone())
+            {
+                return rpc_err(id, -32050, err_msg);
+            }
+            let invoice_addr = params
+                .get("invoice")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let Some(ph) = guard.buyer_hash_by_invoice.get(&invoice_addr).cloned() else {
+                return rpc_err(id, -32004, "unknown buyer rebalance invoice");
+            };
+            let Some(inv_snapshot) = guard.buyer_invoices_by_hash.get(&ph).cloned() else {
+                return rpc_err(id, -32004, "unknown buyer rebalance invoice hash");
+            };
+            if inv_snapshot.status != "Open" {
+                return rpc_err(id, -32005, "buyer invoice is no longer Open");
+            }
+            let fee_base = expected_fee_base(inv_snapshot.amount_base);
+            if let Ok(max_fee) = parse_0x_u64(params.get("max_fee_amount"))
+                && fee_base > max_fee
+            {
+                return rpc_err(id, -32011, "reverse rebalance fee exceeds max_fee_amount");
+            }
+            if !matches!(parse_0x_u64(params.get("max_fee_rate")), Ok(rate) if rate > 0) {
+                return rpc_err(id, -32602, "max_fee_rate must be positive");
+            }
+            let mode = guard.seller_behavior.reverse_rebalance_mode.clone();
+            match mode {
+                MockReverseRebalanceMode::ImmediateFail => {
+                    guard.seller_payments_by_hash.insert(
+                        ph.clone(),
+                        MockPaymentRecord {
+                            payment_hash: ph.clone(),
+                            status: "Failed".to_string(),
+                            fee_base,
+                            payment_preimage: None,
+                        },
+                    );
+                    rpc_ok(
+                        id,
+                        json!({
+                            "payment_hash": format!("0x{ph}"),
+                            "status": "Failed",
+                            "fee": format!("0x{:x}", fee_base),
+                        }),
+                    )
+                }
+                MockReverseRebalanceMode::InflightThenSuccess
+                | MockReverseRebalanceMode::InflightThenFail => {
+                    guard.seller_poll_remaining.insert(ph.clone(), 2);
+                    guard.seller_payments_by_hash.insert(
+                        ph.clone(),
+                        MockPaymentRecord {
+                            payment_hash: ph.clone(),
+                            status: "Inflight".to_string(),
+                            fee_base,
+                            payment_preimage: None,
+                        },
+                    );
+                    rpc_ok(
+                        id,
+                        json!({
+                            "payment_hash": format!("0x{ph}"),
+                            "status": "Inflight",
+                            "fee": format!("0x{:x}", fee_base),
+                        }),
+                    )
+                }
+                MockReverseRebalanceMode::ImmediateSuccess => {
+                    let seller_debit = inv_snapshot.amount_base.saturating_add(fee_base);
+                    let buyer_credit = inv_snapshot.amount_base;
+                    if guard.ch_lsp_seller.side_b_local < seller_debit {
+                        return rpc_err(id, -32010, "insufficient Seller channel UDT liquidity");
+                    }
+                    if guard.ch_buyer_lsp.side_b_local < buyer_credit {
+                        return rpc_err(
+                            id,
+                            -32010,
+                            "insufficient LSP->Buyer channel UDT liquidity",
+                        );
+                    }
+
+                    guard.ch_lsp_seller.side_b_local -= seller_debit;
+                    guard.ch_lsp_seller.side_a_local += seller_debit;
+                    guard.ch_buyer_lsp.side_b_local -= buyer_credit;
+                    guard.ch_buyer_lsp.side_a_local += buyer_credit;
+
+                    if let Some(inv) = guard.buyer_invoices_by_hash.get_mut(&ph) {
+                        inv.status = "Paid".to_string();
+                    }
+                    let pre = guard.buyer_preimage_by_hash.get(&ph).cloned();
+                    guard.seller_payments_by_hash.insert(
+                        ph.clone(),
+                        MockPaymentRecord {
+                            payment_hash: ph.clone(),
+                            status: "Success".to_string(),
+                            fee_base,
+                            payment_preimage: pre.clone(),
+                        },
+                    );
+                    guard.captured_reverse_rebalances.push(buyer_credit);
+
+                    rpc_ok(
+                        id,
+                        json!({
+                            "payment_hash": format!("0x{ph}"),
+                            "status": "Success",
+                            "fee": format!("0x{:x}", fee_base),
+                            "payment_preimage": pre,
+                        }),
+                    )
+                }
+            }
+        }
+        (TrioRole::Seller, "get_payment") => {
+            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
+                Ok(v) => v,
+                Err(e) => return rpc_err(id, -32602, e),
+            };
+            let remaining = guard.seller_poll_remaining.get(&ph).copied().unwrap_or(0);
+            if remaining > 1 {
+                guard.seller_poll_remaining.insert(ph.clone(), remaining - 1);
+            } else if remaining == 1 {
+                guard.seller_poll_remaining.remove(&ph);
+                let mode = guard.seller_behavior.reverse_rebalance_mode.clone();
+                if mode == MockReverseRebalanceMode::InflightThenSuccess {
+                    if let Some(inv_snapshot) = guard.buyer_invoices_by_hash.get(&ph).cloned() {
+                        let fee_base = expected_fee_base(inv_snapshot.amount_base);
+                        let seller_debit = inv_snapshot.amount_base.saturating_add(fee_base);
+                        let buyer_credit = inv_snapshot.amount_base;
+                        if guard.ch_lsp_seller.side_b_local >= seller_debit
+                            && guard.ch_buyer_lsp.side_b_local >= buyer_credit
+                        {
+                            guard.ch_lsp_seller.side_b_local -= seller_debit;
+                            guard.ch_lsp_seller.side_a_local += seller_debit;
+                            guard.ch_buyer_lsp.side_b_local -= buyer_credit;
+                            guard.ch_buyer_lsp.side_a_local += buyer_credit;
+                            if let Some(inv) = guard.buyer_invoices_by_hash.get_mut(&ph) {
+                                inv.status = "Paid".to_string();
+                            }
+                            let pre = guard.buyer_preimage_by_hash.get(&ph).cloned();
+                            if let Some(pay) = guard.seller_payments_by_hash.get_mut(&ph) {
+                                pay.status = "Success".to_string();
+                                pay.payment_preimage = pre;
+                            }
+                            guard.captured_reverse_rebalances.push(buyer_credit);
+                        } else if let Some(pay) = guard.seller_payments_by_hash.get_mut(&ph) {
+                            pay.status = "Failed".to_string();
+                        }
+                    }
+                } else if mode == MockReverseRebalanceMode::InflightThenFail
+                    && let Some(pay) = guard.seller_payments_by_hash.get_mut(&ph)
+                {
+                    pay.status = "Failed".to_string();
+                }
+            }
+            let Some(pay) = guard.seller_payments_by_hash.get(&ph) else {
+                return rpc_err(id, -32004, "payment not found");
+            };
+            rpc_ok(id, format_payment_json(pay))
+        }
         (TrioRole::Seller, "new_invoice") => {
             let amount_base = match parse_0x_u64(params.get("amount")) {
                 Ok(v) if v > 0 => v,
@@ -581,23 +933,62 @@ async fn handle_trio_rpc(
             let Some(pay) = guard.payments_by_hash.get(&ph) else {
                 return rpc_err(id, -32004, "payment not found");
             };
-            let mut body = json!({
-                "payment_hash": format!("0x{}", pay.payment_hash),
-                "status": pay.status,
-                "fee": format!("0x{:x}", pay.fee_base),
-            });
-            if let Some(ref pre) = pay.payment_preimage {
-                body["payment_preimage"] = json!(pre);
-            }
-            rpc_ok(id, body)
+            rpc_ok(id, format_payment_json(pay))
         }
         (TrioRole::Seller, "settle_invoice") => {
-            guard.captured_settle.push(params);
-            rpc_err(
-                id,
-                -32099,
-                "settle_invoice must not be invoked in Story 4.2 cancel/timeout test",
-            )
+            guard.captured_settle.push(params.clone());
+            if !guard.allow_settle {
+                return rpc_err(
+                    id,
+                    -32099,
+                    "settle_invoice must not be invoked in Story 4.2 cancel/timeout test",
+                );
+            }
+            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
+                Ok(v) => v,
+                Err(e) => return rpc_err(id, -32602, e),
+            };
+            let preimage_hex = match normalize_0x_hash32(params.get("payment_preimage")) {
+                Ok(v) => v,
+                Err(e) => return rpc_err(id, -32602, e),
+            };
+            let Ok(preimage_bytes) = hex::decode(&preimage_hex) else {
+                return rpc_err(id, -32602, "invalid payment_preimage hex");
+            };
+            if sha256_hex(&preimage_bytes) != ph {
+                return rpc_err(id, -32602, "payment_preimage SHA-256 mismatch");
+            }
+            let Some(inv) = guard.invoices_by_hash.get_mut(&ph) else {
+                return rpc_err(id, -32004, "invoice not found");
+            };
+            if inv.status != "Received" {
+                return rpc_err(id, -32005, "invoice is not in Received status");
+            }
+            inv.status = "Paid".to_string();
+
+            if let Some(idx) = guard
+                .ch_buyer_lsp
+                .pending_tlcs
+                .iter()
+                .position(|t| t.payment_hash == ph)
+            {
+                let tlc = guard.ch_buyer_lsp.pending_tlcs.remove(idx);
+                guard.ch_buyer_lsp.side_b_local += tlc.amount_base;
+            }
+            if let Some(idx) = guard
+                .ch_lsp_seller
+                .pending_tlcs
+                .iter()
+                .position(|t| t.payment_hash == ph)
+            {
+                let tlc = guard.ch_lsp_seller.pending_tlcs.remove(idx);
+                guard.ch_lsp_seller.side_b_local += tlc.amount_base;
+            }
+            if let Some(pay) = guard.payments_by_hash.get_mut(&ph) {
+                pay.status = "Success".to_string();
+                pay.payment_preimage = Some(format!("0x{preimage_hex}"));
+            }
+            rpc_ok(id, json!({}))
         }
         (TrioRole::Seller, "cancel_invoice") => {
             guard.captured_cancel.push(params.clone());

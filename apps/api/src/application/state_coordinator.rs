@@ -6,10 +6,11 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast};
 use zeroize::Zeroizing;
 
 use crate::adapters::logging::redact_sensitive_text;
+use crate::application::demo_registry::DemoDropRegistry;
 use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
 use crate::domain::models::{DropId, DropRecord, DropStatus};
@@ -289,6 +290,8 @@ pub struct DropStateCoordinator {
     sse_heartbeat_interval: Duration,
     lifecycle_locks: Mutex<HashMap<DropId, Weak<Mutex<()>>>>,
     channels: Mutex<HashMap<DropId, ChannelEntry>>,
+    transition_notify: Arc<Notify>,
+    demo_registry: Arc<DemoDropRegistry>,
 }
 
 impl DropStateCoordinator {
@@ -306,7 +309,34 @@ impl DropStateCoordinator {
             sse_heartbeat_interval: DEFAULT_SSE_HEARTBEAT_INTERVAL,
             lifecycle_locks: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
+            transition_notify: Arc::new(Notify::new()),
+            demo_registry: Arc::new(DemoDropRegistry::new()),
         }
+    }
+
+    /// Attaches a shared [`DemoDropRegistry`] so non-`Pending` CAS transitions prune `#s` immediately.
+    #[must_use]
+    pub fn with_demo_registry(mut self, registry: Arc<DemoDropRegistry>) -> Self {
+        self.demo_registry = registry;
+        self
+    }
+
+    /// Returns the [`DemoDropRegistry`] bound to this coordinator.
+    #[must_use]
+    pub fn demo_registry(&self) -> &Arc<DemoDropRegistry> {
+        &self.demo_registry
+    }
+
+    /// Returns the lifecycle change [`Notify`] woken after committed transitions or TTL purges.
+    #[must_use]
+    pub fn transition_notifier(&self) -> &Arc<Notify> {
+        &self.transition_notify
+    }
+
+    /// Wakes background workers (e.g. [`crate::workers::demo_bootstrapper::DemoBootstrapper`])
+    /// waiting on drop lifecycle or TTL changes.
+    pub fn notify_lifecycle_changed(&self) {
+        self.transition_notify.notify_waiters();
     }
 
     /// Overrides the SSE heartbeat interval (clamped to `>= 1ms`, useful for deterministic tests).
@@ -442,12 +472,18 @@ impl DropStateCoordinator {
             return Ok(false);
         }
 
+        let removed_demo = if req.new_status != DropStatus::Pending {
+            self.demo_registry.remove_by_drop_id(&req.drop_id).await
+        } else {
+            false
+        };
+
         match req.new_status {
             DropStatus::Settled | DropStatus::Cancelled => {
                 self.preimage_vault.remove(&req.drop_id).await;
             }
             DropStatus::Expired => {
-                if !self.can_reissue_enabled {
+                if !self.can_reissue_enabled || removed_demo {
                     self.preimage_vault.remove(&req.drop_id).await;
                 }
             }
@@ -463,6 +499,7 @@ impl DropStateCoordinator {
             },
         };
         self.publish_event(&req.drop_id, event).await;
+        self.notify_lifecycle_changed();
 
         tracing::info!(
             drop_id = %req.drop_id,
@@ -517,6 +554,7 @@ impl DropStateCoordinator {
             },
         )
         .await;
+        self.notify_lifecycle_changed();
 
         tracing::info!(
             drop_id = %drop_id,

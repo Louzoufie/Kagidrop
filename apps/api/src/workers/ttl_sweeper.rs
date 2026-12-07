@@ -172,6 +172,15 @@ impl TtlSweeper {
             }
         }
 
+        if !purged_drop_ids.is_empty()
+            && let Some(coord) = &self.state_coordinator
+        {
+            for drop_id in &purged_drop_ids {
+                coord.demo_registry().remove_by_drop_id(drop_id).await;
+            }
+            coord.notify_lifecycle_changed();
+        }
+
         if !purged_drop_ids.is_empty() || blobs_deleted > 0 || blob_delete_errors > 0 {
             tracing::info!(
                 purged_count = purged_drop_ids.len(),

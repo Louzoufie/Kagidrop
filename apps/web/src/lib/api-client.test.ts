@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import {
   cancelAtomicDrop,
   createAtomicDrop,
+  fetchDemoDrops,
   fetchPublicConfig,
   fetchPublicDrop,
   isSafeDropResourceUrl,
   KagiDropApiError,
   reissueAtomicDrop,
   triggerDemoPay,
+  validateDemoDropsResponse,
 } from "./api-client.ts";
 
 test("fetchPublicConfig requests /api/config with cache no-store and validates payload", async () => {
@@ -1043,5 +1045,118 @@ test("triggerDemoPay posts POST /api/drops/:id/demo-pay, validates 202 Inflight,
       }),
     (err: unknown) =>
       err instanceof KagiDropApiError && err.status === 502 && err.code === "INVALID_RESPONSE"
+  );
+});
+
+test("fetchDemoDrops requests /api/demo-drops with cache no-store and validates strict item contracts", async () => {
+  let capturedUrl = "";
+  let capturedInit: RequestInit | undefined;
+
+  const res = await fetchDemoDrops({
+    fetchImpl: async (url, init) => {
+      capturedUrl = String(url);
+      capturedInit = init;
+      return new Response(
+        JSON.stringify({
+          drops: [
+            {
+              drop_id: "kd_01JE0ABC1234567890IMG001",
+              filename: "Hero_Sculpt_Studio_HD.png",
+              file_type: "png",
+              plaintext_size_bytes: 32_768,
+              net_udt_base: "25000000",
+              fee_base: "375000",
+              buyer_total_base: "25375000",
+              salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAA",
+              status: "Pending",
+            },
+            {
+              drop_id: "kd_01JE0ABC1234567890ZIP002",
+              filename: "bali-brand-kit-v3.zip",
+              file_type: "zip",
+              plaintext_size_bytes: 4_096,
+              net_udt_base: "45000000",
+              fee_base: "675000",
+              buyer_total_base: "45675000",
+              salt_b64url: "m8Q3nW9yR5sU8pC2xA6dAQ",
+              status: "Pending",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    },
+  });
+
+  assert.equal(capturedUrl, "/api/demo-drops");
+  assert.equal(capturedInit?.cache, "no-store");
+  assert.equal(res.drops.length, 2);
+  assert.equal(res.drops[0].file_type, "png");
+  assert.equal(res.drops[1].file_type, "zip");
+
+  const empty = validateDemoDropsResponse({ drops: [] });
+  assert.deepEqual(empty, { drops: [] });
+
+  const validItem = res.drops[0];
+  const validItem2 = res.drops[1];
+  const oversizedDrops = Array.from({ length: 17 }, (_, i) => ({
+    ...validItem,
+    drop_id: `kd_01JE0ABC1234567890IMG${String(i).padStart(3, "0")}`,
+  }));
+  for (const badPayload of [
+    null,
+    { drops: "not-array" },
+    { drops: oversizedDrops },
+    { drops: [validItem, { ...validItem2, drop_id: validItem.drop_id }] },
+    { drops: [{ ...validItem, drop_id: ` ${validItem.drop_id} ` }] },
+    { drops: [{ ...validItem, net_udt_base: "0", fee_base: "0", buyer_total_base: "0" }] },
+    { drops: [{ ...validItem, net_udt_base: "999999", fee_base: "15000", buyer_total_base: "1014999" }] },
+    {
+      drops: [
+        {
+          ...validItem,
+          net_udt_base: "100000000001000000",
+          fee_base: "1500000000015000",
+          buyer_total_base: "101500000001015000",
+        },
+      ],
+    },
+    { drops: [{ ...validItem, status: "Held" }] },
+    { drops: [{ ...validItem, file_type: "exe" }] },
+    { drops: [{ ...validItem, plaintext_size_bytes: -1 }] },
+    { drops: [{ ...validItem, plaintext_size_bytes: 12.5 }] },
+    { drops: [{ ...validItem, buyer_total_base: "25000000" }] },
+    { drops: [{ ...validItem, salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAB" }] },
+    { drops: [{ ...validItem, drop_id: "  " }] },
+  ]) {
+    assert.throws(
+      () => validateDemoDropsResponse(badPayload),
+      (err: unknown) =>
+        err instanceof KagiDropApiError &&
+        err.status === 502 &&
+        err.code === "INVALID_RESPONSE"
+    );
+  }
+
+  await assert.rejects(
+    () =>
+      fetchDemoDrops({
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Demo drops service is not configured",
+                retry_after_secs: 5,
+              },
+            }),
+            { status: 503, headers: { "Retry-After": "5" } }
+          ),
+      }),
+    (err: unknown) =>
+      err instanceof KagiDropApiError &&
+      err.status === 503 &&
+      err.code === "SERVICE_UNAVAILABLE" &&
+      err.retryAfterSecs === 5
   );
 });
