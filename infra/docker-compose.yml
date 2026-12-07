@@ -1,0 +1,113 @@
+# KagiDrop Production VPS Application Stack (8 GB Envelope: AD-10, AD-12, NFR-7, NFR-9)
+# Total app caps: caddy (256m) + kagidrop-web (512m) + kagidrop-api (2560m) = 3328m.
+# Combined with infra/docker-compose.fiber.yml (1200m + 3*384m = 2352m) => 5680 MiB (5.55 GiB <= 5.58 GiB cap).
+
+x-kagidrop-logging: &kagidrop_logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: caddy
+    restart: unless-stopped
+    mem_limit: 256m
+    memswap_limit: 384m
+    logging: *kagidrop_logging
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      KAGIDROP_DOMAIN: ${KAGIDROP_DOMAIN:-demo.kagidrop.app}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      kagidrop-web:
+        condition: service_healthy
+      kagidrop-api:
+        condition: service_healthy
+    networks:
+      - kagidrop_net
+
+  kagidrop-web:
+    image: ${KAGIDROP_WEB_IMAGE:-kagidrop-web:release}
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_WORKER_PUBKEY_ED25519: ${NEXT_PUBLIC_WORKER_PUBKEY_ED25519:-}
+        EXPECTED_WORKER_PUBKEY_ED25519: ${EXPECTED_WORKER_PUBKEY_ED25519:-}
+        KAGIDROP_ENV: production
+    container_name: kagidrop-web
+    restart: unless-stopped
+    mem_limit: 512m
+    memswap_limit: 768m
+    logging: *kagidrop_logging
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      R2_PUBLIC_ORIGIN: ${R2_PUBLIC_ORIGIN:-}
+      NEXT_PUBLIC_WORKER_PUBKEY_ED25519: ${NEXT_PUBLIC_WORKER_PUBKEY_ED25519:-}
+    expose:
+      - "3000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    networks:
+      - kagidrop_net
+
+  kagidrop-api:
+    image: ${KAGIDROP_API_IMAGE:-kagidrop-api:release}
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+    container_name: kagidrop-api
+    restart: unless-stopped
+    mem_limit: 2560m
+    memswap_limit: 3072m
+    logging: *kagidrop_logging
+    env_file:
+      - path: ../.env
+        required: false
+    volumes:
+      - kagidrop_sqlite:/app/data/sqlite
+      - kagidrop_blobs:/app/data/blobs
+    expose:
+      - "8080"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf http://127.0.0.1:8080/api/config >/dev/null || exit 1",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    networks:
+      - kagidrop_net
+
+volumes:
+  caddy_data:
+  caddy_config:
+  kagidrop_sqlite:
+  kagidrop_blobs:
+
+networks:
+  kagidrop_net:
+    external: true
+    name: kagidrop_net

@@ -1,7 +1,7 @@
 # Option 3A systemd unit for KagiDrop's 3-node Fiber Forge Devnet Trio (AD-2)
-# Runs the AD-2 fallback (infra/docker-compose.fiber.yml) pinning uniform nervos/fiber:0.10.1
+# Runs the AD-2 fallback (infra/docker-compose.fiber.yml) pinning uniform nervos/fiber:0.11.0-rc2 (v0.11.0)
 # across fnn-buyer, fnn-lsp, and fnn-seller on external Docker network `kagidrop_net`.
-# Enforces devnet currency (`Fibt` only) and container RAM caps via ExecStartPost.
+# Enforces devnet currency (`Fibt` only) and container RAM/swap caps via ExecStartPost.
 
 [Unit]
 Description=KagiDrop Fiber Forge 3-Node Devnet Trio (AD-2)
@@ -19,8 +19,8 @@ EnvironmentFile=-/opt/kagidrop/.env
 ExecStartPre=/bin/sh -c 'test "$${FIBER_NETWORK_CURRENCY:-Fibt}" = "Fibt" || { echo "Refusing startup: FIBER_NETWORK_CURRENCY must be Fibt" >&2; exit 1; }'
 ExecStartPre=/bin/sh -c 'docker network inspect kagidrop_net >/dev/null 2>&1 || docker network create --driver bridge kagidrop_net'
 ExecStart=/usr/bin/docker compose -f /opt/kagidrop/infra/docker-compose.fiber.yml up -d --wait
-ExecStartPost=/usr/bin/docker update --memory=1200m ckb-devnet
-ExecStartPost=/usr/bin/docker update --memory=384m fnn-buyer fnn-lsp fnn-seller
+ExecStartPost=/usr/bin/docker update --memory=1200m --memory-swap=1536m ckb-devnet
+ExecStartPost=/usr/bin/docker update --memory=384m --memory-swap=512m fnn-buyer fnn-lsp fnn-seller
 ExecStop=/usr/bin/docker compose -f /opt/kagidrop/infra/docker-compose.fiber.yml down
 TimeoutStartSec=180
 TimeoutStopSec=60

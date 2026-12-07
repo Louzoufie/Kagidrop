@@ -1,13 +1,15 @@
 import { createHash, randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
-export const EXPECTED_FIBER_VERSION = "0.10.1";
+export const EXPECTED_FIBER_VERSION = "0.11.0";
 export const EXPECTED_FIBER_IMAGE_DIGEST =
-  "sha256:a808a66e9b3d0f8b31fc848e6a96b7e225add71213b266f01e1a5780abdfbbab";
+  "sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec";
 export const EXPECTED_CURRENCY = "Fibt";
 export const CHANNEL_UDT_BASE_UNITS = 1_000_000_000_000n; // 1,000,000.00 UDT (6 decimals)
 export const LSP_FEE_PROPORTIONAL_PPM = 15_000n; // 0x3a98 (1.5%)
-export const FINAL_EXPIRY_DELTA_MS_HEX = "0x36ee800"; // 57,600,000 ms (16h min)
+export const FINAL_EXPIRY_DELTA_MS_HEX = "0x36ee800"; // 57,600,000 ms (16h >= ~160m release MIN_TLC_EXPIRY_DELTA)
+export const RELEASE_MIN_TLC_EXPIRY_DELTA_MS = 9_600_000n; // ~160 min (2/3 of 4h CKB epoch)
+export const SAFETY_BLOCK_WINDOW = 40;
 export const DEFAULT_MAX_FEE_RATE_HEX = "0x10";
 export const DEFAULT_GATE_TEST_AMOUNT_BASE = 10_000_000n; // 10.00 UDT
 export const DEFAULT_INVOICE_EXPIRY_SECS = 86_400;
@@ -117,11 +119,20 @@ function parsePositiveInt(raw, fallback, name, max = Number.MAX_SAFE_INTEGER) {
 }
 
 export function loadRuntimeConfig(env = process.env) {
-  const currency =
-    env.FIBER_NETWORK_CURRENCY === undefined ? EXPECTED_CURRENCY : env.FIBER_NETWORK_CURRENCY.trim();
+  const currency = typeof env.FIBER_NETWORK_CURRENCY === "string" ? env.FIBER_NETWORK_CURRENCY.trim() : "";
   if (currency !== EXPECTED_CURRENCY) {
     throw new Error(
       `Refusing execution: FIBER_NETWORK_CURRENCY must be '${EXPECTED_CURRENCY}' (devnet), got '${currency}'`,
+    );
+  }
+
+  const expectedFiberImageDigest = nonEmptyEnv(
+    env.EXPECTED_FIBER_IMAGE_DIGEST,
+    EXPECTED_FIBER_IMAGE_DIGEST,
+  ).toLowerCase();
+  if (!/^sha256:[0-9a-f]{64}$/.test(expectedFiberImageDigest)) {
+    throw new Error(
+      `Invalid EXPECTED_FIBER_IMAGE_DIGEST: expected 'sha256:<64 hex>', got '${expectedFiberImageDigest}'`,
     );
   }
 
@@ -220,6 +231,7 @@ export function loadRuntimeConfig(env = process.env) {
 
   return {
     currency,
+    expectedFiberImageDigest,
     buyerRpcUrl: nonEmptyEnv(env.FNN_BUYER_RPC_URL, "http://fnn-buyer:8227"),
     lspRpcUrl: nonEmptyEnv(env.FNN_LSP_RPC_URL, "http://fnn-lsp:8227"),
     sellerRpcUrl: nonEmptyEnv(env.FNN_SELLER_RPC_URL, "http://fnn-seller:8227"),
@@ -277,6 +289,7 @@ export async function verifyUniformNodes(config) {
     ["fnn-seller", config.sellerRpcUrl],
   ];
 
+  const expectedDigest = config.expectedFiberImageDigest || EXPECTED_FIBER_IMAGE_DIGEST;
   const infos = {};
   const versions = new Set();
   const chainHashes = new Set();
@@ -298,14 +311,18 @@ export async function verifyUniformNodes(config) {
     if (!normalized) {
       throw new Error(`[${nodeName}] node_info missing 'version' field`);
     }
-    if (normalized.startsWith("0.9.") || normalized !== EXPECTED_FIBER_VERSION) {
+    if (
+      normalized.startsWith("0.9.") ||
+      normalized.startsWith("0.10.") ||
+      normalized !== EXPECTED_FIBER_VERSION
+    ) {
       throw new Error(
         `[${nodeName}] Fiber version mismatch: expected '${EXPECTED_FIBER_VERSION}', got '${rawVersion}'`,
       );
     }
-    if (info.image_digest !== undefined && info.image_digest !== EXPECTED_FIBER_IMAGE_DIGEST) {
+    if (info.image_digest !== undefined && String(info.image_digest).toLowerCase() !== expectedDigest) {
       throw new Error(
-        `[${nodeName}] image_digest mismatch: expected '${EXPECTED_FIBER_IMAGE_DIGEST}', got '${info.image_digest}'`,
+        `[${nodeName}] image_digest mismatch: expected '${expectedDigest}', got '${info.image_digest}'`,
       );
     }
 
@@ -351,7 +368,7 @@ export function isChannelClosedOrClosing(channel) {
 export function matchesUdtScript(channel, udtTypeScript) {
   if (!udtTypeScript) return true;
   const script = channel?.funding_udt_type_script ?? channel?.udt_type_script;
-  if (script == null) return true;
+  if (script == null) return false;
   if (typeof script !== "object") return false;
   return (
     String(script.code_hash ?? "").toLowerCase() === udtTypeScript.code_hash.toLowerCase() &&
@@ -367,7 +384,7 @@ export async function listChannels(nodeName, url, timeoutMs = 5_000) {
 
 export function filterReadyUdtChannels(channels, udtTypeScript) {
   return channels.filter((ch) => {
-    if (ch?.state !== undefined && !isChannelReady(ch)) {
+    if (!isChannelReady(ch)) {
       return false;
     }
     return matchesUdtScript(ch, udtTypeScript);
@@ -512,11 +529,32 @@ function buildHoldInvoiceParams(paymentHashHex, amountHex, expirySecs, config, d
   return params;
 }
 
+function normalizeTimestampSecs(rawBigInt) {
+  if (rawBigInt <= 0n) return null;
+  const secs = rawBigInt >= 10_000_000_000n ? rawBigInt / 1000n : rawBigInt;
+  return secs > 0n ? Number(secs) : null;
+}
+
+function extractMatchingPendingTlcs(channels, paymentHashHex) {
+  const target = paymentHashHex.toLowerCase();
+  const matched = [];
+  for (const ch of channels) {
+    const tlcs = Array.isArray(ch?.pending_tlcs) ? ch.pending_tlcs : [];
+    for (const tlc of tlcs) {
+      const ph = String(tlc?.payment_hash ?? "").toLowerCase();
+      if (ph === target) {
+        matched.push({ channel_id: ch.channel_id, ...tlc });
+      }
+    }
+  }
+  return matched;
+}
+
 export async function runDay1RpcGate(env = process.env) {
   const config = loadRuntimeConfig(env);
   const checks = {};
 
-  // Check #1: Uniform version parity & currency/connectivity guard
+  // Check #1: Uniform v0.11.0 version parity & currency/connectivity guard
   const nodeInfos = await verifyUniformNodes(config);
   checks.check1_uniform_version_parity = {
     passed: true,
@@ -631,13 +669,28 @@ export async function runDay1RpcGate(env = process.env) {
     fee_hex: toHex(observedFeeBase),
   };
 
-  // Check #4: Fee ceiling & Route Hints visibility (verify ALL ready UDT LSP channels)
-  const rawLspChannelsForFee = await listChannels("fnn-lsp", config.lspRpcUrl, config.rpcTimeoutMs);
+  // Check #4: Fee ceiling, channel enabled state & v0.11.0 Hosted LSP route hint behavior
+  const [rawLspChannelsForFee, rawBuyerChannelsForFee] = await Promise.all([
+    listChannels("fnn-lsp", config.lspRpcUrl, config.rpcTimeoutMs),
+    listChannels("fnn-buyer", config.buyerRpcUrl, config.rpcTimeoutMs),
+  ]);
   const lspChannelsForFee = filterReadyUdtChannels(rawLspChannelsForFee, config.udtTypeScript);
+  const buyerChannelsForFee = filterReadyUdtChannels(rawBuyerChannelsForFee, config.udtTypeScript);
   if (lspChannelsForFee.length === 0) {
     throw new Error("Check #4 failed: no ChannelReady UDT channels reported on fnn-lsp");
   }
+  if (buyerChannelsForFee.length === 0) {
+    throw new Error("Check #4 failed: no ChannelReady UDT channels reported on fnn-buyer");
+  }
+  for (const ch of buyerChannelsForFee) {
+    if (ch.enabled === false) {
+      throw new Error(`Check #4 failed: fnn-buyer channel ${ch.channel_id} is disabled (enabled === false)`);
+    }
+  }
   for (const ch of lspChannelsForFee) {
+    if (ch.enabled === false) {
+      throw new Error(`Check #4 failed: fnn-lsp channel ${ch.channel_id} is disabled (enabled === false)`);
+    }
     if (ch.tlc_fee_proportional_millionths == null) {
       throw new Error(
         `Check #4 failed: fnn-lsp channel ${ch.channel_id} missing tlc_fee_proportional_millionths`,
@@ -673,9 +726,11 @@ export async function runDay1RpcGate(env = process.env) {
     max_fee_amount: maxFeeAmountHex,
     lsp_fee_ppm: LSP_FEE_PROPORTIONAL_PPM.toString(),
     verified_channels: lspChannelsForFee.length,
+    buyer_verified_channels: buyerChannelsForFee.length,
     public_channels: publicChannelCount,
     private_channels: privateChannelCount,
     invoice_route_hints_count: routeHints.length,
+    hosted_lsp_trampoline_mode: routeHints.length === 0,
   };
 
   // Check #5: LSP channel fee delta (poll until channel balances reflect settled fee)
@@ -719,10 +774,11 @@ export async function runDay1RpcGate(env = process.env) {
     expected_fee_base: expectedFeeBase.toString(),
   };
 
-  // Check #6: Cancel auto-refund (100% Buyer UDT restored, 0 fee)
+  // Check #6: Cancel auto-refund (verify debit while Inflight/Received BEFORE cancel, then 100% restoration)
   const rawBuyerChannelsBefore = await listChannels("fnn-buyer", config.buyerRpcUrl, config.rpcTimeoutMs);
   const buyerChannelsBefore = filterReadyUdtChannels(rawBuyerChannelsBefore, config.udtTypeScript);
   const buyerBeforeTotal = sumLocalBalance(buyerChannelsBefore, config.udtTypeScript);
+  const expectedDebitBase = config.testAmountBase + expectedFeeBase;
 
   const secret2 = generateSecretPair();
   const inv2Params = buildHoldInvoiceParams(
@@ -766,6 +822,34 @@ export async function runDay1RpcGate(env = process.env) {
     ["Success", "Failed"],
   );
 
+  let buyerInflightTotal = buyerBeforeTotal;
+  let lastBuyerChannelsInflight = buyerChannelsBefore;
+  try {
+    await pollUntil(
+      async () => {
+        const rawInflight = await listChannels("fnn-buyer", config.buyerRpcUrl, config.rpcTimeoutMs);
+        lastBuyerChannelsInflight = filterReadyUdtChannels(rawInflight, config.udtTypeScript);
+        buyerInflightTotal = sumLocalBalance(lastBuyerChannelsInflight, config.udtTypeScript);
+        return buyerInflightTotal === buyerBeforeTotal - expectedDebitBase
+          ? { done: true, value: true }
+          : { done: false };
+      },
+      {
+        timeoutMs: config.pollTimeoutMs,
+        intervalMs: config.pollIntervalMs,
+        label: `fnn-buyer Inflight debit by ${expectedDebitBase}`,
+      },
+    );
+  } catch (err) {
+    if (err instanceof UnreachableRpcError) {
+      throw err;
+    }
+    const diff = formatChannelSnapshotDiff(buyerChannelsBefore, lastBuyerChannelsInflight);
+    throw new Error(
+      `Check #6 failed: Buyer local_balance did not debit by ${expectedDebitBase} while Inflight (${buyerInflightTotal} vs expected ${buyerBeforeTotal - expectedDebitBase}); diff=${JSON.stringify(diff)}`,
+    );
+  }
+
   await callRpc(
     "fnn-seller",
     config.sellerRpcUrl,
@@ -804,31 +888,22 @@ export async function runDay1RpcGate(env = process.env) {
   checks.check6_cancel_auto_refund = {
     passed: true,
     buyer_before_total_base: buyerBeforeTotal.toString(),
+    inflight_debited_base: (buyerBeforeTotal - buyerInflightTotal).toString(),
     buyer_after_total_base: buyerAfterTotal.toString(),
     refunded_pct: 100,
   };
 
-  // Check #7: Expiry margin calibration via ckb-devnet block rate + get_invoice TLC inspection
+  // Check #7: Expiry margin calibration via ckb-devnet block rate (40-block window) + live Received TLC inspection
   const tipHex = await callRpc("ckb-devnet", config.ckbRpcUrl, "get_tip_block_number", [], config.rpcTimeoutMs);
   const tipNum = parseHexBigInt(tipHex, "get_tip_block_number");
   if (tipNum < 2n) {
     throw new Error(`Check #7 failed: ckb-devnet tip block number must be >= 2, got ${tipNum}`);
   }
   const prevNum = tipNum > 10n ? tipNum - 10n : 1n;
-  const tipHeader = await callRpc(
-    "ckb-devnet",
-    config.ckbRpcUrl,
-    "get_header_by_number",
-    [toHex(tipNum)],
-    config.rpcTimeoutMs,
-  );
-  const prevHeader = await callRpc(
-    "ckb-devnet",
-    config.ckbRpcUrl,
-    "get_header_by_number",
-    [toHex(prevNum)],
-    config.rpcTimeoutMs,
-  );
+  const [tipHeader, prevHeader] = await Promise.all([
+    callRpc("ckb-devnet", config.ckbRpcUrl, "get_header_by_number", [toHex(tipNum)], config.rpcTimeoutMs),
+    callRpc("ckb-devnet", config.ckbRpcUrl, "get_header_by_number", [toHex(prevNum)], config.rpcTimeoutMs),
+  ]);
   const tipTsMs = parseHexBigInt(tipHeader?.timestamp, "tipHeader.timestamp");
   const prevTsMs = parseHexBigInt(prevHeader?.timestamp, "prevHeader.timestamp");
   const blockSpan = Number(tipNum - prevNum);
@@ -840,33 +915,140 @@ export async function runDay1RpcGate(env = process.env) {
     );
   }
 
-  const inspectedInv = await callRpc(
-    "fnn-seller",
-    config.sellerRpcUrl,
-    "get_invoice",
-    [{ payment_hash: secret1.paymentHashHex }],
-    config.rpcTimeoutMs,
-  );
-  if (!inspectedInv || typeof inspectedInv !== "object") {
-    throw new Error("Check #7 failed: get_invoice returned invalid payload during TLC check");
-  }
-  const minMarginForBlocks = Math.ceil(observedBlockIntervalSecs * 3);
-  if (config.settleSafetyMarginSecs < minMarginForBlocks) {
+  const finalExpiryDeltaMs = parseHexBigInt(FINAL_EXPIRY_DELTA_MS_HEX, "FINAL_EXPIRY_DELTA_MS_HEX");
+  if (finalExpiryDeltaMs < RELEASE_MIN_TLC_EXPIRY_DELTA_MS) {
     throw new Error(
-      `Check #7 failed: SETTLE_SAFETY_MARGIN_SECS (${config.settleSafetyMarginSecs}s) is below minimum 3-block safety window (${minMarginForBlocks}s)`,
+      `Check #7 failed: FINAL_EXPIRY_DELTA_MS (${finalExpiryDeltaMs}ms) is below release MIN_TLC_EXPIRY_DELTA (${RELEASE_MIN_TLC_EXPIRY_DELTA_MS}ms)`,
     );
   }
+  const minMarginForBlocks = Math.ceil(observedBlockIntervalSecs * SAFETY_BLOCK_WINDOW);
+  if (config.settleSafetyMarginSecs < minMarginForBlocks) {
+    throw new Error(
+      `Check #7 failed: SETTLE_SAFETY_MARGIN_SECS (${config.settleSafetyMarginSecs}s) is below minimum ${SAFETY_BLOCK_WINDOW}-block safety window (${minMarginForBlocks}s)`,
+    );
+  }
+
+  // Create a live Received Hold Invoice with active TLCs to inspect real TLC expiry exposure, then cancel cleanly.
+  const secretTlc = generateSecretPair();
+  const invTlcParams = buildHoldInvoiceParams(
+    secretTlc.paymentHashHex,
+    amountHex,
+    config.defaultInvoiceExpirySecs,
+    config,
+    "KagiDrop Day-1 RPC Gate Hold Invoice #TLC (Expiry Inspection)",
+  );
+  const invTlc = await callRpc("fnn-seller", config.sellerRpcUrl, "new_invoice", [invTlcParams], config.rpcTimeoutMs);
+  if (!invTlc?.invoice_address) {
+    throw new Error("[fnn-seller] new_invoice #TLC did not return invoice_address");
+  }
+  await callRpc(
+    "fnn-buyer",
+    config.buyerRpcUrl,
+    "send_payment",
+    [
+      {
+        invoice: invTlc.invoice_address,
+        max_fee_amount: maxFeeAmountHex,
+        max_fee_rate: config.maxFeeRateHex,
+      },
+    ],
+    config.rpcTimeoutMs,
+  );
+  const inspectedInv = await waitForInvoiceStatus(
+    "fnn-seller",
+    config.sellerRpcUrl,
+    secretTlc.paymentHashHex,
+    ["Received"],
+    config,
+    ["Paid", "Cancelled", "Expired"],
+  );
+  await waitForPaymentStatus(
+    "fnn-buyer",
+    config.buyerRpcUrl,
+    secretTlc.paymentHashHex,
+    ["Inflight"],
+    config,
+    ["Success", "Failed"],
+  );
+
+  const [buyerChannelsTlc, lspChannelsTlc, sellerChannelsTlc] = await Promise.all([
+    listChannels("fnn-buyer", config.buyerRpcUrl, config.rpcTimeoutMs),
+    listChannels("fnn-lsp", config.lspRpcUrl, config.rpcTimeoutMs),
+    listChannels("fnn-seller", config.sellerRpcUrl, config.rpcTimeoutMs),
+  ]);
+  const activePendingTlcs = [
+    ...extractMatchingPendingTlcs(filterReadyUdtChannels(buyerChannelsTlc, config.udtTypeScript), secretTlc.paymentHashHex),
+    ...extractMatchingPendingTlcs(filterReadyUdtChannels(lspChannelsTlc, config.udtTypeScript), secretTlc.paymentHashHex),
+    ...extractMatchingPendingTlcs(filterReadyUdtChannels(sellerChannelsTlc, config.udtTypeScript), secretTlc.paymentHashHex),
+  ];
+
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const observedTlcExpiryCandidates = [];
+  if (inspectedInv?.tlc_expiry_unix !== undefined) {
+    const secs = normalizeTimestampSecs(parseHexBigInt(inspectedInv.tlc_expiry_unix, "tlc_expiry_unix"));
+    if (secs !== null) observedTlcExpiryCandidates.push(secs);
+  }
+  if (inspectedInv?.tlc_expiry !== undefined) {
+    const secs = normalizeTimestampSecs(parseHexBigInt(inspectedInv.tlc_expiry, "tlc_expiry"));
+    if (secs !== null) observedTlcExpiryCandidates.push(secs);
+  }
+  for (const tlc of activePendingTlcs) {
+    if (tlc.expiry !== undefined) {
+      const secs = normalizeTimestampSecs(parseHexBigInt(tlc.expiry, "pending_tlc.expiry"));
+      if (secs !== null) observedTlcExpiryCandidates.push(secs);
+    }
+  }
+  const minObservedTlcExpirySecs =
+    observedTlcExpiryCandidates.length > 0 ? Math.min(...observedTlcExpiryCandidates) : null;
+  if (minObservedTlcExpirySecs === null) {
+    await callRpc(
+      "fnn-seller",
+      config.sellerRpcUrl,
+      "cancel_invoice",
+      [{ payment_hash: secretTlc.paymentHashHex }],
+      config.rpcTimeoutMs,
+    ).catch(() => {});
+    throw new Error(
+      "Check #7 failed: missing active TLC expiry telemetry on Received Hold Invoice and pending_tlcs",
+    );
+  }
+  if (minObservedTlcExpirySecs - nowSecs <= config.settleSafetyMarginSecs) {
+    await callRpc(
+      "fnn-seller",
+      config.sellerRpcUrl,
+      "cancel_invoice",
+      [{ payment_hash: secretTlc.paymentHashHex }],
+      config.rpcTimeoutMs,
+    ).catch(() => {});
+    throw new Error(
+      `Check #7 failed: active TLC expiry (${minObservedTlcExpirySecs}s, remaining=${minObservedTlcExpirySecs - nowSecs}s) is within safety margin (${config.settleSafetyMarginSecs}s)`,
+    );
+  }
+
+  await callRpc(
+    "fnn-seller",
+    config.sellerRpcUrl,
+    "cancel_invoice",
+    [{ payment_hash: secretTlc.paymentHashHex }],
+    config.rpcTimeoutMs,
+  );
+  await waitForInvoiceStatus("fnn-seller", config.sellerRpcUrl, secretTlc.paymentHashHex, ["Cancelled"], config);
+  await waitForPaymentStatus("fnn-buyer", config.buyerRpcUrl, secretTlc.paymentHashHex, ["Failed"], config, ["Success"]);
+
   checks.check7_expiry_margin_calibration = {
     passed: true,
     tip_block: tipNum.toString(),
     prev_block: prevNum.toString(),
     observed_block_interval_secs: Number(observedBlockIntervalSecs.toFixed(3)),
+    min_margin_40_blocks_secs: minMarginForBlocks,
     inspected_invoice_status: extractInvoiceStatus(inspectedInv),
-    final_expiry_delta_ms: parseHexBigInt(FINAL_EXPIRY_DELTA_MS_HEX).toString(),
+    active_pending_tlcs_count: activePendingTlcs.length,
+    min_observed_tlc_expiry_unix: minObservedTlcExpirySecs,
+    final_expiry_delta_ms: finalExpiryDeltaMs.toString(),
     settle_safety_margin_secs: config.settleSafetyMarginSecs,
   };
 
-  // Check #8: Expired hash reissue check (verify Open -> Expired -> Open, catch duplicate-hash RpcError)
+  // Check #8: Expired hash reissue check (poll ["Open","Expired"] -> ["Expired"] -> explicit cancel_invoice -> reissue probe)
   const secret3 = generateSecretPair();
   const inv3ShortParams = buildHoldInvoiceParams(
     secret3.paymentHashHex,
@@ -876,7 +1058,7 @@ export async function runDay1RpcGate(env = process.env) {
     "KagiDrop Day-1 RPC Gate Hold Invoice #3 (Short Expiry)",
   );
   await callRpc("fnn-seller", config.sellerRpcUrl, "new_invoice", [inv3ShortParams], config.rpcTimeoutMs);
-  await waitForInvoiceStatus("fnn-seller", config.sellerRpcUrl, secret3.paymentHashHex, ["Open"], config, [
+  await waitForInvoiceStatus("fnn-seller", config.sellerRpcUrl, secret3.paymentHashHex, ["Open", "Expired"], config, [
     "Paid",
     "Cancelled",
   ]);
@@ -884,6 +1066,24 @@ export async function runDay1RpcGate(env = process.env) {
     "Paid",
     "Cancelled",
   ]);
+
+  // Fiber v0.11.0 retains expired invoices until explicitly cleaned up via cancel_invoice.
+  let expiredCancelStatus = "cancelled";
+  try {
+    await callRpc(
+      "fnn-seller",
+      config.sellerRpcUrl,
+      "cancel_invoice",
+      [{ payment_hash: secret3.paymentHashHex }],
+      config.rpcTimeoutMs,
+    );
+  } catch (err) {
+    if (err instanceof RpcError && /expired|cancelled|canceled|not.?found|cannot cancel/i.test(err.message)) {
+      expiredCancelStatus = `benign:${err.message}`;
+    } else {
+      throw err;
+    }
+  }
 
   let enableHoldInvoiceReissue = false;
   let reissueDiagnostic = "reissue_supported";
@@ -912,7 +1112,7 @@ export async function runDay1RpcGate(env = process.env) {
     ]);
     enableHoldInvoiceReissue = true;
   } catch (err) {
-    if (err instanceof RpcError && /already|exist|duplicate/i.test(err.message)) {
+    if (err instanceof RpcError && /already|exist|duplicate|conflict|retained|in.?use/i.test(err.message)) {
       enableHoldInvoiceReissue = false;
       reissueDiagnostic = err.message;
     } else {
@@ -921,6 +1121,7 @@ export async function runDay1RpcGate(env = process.env) {
   }
   checks.check8_expired_hash_reissue = {
     passed: true,
+    expired_cancel_status: expiredCancelStatus,
     enable_hold_invoice_reissue: enableHoldInvoiceReissue,
     diagnostic: reissueDiagnostic,
   };

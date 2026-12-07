@@ -4,6 +4,7 @@
 apps/*/.env
 apps/*/.env.*
 !.env.example
+!.env.vps.example
 !apps/*/.env.example
 
 # Rust build artifacts
