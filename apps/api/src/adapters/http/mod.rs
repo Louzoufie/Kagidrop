@@ -114,14 +114,21 @@ pub struct AppState {
     pub shutdown_rx: Option<watch::Receiver<bool>>,
     pub drops_rate_limiter: Arc<IpRateLimiter>,
     pub demo_pay_rate_limiter: Arc<IpRateLimiter>,
+    pub lifecycle_rate_limiter: Arc<IpRateLimiter>,
     pub sse_connection_semaphore: Arc<Semaphore>,
 }
 
-fn build_rate_limiters(config: &AppConfig) -> (Arc<IpRateLimiter>, Arc<IpRateLimiter>) {
+fn build_rate_limiters(
+    config: &AppConfig,
+) -> (Arc<IpRateLimiter>, Arc<IpRateLimiter>, Arc<IpRateLimiter>) {
     (
         Arc::new(IpRateLimiter::new(
             config.rate_limit_drops_per_min,
             config.rate_limit_drops_burst,
+        )),
+        Arc::new(IpRateLimiter::new(
+            config.rate_limit_demo_pay_per_min,
+            config.rate_limit_demo_pay_burst,
         )),
         Arc::new(IpRateLimiter::new(
             config.rate_limit_demo_pay_per_min,
@@ -132,7 +139,8 @@ fn build_rate_limiters(config: &AppConfig) -> (Arc<IpRateLimiter>, Arc<IpRateLim
 
 /// Builds the canonical Axum HTTP router from explicit [`RouterDeps`].
 pub fn build_router_with_deps(deps: RouterDeps) -> Router {
-    let (drops_rate_limiter, demo_pay_rate_limiter) = build_rate_limiters(&deps.config);
+    let (drops_rate_limiter, demo_pay_rate_limiter, lifecycle_rate_limiter) =
+        build_rate_limiters(&deps.config);
     build_router_with_state(AppState {
         config: deps.config,
         blob_store: deps.blob_store,
@@ -142,6 +150,7 @@ pub fn build_router_with_deps(deps: RouterDeps) -> Router {
         shutdown_rx: deps.shutdown_rx,
         drops_rate_limiter,
         demo_pay_rate_limiter,
+        lifecycle_rate_limiter,
         sse_connection_semaphore: Arc::new(Semaphore::new(deps.max_sse_connections.max(1))),
     })
 }

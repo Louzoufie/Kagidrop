@@ -111,8 +111,11 @@ async fn main() -> ExitCode {
                 active_checked = report.active_checked,
                 settled_recovered = report.settled_recovered,
                 expired_orphans = report.expired_orphans,
+                cancelled_reconciled = report.cancelled_reconciled,
                 cancel_attempted = report.cancel_attempted,
                 cancel_errors = report.cancel_errors,
+                deferred_to_watcher = report.deferred_to_watcher,
+                row_errors = report.row_errors,
                 "startup orphan recovery completed before HTTP bind"
             );
         }

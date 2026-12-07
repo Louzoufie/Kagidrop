@@ -101,6 +101,7 @@ test("Cancelled and Expired status banners enforce role='alert' and 100% UDT cha
   assert.equal(heldLocallyExpired.role, "status");
 
   assert.doesNotMatch(expiredBanner.body, /reissue/);
+  assert.equal(expiredBanner.showRetrySync, false);
   const reissueExpiredBanner = resolveBuyerStatusBannerConfig({
     status: "Expired",
     manifestVerified: true,
@@ -112,6 +113,8 @@ test("Cancelled and Expired status banners enforce role='alert' and 100% UDT cha
   });
   assert.ok(reissueExpiredBanner);
   assert.match(reissueExpiredBanner.body, /recreate or reissue/);
+  assert.equal(reissueExpiredBanner.showRetrySync, true);
+  assert.equal(reissueExpiredBanner.retryLabel, "Check for reissued invoice");
 
   const settledMissingSalt = resolveBuyerStatusBannerConfig({
     status: "Settled",
@@ -338,6 +341,14 @@ test("isMonotonicDropRegression preserves Pending -> Held -> Cancelled/Expired a
   assert.equal(isMonotonicDropRegression(cancelled, "Held"), true);
   assert.equal(isMonotonicDropRegression(cancelled, "Expired"), true);
   assert.equal(isMonotonicDropRegression(expired, "Pending"), true);
+  assert.equal(
+    isMonotonicDropRegression(
+      expired,
+      "Pending",
+      makeBaseDrop({ status: "Pending", expires_at: 1_799_999_990 })
+    ),
+    true
+  );
   assert.equal(
     isMonotonicDropRegression(
       expired,

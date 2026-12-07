@@ -33,13 +33,15 @@ kagidrop/
 | Settlement Chain & Faucet | **Fiber Forge Devnet** | Underlying `ckb-devnet` ledger and test UDT liquidity (`Fibt` currency enforced at startup) |
 | Buyer Payment Trigger | **Demo-Assisted** | 1-click Demo Buyer Wallet invoice payment (`send_payment` with `max_fee_rate: "0x10"` on hosted `Buyer fnn`) |
 
-## Quickstart (Epic 1, 2 & 3)
+## Quickstart (Epic 1–4)
 
 ```bash
 # Backend checks & local API server (Rust API listens on 127.0.0.1:3001 by default)
 cargo test --manifest-path apps/api/Cargo.toml
-# Full backend freeze E2E suite (incl. 4-step Hold Invoice, Mode B demo-pay, TTL purge, zero leaks):
+# Key E2E & lifecycle suites (full Hold Invoice flow, startup recovery, cancel/reissue, demo-timeout refund):
 cargo test --manifest-path apps/api/Cargo.toml --test story_3_3_backend_freeze_e2e
+cargo test --manifest-path apps/api/Cargo.toml --test story_4_1_seller_cancel_recovery_reissue
+cargo test --manifest-path apps/api/Cargo.toml --test story_4_2_expiry_refund_demo_timeout
 # Configure apps/api runtime environment:
 #   DATABASE_URL=sqlite://./data/kagidrop.db
 #   STORAGE_BACKEND=local
@@ -48,9 +50,11 @@ cargo test --manifest-path apps/api/Cargo.toml --test story_3_3_backend_freeze_e
 #   WORKER_ED25519_PRIVKEY / EXPECTED_WORKER_PUBKEY_ED25519
 #   SETTLE_SAFETY_MARGIN_SECS=300
 #   ENABLE_HOLD_INVOICE_REISSUE=false  # Confirmed on Fiber v0.11.0 (expired payment_hash cannot be reused)
-# Canonical Epic 2 & 3 routes:
+# Canonical Epic 2–4 routes (pre-bind startup recovery reconciles active drops before HTTP bind):
 #   GET /api/config, POST /api/drops
-#   GET /api/drops/:id, GET /api/drops/:id/events (SSE), POST /api/drops/:id/demo-pay
+#   GET /api/drops/:id, GET /api/drops/:id/events (SSE)
+#   POST /api/drops/:id/demo-pay, POST /api/drops/:id/demo-timeout
+#   POST /api/drops/:id/cancel, POST /api/drops/:id/reissue
 #   GET /api/drops/:id/preview & /ciphertext (when STORAGE_BACKEND=local)
 cargo run --manifest-path apps/api/Cargo.toml --bin kagidrop-api
 

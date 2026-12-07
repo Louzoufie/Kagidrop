@@ -2,15 +2,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use tokio::sync::Mutex;
+
 use crate::application::config::DEFAULT_MAX_FEE_RATE_PPM;
-use crate::application::state_coordinator::{current_unix_secs, is_ttl_expired};
+use crate::application::state_coordinator::{
+    current_unix_secs, is_payment_not_found_error, is_ttl_expired, parse_fee_base,
+};
 use crate::domain::error::DomainError;
 use crate::domain::models::{DropId, DropRecord, DropStatus, FiberPaymentStatus};
 
 use super::{
     DEMO_PAY_GET_PAYMENT_TIMEOUT, DEMO_PAY_INFLIGHT_PRUNE_THRESHOLD,
     DEMO_PAY_MAX_FEE_OVERHEAD_BASE, DEMO_PAY_PRUNE_COOLDOWN, DemoInflightKind,
-    DemoPayInflightEntry, DropService,
+    DemoPayInflightEntry, DemoPayInflightMap, DropService,
 };
 
 impl DropService {
@@ -40,7 +44,7 @@ impl DropService {
 
         // 2. Load record and enforce existence, 7-day TTL, Pending status, and expiry safety margin.
         let Some(record) = self.drop_repo.get_drop(&drop_id).await? else {
-            self.remove_inflight_for_drop(&drop_id).await;
+            self.remove_demo_pay_inflight_for_drop(&drop_id).await;
             return Err(DomainError::NotFound(
                 "Requested drop was not found".to_string(),
             ));
@@ -61,12 +65,7 @@ impl DropService {
         )
         .await?;
 
-        let fee_base = record.fee_base.parse::<u64>().map_err(|err| {
-            DomainError::Internal(format!(
-                "corrupt fee_base for {}: {err}",
-                record.drop_id
-            ))
-        })?;
+        let fee_base = parse_fee_base(&record.drop_id, &record.fee_base)?;
         let max_fee_amount = fee_base.saturating_add(DEMO_PAY_MAX_FEE_OVERHEAD_BASE);
 
         // 4. Acquire rebalance_lock.read() strictly AFTER lifecycle_lock (`P1-020`), then re-check
@@ -119,10 +118,7 @@ impl DropService {
                     let keep_inflight = match check {
                         Ok(Ok(res)) => res.status != FiberPaymentStatus::Failed,
                         Err(_) => true,
-                        Ok(Err(lookup_err)) => {
-                            !matches!(lookup_err, DomainError::NotFound(_))
-                                && !lookup_err.to_string().to_ascii_lowercase().contains("not found")
-                        }
+                        Ok(Err(lookup_err)) => !is_payment_not_found_error(&lookup_err),
                     };
                     if !keep_inflight {
                         demo_pay_inflight
@@ -242,6 +238,16 @@ impl DropService {
                             guard.entries.remove(inflight_key);
                         }
                     }
+                    Ok(Err(err)) if is_payment_not_found_error(&err) => {
+                        let mut guard = self.demo_pay_inflight.lock().await;
+                        if guard
+                            .entries
+                            .get(inflight_key)
+                            .is_some_and(|e| e.kind == DemoInflightKind::DemoPay)
+                        {
+                            guard.entries.remove(inflight_key);
+                        }
+                    }
                     Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
                         return Err(DomainError::AlreadyInflight(format!(
                             "drop {drop_id} {action_name} is already in flight"
@@ -280,13 +286,7 @@ impl DropService {
         inflight_key: (DropId, i64),
         kind: DemoInflightKind,
     ) -> u64 {
-        let mut guard = self.demo_pay_inflight.lock().await;
-        let seq = guard.next_seq;
-        guard.next_seq = guard.next_seq.saturating_add(1);
-        guard
-            .entries
-            .insert(inflight_key, DemoPayInflightEntry { seq, kind });
-        seq
+        insert_inflight_entry_in_map(&self.demo_pay_inflight, inflight_key, kind).await
     }
 
     pub(super) async fn remove_inflight_for_drop(&self, drop_id: &DropId) {
@@ -304,4 +304,18 @@ impl DropService {
             .entries
             .retain(|(id, _), entry| id != drop_id || entry.kind == DemoInflightKind::DemoTimeout);
     }
+}
+
+pub(super) async fn insert_inflight_entry_in_map(
+    inflight_map: &Arc<Mutex<DemoPayInflightMap>>,
+    inflight_key: (DropId, i64),
+    kind: DemoInflightKind,
+) -> u64 {
+    let mut guard = inflight_map.lock().await;
+    let seq = guard.next_seq;
+    guard.next_seq = guard.next_seq.saturating_add(1);
+    guard
+        .entries
+        .insert(inflight_key, DemoPayInflightEntry { seq, kind });
+    seq
 }

@@ -10,7 +10,7 @@ use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::AppConfig;
 use crate::application::state_coordinator::{
     BuyerPreimageProbe, DropStateCoordinator, StateTransitionRequest, current_unix_secs,
-    is_transient_fiber_transport_error, probe_preimage_from_buyer_payment,
+    is_transient_fiber_transport_error, parse_fee_base, probe_preimage_from_buyer_payment,
 };
 use crate::domain::error::DomainError;
 use crate::domain::models::{DropId, DropStatus, FiberInvoiceStatus, InvoiceState};
@@ -32,8 +32,11 @@ pub struct StartupRecoveryReport {
     pub active_checked: usize,
     pub settled_recovered: usize,
     pub expired_orphans: usize,
+    pub cancelled_reconciled: usize,
     pub cancel_attempted: usize,
     pub cancel_errors: usize,
+    pub deferred_to_watcher: usize,
+    pub row_errors: usize,
 }
 
 enum InvoiceProbeResult {
@@ -221,8 +224,19 @@ pub async fn run_startup_recovery(
             .acquire_lifecycle_lock(&active.drop_id)
             .await;
 
-        let Some(fresh) = drop_repo.get_drop(&active.drop_id).await? else {
-            continue;
+        let fresh = match drop_repo.get_drop(&active.drop_id).await {
+            Ok(Some(rec)) => rec,
+            Ok(None) => continue,
+            Err(err) => {
+                report.row_errors += 1;
+                let safe_err = redact_sensitive_text(&err.to_string());
+                tracing::error!(
+                    drop_id = %active.drop_id,
+                    error = %safe_err,
+                    "startup recovery failed loading drop record; skipping row"
+                );
+                continue;
+            }
         };
 
         if !matches!(fresh.status, DropStatus::Pending | DropStatus::Held) {
@@ -269,9 +283,19 @@ pub async fn run_startup_recovery(
 
         let invoice_status = match invoice_probe {
             InvoiceProbeResult::State(state) => Some(state.status),
-            InvoiceProbeResult::TransportOrTimeoutError | InvoiceProbeResult::RpcBusinessError => {
+            InvoiceProbeResult::TransportOrTimeoutError => {
+                if config.kagidrop_env == "production" {
+                    report.deferred_to_watcher += 1;
+                    tracing::error!(
+                        drop_id = %fresh.drop_id,
+                        is_demo = fresh.is_demo,
+                        "startup recovery could not reach fnn-seller in production; preserving active row for SettlementWatcher"
+                    );
+                    continue;
+                }
                 None
             }
+            InvoiceProbeResult::RpcBusinessError => None,
         };
 
         match invoice_status {
@@ -287,13 +311,21 @@ pub async fn run_startup_recovery(
                 .await
                 {
                     BuyerPreimageProbe::Recovered(preimage_hex) => {
-                        let fee_base_delta = fresh.fee_base.parse::<u64>().map_err(|err| {
-                            DomainError::Internal(format!(
-                                "corrupt fee_base for {}: {err}",
-                                fresh.drop_id
-                            ))
-                        })?;
-                        if state_coordinator
+                        let fee_base_delta = match parse_fee_base(&fresh.drop_id, &fresh.fee_base) {
+                            Ok(val) => val,
+                            Err(err) => {
+                                report.row_errors += 1;
+                                let safe_err = redact_sensitive_text(&err.to_string());
+                                tracing::error!(
+                                    drop_id = %fresh.drop_id,
+                                    is_demo = fresh.is_demo,
+                                    error = %safe_err,
+                                    "startup recovery encountered corrupt fee_base on Paid row; skipping"
+                                );
+                                continue;
+                            }
+                        };
+                        match state_coordinator
                             .commit_transition_locked(
                                 &lifecycle_lock,
                                 StateTransitionRequest {
@@ -305,12 +337,24 @@ pub async fn run_startup_recovery(
                                     updated_at: now_unix,
                                 },
                             )
-                            .await?
+                            .await
                         {
-                            report.settled_recovered += 1;
+                            Ok(true) => report.settled_recovered += 1,
+                            Ok(false) => {}
+                            Err(err) => {
+                                report.row_errors += 1;
+                                let safe_err = redact_sensitive_text(&err.to_string());
+                                tracing::error!(
+                                    drop_id = %fresh.drop_id,
+                                    is_demo = fresh.is_demo,
+                                    error = %safe_err,
+                                    "startup recovery failed committing Paid -> Settled; skipping row"
+                                );
+                            }
                         }
                     }
                     BuyerPreimageProbe::TransportOrTimeout(msg) => {
+                        report.deferred_to_watcher += 1;
                         let safe_err = redact_sensitive_text(&msg);
                         tracing::error!(
                             drop_id = %fresh.drop_id,
@@ -327,7 +371,7 @@ pub async fn run_startup_recovery(
                             error = %safe_err,
                             "startup recovery found Paid invoice with unrecoverable preimage; expiring drop without calling cancel_invoice"
                         );
-                        if state_coordinator
+                        match state_coordinator
                             .commit_transition_locked(
                                 &lifecycle_lock,
                                 StateTransitionRequest {
@@ -339,9 +383,20 @@ pub async fn run_startup_recovery(
                                     updated_at: now_unix,
                                 },
                             )
-                            .await?
+                            .await
                         {
-                            report.expired_orphans += 1;
+                            Ok(true) => report.expired_orphans += 1,
+                            Ok(false) => {}
+                            Err(err) => {
+                                report.row_errors += 1;
+                                let safe_err = redact_sensitive_text(&err.to_string());
+                                tracing::error!(
+                                    drop_id = %fresh.drop_id,
+                                    is_demo = fresh.is_demo,
+                                    error = %safe_err,
+                                    "startup recovery failed expiring unrecoverable Paid row; skipping"
+                                );
+                            }
                         }
                     }
                 }
@@ -352,21 +407,32 @@ pub async fn run_startup_recovery(
                 } else {
                     CounterDelta::None
                 };
-                if state_coordinator
+                match state_coordinator
                     .commit_transition_locked(
                         &lifecycle_lock,
                         StateTransitionRequest {
                             drop_id: fresh.drop_id.clone(),
                             expected_from: vec![DropStatus::Pending, DropStatus::Held],
-                            new_status: DropStatus::Expired,
+                            new_status: DropStatus::Cancelled,
                             settled_preimage_hex: None,
                             counter_delta,
                             updated_at: now_unix,
                         },
                     )
-                    .await?
+                    .await
                 {
-                    report.expired_orphans += 1;
+                    Ok(true) => report.cancelled_reconciled += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        report.row_errors += 1;
+                        let safe_err = redact_sensitive_text(&err.to_string());
+                        tracing::error!(
+                            drop_id = %fresh.drop_id,
+                            is_demo = fresh.is_demo,
+                            error = %safe_err,
+                            "startup recovery failed reconciling Cancelled row; skipping"
+                        );
+                    }
                 }
             }
             Some(
@@ -381,6 +447,7 @@ pub async fn run_startup_recovery(
                 } else {
                     RECOVERY_RPC_TIMEOUT
                 };
+                let mut cancel_transient_failed = false;
                 match tokio::time::timeout(
                     cancel_timeout,
                     fiber_gateway.seller_cancel_invoice(&fresh.payment_hash),
@@ -390,6 +457,9 @@ pub async fn run_startup_recovery(
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
                         report.cancel_errors += 1;
+                        if is_transient_fiber_transport_error(&err) {
+                            cancel_transient_failed = true;
+                        }
                         let safe_err = redact_sensitive_text(&err.to_string());
                         tracing::warn!(
                             drop_id = %fresh.drop_id,
@@ -400,6 +470,7 @@ pub async fn run_startup_recovery(
                     }
                     Err(_) => {
                         report.cancel_errors += 1;
+                        cancel_transient_failed = true;
                         tracing::warn!(
                             drop_id = %fresh.drop_id,
                             is_demo = fresh.is_demo,
@@ -408,15 +479,28 @@ pub async fn run_startup_recovery(
                     }
                 }
 
-                let counter_delta = if fresh.status == DropStatus::Held
-                    || invoice_status == Some(FiberInvoiceStatus::Received)
+                let has_locked_tlc = fresh.status == DropStatus::Held
+                    || invoice_status == Some(FiberInvoiceStatus::Received);
+                if cancel_transient_failed
+                    && config.kagidrop_env == "production"
+                    && has_locked_tlc
                 {
+                    report.deferred_to_watcher += 1;
+                    tracing::error!(
+                        drop_id = %fresh.drop_id,
+                        is_demo = fresh.is_demo,
+                        "startup recovery could not cancel Held/Received invoice in production; preserving active row for SettlementWatcher"
+                    );
+                    continue;
+                }
+
+                let counter_delta = if has_locked_tlc {
                     CounterDelta::AutoRefund
                 } else {
                     CounterDelta::None
                 };
 
-                if state_coordinator
+                match state_coordinator
                     .commit_transition_locked(
                         &lifecycle_lock,
                         StateTransitionRequest {
@@ -428,9 +512,20 @@ pub async fn run_startup_recovery(
                             updated_at: now_unix,
                         },
                     )
-                    .await?
+                    .await
                 {
-                    report.expired_orphans += 1;
+                    Ok(true) => report.expired_orphans += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        report.row_errors += 1;
+                        let safe_err = redact_sensitive_text(&err.to_string());
+                        tracing::error!(
+                            drop_id = %fresh.drop_id,
+                            is_demo = fresh.is_demo,
+                            error = %safe_err,
+                            "startup recovery failed expiring orphaned row; skipping"
+                        );
+                    }
                 }
             }
         }

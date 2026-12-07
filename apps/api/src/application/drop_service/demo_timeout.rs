@@ -12,10 +12,10 @@ use zeroize::Zeroizing;
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::DEFAULT_MAX_FEE_RATE_PPM;
 use crate::application::state_coordinator::{
-    DropStateCoordinator, StateTransitionRequest, current_unix_secs,
-    is_transient_fiber_transport_error, is_ttl_expired, recover_preimage_from_buyer_payment,
+    DropStateCoordinator, StateTransitionRequest, current_unix_secs, is_payment_not_found_error,
+    is_transient_fiber_transport_error, is_ttl_expired, parse_fee_base,
+    recover_settled_preimage_with_vault,
 };
-use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
 use crate::domain::models::{
     DropId, DropRecord, DropStatus, FiberInvoiceStatus, FiberPaymentStatus,
@@ -24,7 +24,7 @@ use crate::domain::ports::{CounterDelta, DropRepository, FiberGateway, PreimageV
 
 use super::{
     DEMO_PAY_GET_PAYMENT_TIMEOUT, DEMO_PAY_MAX_FEE_OVERHEAD_BASE, DemoInflightKind,
-    DemoPayInflightEntry, DemoPayInflightMap, DropService,
+    DemoPayInflightMap, DropService, demo_pay::insert_inflight_entry_in_map,
 };
 
 const WATCHER_HELD_GRACE_WINDOW: Duration = Duration::from_millis(650);
@@ -33,6 +33,7 @@ const CANCEL_SLA_DURATION: Duration = Duration::from_secs(3);
 const CANCEL_RETRY_BACKOFF: Duration = Duration::from_millis(150);
 const MAX_CANCEL_ATTEMPTS: usize = 3;
 const FALLBACK_GET_INVOICE_TIMEOUT: Duration = Duration::from_secs(2);
+const REBALANCE_READ_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const DEMO_TIMEOUT_SEND_PAYMENT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Response payload metadata returned by [`DropService::demo_timeout`] (`HTTP 202`).
@@ -143,7 +144,6 @@ impl DropService {
             .ok_or_else(|| DomainError::NotFound("Requested drop was not found".to_string()))?;
 
         if is_ttl_expired(initial_record.created_at, self.config.blob_ttl_secs, now_unix) {
-            self.remove_inflight_for_drop(&drop_id).await;
             return Err(DomainError::NotFound(
                 "Requested drop has expired".to_string(),
             ));
@@ -168,7 +168,7 @@ impl DropService {
 
         // 3. TOCTOU re-load inside lifecycle_lock.
         let Some(record) = self.drop_repo.get_drop(&drop_id).await? else {
-            self.remove_inflight_for_drop(&drop_id).await;
+            self.remove_demo_pay_inflight_for_drop(&drop_id).await;
             return Err(DomainError::NotFound(
                 "Requested drop was not found".to_string(),
             ));
@@ -193,12 +193,7 @@ impl DropService {
         )
         .await?;
 
-        let fee_base = record.fee_base.parse::<u64>().map_err(|err| {
-            DomainError::Internal(format!(
-                "corrupt fee_base for {}: {err}",
-                record.drop_id
-            ))
-        })?;
+        let fee_base = parse_fee_base(&record.drop_id, &record.fee_base)?;
         let max_fee_amount = fee_base.saturating_add(DEMO_PAY_MAX_FEE_OVERHEAD_BASE);
 
         // 4. Acquire rebalance_lock.read() strictly AFTER lifecycle_lock (`AD-6`, `AD-9`),
@@ -235,7 +230,7 @@ impl DropService {
         let join_res = tokio::spawn(async move {
             let mut guard = TimeoutSimulationGuard::new(runtime_handle, ctx, rebalance_read);
 
-            let seq = insert_inflight_entry(
+            let seq = insert_inflight_entry_in_map(
                 &guard.ctx.demo_pay_inflight,
                 guard.ctx.inflight_key.clone(),
                 DemoInflightKind::DemoTimeout,
@@ -309,10 +304,7 @@ impl DropService {
                     let may_have_locked_tlc = match check {
                         Ok(Ok(res)) => res.status != FiberPaymentStatus::Failed,
                         Err(_) => true,
-                        Ok(Err(lookup_err)) => {
-                            !matches!(lookup_err, DomainError::NotFound(_))
-                                && !lookup_err.to_string().to_ascii_lowercase().contains("not found")
-                        }
+                        Ok(Err(lookup_err)) => !is_payment_not_found_error(&lookup_err),
                     };
 
                     if !may_have_locked_tlc {
@@ -353,12 +345,17 @@ async fn run_bounded_simulation(
     overall_deadline: Duration,
 ) {
     let timed = tokio::time::timeout(overall_deadline, async {
-        run_simulation_inner(&mut guard, hold_duration).await;
+        run_simulation_inner(&mut guard, hold_duration).await
     })
     .await;
 
     match timed {
-        Ok(()) => {
+        Ok(true) => {
+            guard.disarm();
+        }
+        Ok(false) => {
+            guard.release_rebalance_read();
+            compensate_aborted_simulation(&guard.ctx, guard.payment_dispatched).await;
             guard.disarm();
         }
         Err(_) => {
@@ -375,7 +372,7 @@ async fn run_bounded_simulation(
     }
 }
 
-async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration: Duration) {
+async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration: Duration) -> bool {
     let ctx = guard.ctx.clone();
     let wait_start = Instant::now();
     let mut reached_terminal = false;
@@ -384,14 +381,20 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
 
     loop {
         match ctx.drop_repo.get_drop(&ctx.drop_id).await {
-            Ok(Some(rec)) => match rec.status {
-                DropStatus::Held => break,
-                DropStatus::Settled | DropStatus::Cancelled | DropStatus::Expired => {
-                    reached_terminal = true;
-                    break;
+            Ok(Some(rec)) => {
+                if rec.expiry_unix != ctx.inflight_key.1 {
+                    remove_inflight_if_seq(&ctx).await;
+                    return true;
                 }
-                DropStatus::Pending => {}
-            },
+                match rec.status {
+                    DropStatus::Held => break,
+                    DropStatus::Settled | DropStatus::Cancelled | DropStatus::Expired => {
+                        reached_terminal = true;
+                        break;
+                    }
+                    DropStatus::Pending => {}
+                }
+            }
             Ok(None) => {
                 reached_terminal = true;
                 break;
@@ -416,16 +419,26 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
             {
                 Ok(Ok(inv)) if inv.status == FiberInvoiceStatus::Received => {
                     // Preserve strict lock ordering: drop rebalance_read BEFORE acquiring lifecycle_lock,
-                    // then re-acquire rebalance_read under lifecycle_lock (`AD-6`, `AD-7`, `AD-8`).
+                    // then re-acquire rebalance_read (bounded) under lifecycle_lock (`AD-6`, `AD-7`, `AD-8`).
                     guard.release_rebalance_read();
                     let lifecycle_lock = ctx
                         .state_coordinator
                         .acquire_lifecycle_lock(&ctx.drop_id)
                         .await;
-                    let reacquired = ctx.rebalance_lock.clone().read_owned().await;
-                    guard.set_rebalance_read(reacquired);
+                    if let Ok(reacquired) = tokio::time::timeout(
+                        REBALANCE_READ_LOCK_TIMEOUT,
+                        ctx.rebalance_lock.clone().read_owned(),
+                    )
+                    .await
+                    {
+                        guard.set_rebalance_read(reacquired);
+                    }
 
                     if let Ok(Some(fresh)) = ctx.drop_repo.get_drop(&ctx.drop_id).await {
+                        if fresh.expiry_unix != ctx.inflight_key.1 {
+                            remove_inflight_if_seq(&ctx).await;
+                            return true;
+                        }
                         match fresh.status {
                             DropStatus::Pending => {
                                 if let Err(err) = ctx
@@ -506,7 +519,7 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
 
     if reached_terminal {
         clear_withhold_and_inflight(&ctx).await;
-        return;
+        return true;
     }
 
     if !skip_hold_sleep && !hold_duration.is_zero() {
@@ -514,29 +527,71 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
     }
 
     // Preserve strict lock ordering: drop rebalance_read BEFORE acquiring lifecycle_lock,
-    // then re-acquire rebalance_read under lifecycle_lock while executing cancel_invoice.
+    // then re-acquire rebalance_read (bounded) under lifecycle_lock while finalizing cancel_invoice.
     guard.release_rebalance_read();
     let lifecycle_lock = ctx
         .state_coordinator
         .acquire_lifecycle_lock(&ctx.drop_id)
         .await;
-    let reacquired = ctx.rebalance_lock.clone().read_owned().await;
-    guard.set_rebalance_read(reacquired);
+    let reacquired_rebalance = tokio::time::timeout(
+        REBALANCE_READ_LOCK_TIMEOUT,
+        ctx.rebalance_lock.clone().read_owned(),
+    )
+    .await
+    .ok();
 
-    let Ok(Some(fresh)) = ctx.drop_repo.get_drop(&ctx.drop_id).await else {
-        clear_withhold_and_inflight(&ctx).await;
-        return;
+    let fresh = match ctx.drop_repo.get_drop(&ctx.drop_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            clear_withhold_and_inflight(&ctx).await;
+            return true;
+        }
+        Err(err) => {
+            let detail = redact_sensitive_text(&err.to_string());
+            tracing::error!(
+                drop_id = %ctx.drop_id,
+                is_demo = true,
+                error = %detail,
+                "demo-timeout failed loading drop before cancel; purging K and running compensating cancel"
+            );
+            ctx.preimage_vault.remove(&ctx.drop_id).await;
+            let _ = cancel_invoice_with_bounded_retry(&ctx).await;
+            clear_withhold_and_inflight(&ctx).await;
+            return true;
+        }
     };
+
+    if fresh.expiry_unix != ctx.inflight_key.1 {
+        remove_inflight_if_seq(&ctx).await;
+        return true;
+    }
 
     if matches!(
         fresh.status,
         DropStatus::Settled | DropStatus::Cancelled | DropStatus::Expired
     ) {
         clear_withhold_and_inflight(&ctx).await;
-        return;
+        return true;
     }
 
-    cancel_and_finalize_locked(&ctx, &lifecycle_lock, &fresh, false, observed_expired).await;
+    // Run CAS commit + vault purge + SSE publish inside a non-cancellable task so firing of
+    // `overall_deadline` mid-commit cannot split SQLite CAS from RAM cleanup and SSE broadcast.
+    let ctx_final = ctx.clone();
+    let finalize_res = tokio::spawn(async move {
+        let _lifecycle_lock = lifecycle_lock;
+        let _rebalance_read = reacquired_rebalance;
+        cancel_and_finalize_locked(
+            &ctx_final,
+            &_lifecycle_lock,
+            &fresh,
+            false,
+            observed_expired,
+        )
+        .await;
+    })
+    .await;
+
+    finalize_res.is_ok()
 }
 
 async fn compensate_aborted_simulation(ctx: &SimulationContext, payment_dispatched: bool) {
@@ -544,16 +599,45 @@ async fn compensate_aborted_simulation(ctx: &SimulationContext, payment_dispatch
         .state_coordinator
         .acquire_lifecycle_lock(&ctx.drop_id)
         .await;
+    let _rebalance_read = tokio::time::timeout(
+        REBALANCE_READ_LOCK_TIMEOUT,
+        ctx.rebalance_lock.clone().read_owned(),
+    )
+    .await
+    .ok();
 
-    let Ok(Some(fresh)) = ctx.drop_repo.get_drop(&ctx.drop_id).await else {
-        clear_withhold_and_inflight(ctx).await;
-        return;
+    let fresh = match ctx.drop_repo.get_drop(&ctx.drop_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            clear_withhold_and_inflight(ctx).await;
+            return;
+        }
+        Err(err) => {
+            let detail = redact_sensitive_text(&err.to_string());
+            tracing::error!(
+                drop_id = %ctx.drop_id,
+                is_demo = true,
+                error = %detail,
+                "demo-timeout compensation failed loading drop; purging K and cancelling invoice"
+            );
+            ctx.preimage_vault.remove(&ctx.drop_id).await;
+            let _ = cancel_invoice_with_bounded_retry(ctx).await;
+            clear_withhold_and_inflight(ctx).await;
+            return;
+        }
     };
 
-    if matches!(
-        fresh.status,
-        DropStatus::Settled | DropStatus::Cancelled | DropStatus::Expired
-    ) {
+    if fresh.expiry_unix != ctx.inflight_key.1 {
+        remove_inflight_if_seq(ctx).await;
+        return;
+    }
+
+    if matches!(fresh.status, DropStatus::Settled | DropStatus::Cancelled) {
+        ctx.preimage_vault.remove(&ctx.drop_id).await;
+        clear_withhold_and_inflight(ctx).await;
+        return;
+    }
+    if fresh.status == DropStatus::Expired {
         clear_withhold_and_inflight(ctx).await;
         return;
     }
@@ -573,10 +657,7 @@ async fn compensate_aborted_simulation(ctx: &SimulationContext, payment_dispatch
                 .await
                 {
                     Ok(Ok(pay)) => pay.status == FiberPaymentStatus::Failed,
-                    Ok(Err(err)) => {
-                        matches!(err, DomainError::NotFound(_))
-                            || err.to_string().to_ascii_lowercase().contains("not found")
-                    }
+                    Ok(Err(err)) => is_payment_not_found_error(&err),
                     Err(_) => false,
                 }
             }
@@ -722,28 +803,41 @@ async fn cancel_and_finalize_locked(
                     )
                     .await;
                 }
-                Some(FiberInvoiceStatus::Received | FiberInvoiceStatus::Open) | None => {
-                    // Purge K and withhold_settle so SettlementWatcher never settles this invoice
-                    // and retries cancel_invoice on subsequent 500ms ticks.
+                Some(FiberInvoiceStatus::Received) => {
                     ctx.preimage_vault.remove(&ctx.drop_id).await;
                     tracing::error!(
                         drop_id = %ctx.drop_id,
                         is_demo = true,
                         is_compensation,
-                        "demo-timeout could not finalize cancel_invoice; purged K and deferred to SettlementWatcher"
+                        "demo-timeout could not finalize cancel_invoice on Received TLC; purged K and deferred to SettlementWatcher"
+                    );
+                }
+                Some(FiberInvoiceStatus::Open) | None => {
+                    if had_locked_tlc {
+                        ctx.preimage_vault.remove(&ctx.drop_id).await;
+                    }
+                    tracing::error!(
+                        drop_id = %ctx.drop_id,
+                        is_demo = true,
+                        is_compensation,
+                        had_locked_tlc,
+                        "demo-timeout non-transient cancel failure left invoice Open/unknown; deferred to SettlementWatcher"
                     );
                 }
             }
         }
         CancelRetryOutcome::TransientExhausted => {
-            // Purge K and withhold_settle so SettlementWatcher cannot accidentally settle on the
-            // next tick and instead retries cancel_invoice until Fiber recovers.
-            ctx.preimage_vault.remove(&ctx.drop_id).await;
+            if had_locked_tlc {
+                // Purge K before clearing withhold_settle so SettlementWatcher cannot settle a locked
+                // Held TLC on the next 500ms tick and instead retries cancel_invoice.
+                ctx.preimage_vault.remove(&ctx.drop_id).await;
+            }
             tracing::error!(
                 drop_id = %ctx.drop_id,
                 is_demo = true,
                 is_compensation,
-                "demo-timeout exhausted 3s cancel_invoice retries; purged K and deferred to SettlementWatcher"
+                had_locked_tlc,
+                "demo-timeout exhausted 3s cancel_invoice retries; deferred to SettlementWatcher"
             );
         }
     }
@@ -812,7 +906,7 @@ async fn try_reconcile_paid_locked(
     lifecycle_lock: &OwnedMutexGuard<()>,
     fresh: &DropRecord,
 ) {
-    let fee_base_delta = match fresh.fee_base.parse::<u64>() {
+    let fee_base_delta = match parse_fee_base(&fresh.drop_id, &fresh.fee_base) {
         Ok(val) => val,
         Err(err) => {
             tracing::warn!(
@@ -825,22 +919,15 @@ async fn try_reconcile_paid_locked(
         }
     };
 
-    let mut preimage_hex: Option<Zeroizing<String>> = None;
-    if let Some(k) = ctx.preimage_vault.get(&fresh.drop_id).await
-        && sha256_hex(&*k) == fresh.payment_hash
-    {
-        preimage_hex = Some(Zeroizing::new(hex::encode(*k)));
-    }
-    if preimage_hex.is_none() {
-        preimage_hex = recover_preimage_from_buyer_payment(
-            &ctx.fiber_gateway,
-            &fresh.drop_id,
-            &fresh.payment_hash,
-            FALLBACK_GET_INVOICE_TIMEOUT,
-        )
-        .await
-        .ok();
-    }
+    let preimage_hex: Option<Zeroizing<String>> = recover_settled_preimage_with_vault(
+        Some(&ctx.preimage_vault),
+        &ctx.fiber_gateway,
+        &fresh.drop_id,
+        &fresh.payment_hash,
+        FALLBACK_GET_INVOICE_TIMEOUT,
+    )
+    .await
+    .ok();
 
     let Some(hex_val) = preimage_hex else {
         tracing::warn!(
@@ -874,20 +961,6 @@ async fn try_reconcile_paid_locked(
             "demo-timeout failed reconciling already-Paid invoice"
         );
     }
-}
-
-async fn insert_inflight_entry(
-    inflight_map: &Arc<Mutex<DemoPayInflightMap>>,
-    inflight_key: (DropId, i64),
-    kind: DemoInflightKind,
-) -> u64 {
-    let mut guard = inflight_map.lock().await;
-    let seq = guard.next_seq;
-    guard.next_seq = guard.next_seq.saturating_add(1);
-    guard
-        .entries
-        .insert(inflight_key, DemoPayInflightEntry { seq, kind });
-    seq
 }
 
 async fn clear_withhold_and_inflight(ctx: &SimulationContext) {
@@ -924,6 +997,8 @@ mod tests {
 
     use crate::adapters::ram_vault::RamPreimageVault;
     use crate::adapters::sqlite::SqliteDropRepository;
+    use crate::application::drop_service::DemoPayInflightEntry;
+    use crate::domain::crypto::sha256_hex;
     use crate::domain::models::{
         HoldInvoiceCreated, HoldInvoiceParams, InvoiceState, NodeHealth, PaymentResult,
     };
@@ -1068,7 +1143,7 @@ mod tests {
         let inflight_key = (drop_id.clone(), record.expiry_unix);
         demo_pay_inflight.lock().await.entries.insert(
             inflight_key.clone(),
-            super::super::DemoPayInflightEntry {
+            DemoPayInflightEntry {
                 seq: 1,
                 kind: DemoInflightKind::DemoTimeout,
             },

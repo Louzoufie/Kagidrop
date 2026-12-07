@@ -6,14 +6,12 @@ use std::time::Duration;
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
-use zeroize::Zeroizing;
 
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::state_coordinator::{
-    DropStateCoordinator, StateTransitionRequest, current_unix_secs,
-    recover_preimage_from_buyer_payment,
+    DropStateCoordinator, StateTransitionRequest, current_unix_secs, parse_fee_base,
+    recover_settled_preimage_with_vault,
 };
-use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
 use crate::domain::models::{
     DropId, DropRecord, DropStatus, FiberInvoiceStatus, StorageBackend,
@@ -346,7 +344,7 @@ impl TtlSweeper {
             return;
         };
 
-        let Ok(fee_base_delta) = fresh.fee_base.parse::<u64>() else {
+        let Ok(fee_base_delta) = parse_fee_base(&fresh.drop_id, &fresh.fee_base) else {
             tracing::warn!(
                 drop_id = %fresh.drop_id,
                 "ttl_sweeper found corrupt fee_base on Paid expiring drop"
@@ -354,24 +352,15 @@ impl TtlSweeper {
             return;
         };
 
-        let mut recovered_hex: Option<Zeroizing<String>> = None;
-        if let Some(vault) = &self.vault
-            && let Some(k) = vault.get(&fresh.drop_id).await
-            && sha256_hex(&*k) == fresh.payment_hash
-        {
-            recovered_hex = Some(Zeroizing::new(hex::encode(*k)));
-        }
-
-        if recovered_hex.is_none() {
-            recovered_hex = recover_preimage_from_buyer_payment(
-                gateway,
-                &fresh.drop_id,
-                &fresh.payment_hash,
-                TTL_GATEWAY_TIMEOUT,
-            )
-            .await
-            .ok();
-        }
+        let recovered_hex = recover_settled_preimage_with_vault(
+            self.vault.as_ref(),
+            gateway,
+            &fresh.drop_id,
+            &fresh.payment_hash,
+            TTL_GATEWAY_TIMEOUT,
+        )
+        .await
+        .ok();
 
         let Some(preimage_hex) = recovered_hex else {
             tracing::warn!(

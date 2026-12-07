@@ -6,9 +6,13 @@ import {
   applyReissueToSellerSession,
   canSellerCancelDrop,
   canSellerReissueDrop,
+  getSellerHeaderTitle,
   isAbortError,
   mapCancelDropError,
   mapReissueDropError,
+  resolveSellerCanReissue,
+  resolveSellerStepState,
+  shouldApplySellerSseUpdate,
 } from "./seller-confirmation.ts";
 import type { SellerDropSessionRecord } from "./seller-session.ts";
 
@@ -321,4 +325,83 @@ test("mapCancelDropError and mapReissueDropError handle 401/403/404/409/501 and 
     notFound: false,
     message: "Unable to regenerate Hold Invoice right now",
   });
+});
+
+test("canSellerCancelDrop locks when locally expired, and Seller helpers fail closed & guard SSE monotonicity", () => {
+  assert.equal(
+    canSellerCancelDrop({
+      status: "Pending",
+      sellerToken: "tok_123",
+      actionBusy: false,
+      notFoundNotice: false,
+      isLocallyExpired: true,
+    }),
+    false
+  );
+
+  // Fail closed when status is Expired until perDropCanReissue confirms true.
+  assert.equal(resolveSellerCanReissue("Expired", null, true), false);
+  assert.equal(resolveSellerCanReissue("Expired", false, true), false);
+  assert.equal(resolveSellerCanReissue("Expired", true, false), true);
+  assert.equal(resolveSellerCanReissue("Pending", null, true), true);
+
+  assert.equal(getSellerHeaderTitle("Pending"), "Atomic Drop ready to share");
+  assert.equal(getSellerHeaderTitle("Held"), "Payment locked in flight");
+  assert.equal(getSellerHeaderTitle("Settled"), "Atomic Drop settled");
+  assert.equal(getSellerHeaderTitle("Cancelled"), "Atomic Drop cancelled");
+  assert.equal(getSellerHeaderTitle("Expired"), "Hold Invoice expired");
+
+  assert.equal(
+    resolveSellerStepState({ status: "Cancelled", stepStatus: "Pending", wasHeld: true }),
+    "done"
+  );
+  assert.equal(
+    resolveSellerStepState({ status: "Cancelled", stepStatus: "Held", wasHeld: true }),
+    "closed"
+  );
+  assert.equal(
+    resolveSellerStepState({ status: "Expired", stepStatus: "Pending", wasHeld: false }),
+    "closed"
+  );
+
+  const pendingRec = { ...BASE_RECORD, status: "Pending" as const };
+  const heldRec = { ...BASE_RECORD, status: "Held" as const };
+  const settledRec = { ...BASE_RECORD, status: "Settled" as const };
+  const expiredRec = { ...BASE_RECORD, status: "Expired" as const };
+
+  const baseDto: PublicDropMetadataDto = {
+    drop_id: BASE_RECORD.drop_id,
+    status: "Pending",
+    is_demo: false,
+    hold_invoice: BASE_RECORD.hold_invoice,
+    preview_url: "/api/drops/x/preview",
+    ciphertext_url: "/api/drops/x/ciphertext",
+    net_udt_base: BASE_RECORD.net_udt_base,
+    fee_base: BASE_RECORD.fee_base,
+    buyer_total_base: BASE_RECORD.buyer_total_base,
+    expires_at: BASE_RECORD.expires_at,
+    can_reissue: true,
+    settled_preimage_hex: null,
+    manifest: BASE_RECORD.manifest,
+  };
+
+  assert.equal(shouldApplySellerSseUpdate(settledRec, "Cancelled"), false);
+  assert.equal(shouldApplySellerSseUpdate(heldRec, "Pending"), false);
+  assert.equal(shouldApplySellerSseUpdate(pendingRec, "Held"), true);
+  assert.equal(shouldApplySellerSseUpdate(expiredRec, "Pending"), false);
+  assert.equal(
+    shouldApplySellerSseUpdate(expiredRec, "Pending", {
+      ...baseDto,
+      expires_at: BASE_RECORD.expires_at - 10,
+    }),
+    false
+  );
+  assert.equal(
+    shouldApplySellerSseUpdate(expiredRec, "Pending", {
+      ...baseDto,
+      expires_at: BASE_RECORD.expires_at + 86_400,
+      hold_invoice: "fib1reissued",
+    }),
+    true
+  );
 });

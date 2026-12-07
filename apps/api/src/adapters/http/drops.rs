@@ -6,7 +6,7 @@ use axum::{
     body::{Body, to_bytes},
     extract::multipart::{Field, Multipart, MultipartError, MultipartRejection},
     extract::{ConnectInfo, Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -54,6 +54,16 @@ struct DemoTimeoutResponseDto {
 #[derive(Serialize)]
 struct CancelDropResponseDto {
     status: &'static str,
+}
+
+fn no_store_headers() -> [(HeaderName, HeaderValue); 2] {
+    [
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ]
 }
 
 #[derive(Serialize)]
@@ -124,15 +134,7 @@ pub(super) async fn post_drop(
         manifest: &created.manifest,
     };
 
-    let resp_headers = [
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
-
-    Ok((StatusCode::CREATED, resp_headers, Json(dto)).into_response())
+    Ok((StatusCode::CREATED, no_store_headers(), Json(dto)).into_response())
 }
 
 pub(super) async fn get_drop_metadata(
@@ -147,14 +149,7 @@ pub(super) async fn get_drop_metadata(
     };
 
     let metadata = drop_service.get_public_drop(&id).await?;
-    let resp_headers = [
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
-    Ok((StatusCode::OK, resp_headers, Json(metadata)).into_response())
+    Ok((StatusCode::OK, no_store_headers(), Json(metadata)).into_response())
 }
 
 pub(super) async fn post_demo_pay(
@@ -178,16 +173,9 @@ pub(super) async fn post_demo_pay(
 
     drop_service.demo_pay(&id).await?;
 
-    let resp_headers = [
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
     Ok((
         StatusCode::ACCEPTED,
-        resp_headers,
+        no_store_headers(),
         Json(DemoPayResponseDto { status: "Inflight" }),
     )
         .into_response())
@@ -214,16 +202,9 @@ pub(super) async fn post_demo_timeout(
 
     let outcome = drop_service.demo_timeout(&id).await?;
 
-    let resp_headers = [
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
     Ok((
         StatusCode::ACCEPTED,
-        resp_headers,
+        no_store_headers(),
         Json(DemoTimeoutResponseDto {
             status: outcome.status,
         }),
@@ -235,6 +216,7 @@ pub(super) async fn post_cancel_drop(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Body,
 ) -> Result<Response, ApiError> {
     let Some(drop_service) = state.drop_service.as_ref() else {
@@ -244,6 +226,9 @@ pub(super) async fn post_cancel_drop(
         }));
     };
 
+    let client_ip = extract_client_ip(&headers, connect_info.map(|ext| ext.0.0));
+    state.lifecycle_rate_limiter.check(client_ip).await?;
+
     let seller_token = extract_seller_token(&headers)?;
     parse_empty_json_object_body(body, "cancel").await?;
 
@@ -251,16 +236,9 @@ pub(super) async fn post_cancel_drop(
         .cancel_drop(&id, seller_token.as_str())
         .await?;
 
-    let resp_headers = [
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
     Ok((
         StatusCode::OK,
-        resp_headers,
+        no_store_headers(),
         Json(CancelDropResponseDto {
             status: "Cancelled",
         }),
@@ -272,6 +250,7 @@ pub(super) async fn post_reissue_drop(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Body,
 ) -> Result<Response, ApiError> {
     let Some(drop_service) = state.drop_service.as_ref() else {
@@ -281,6 +260,9 @@ pub(super) async fn post_reissue_drop(
         }));
     };
 
+    let client_ip = extract_client_ip(&headers, connect_info.map(|ext| ext.0.0));
+    state.lifecycle_rate_limiter.check(client_ip).await?;
+
     let seller_token = extract_seller_token(&headers)?;
     parse_empty_json_object_body(body, "reissue").await?;
 
@@ -288,16 +270,9 @@ pub(super) async fn post_reissue_drop(
         .reissue_drop(&id, seller_token.as_str())
         .await?;
 
-    let resp_headers = [
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
     Ok((
         StatusCode::OK,
-        resp_headers,
+        no_store_headers(),
         Json(ReissueDropResponseDto {
             hold_invoice: reissued.hold_invoice,
             expires_at: reissued.expires_at,

@@ -1,31 +1,28 @@
+mod common;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::State as AxumState;
 use axum::http::{HeaderValue, Request, StatusCode, header};
-use axum::response::IntoResponse;
-use axum::routing::post;
-use axum::{Json, Router};
-use ed25519_dalek::SigningKey;
-use image::{ExtendedColorType, ImageEncoder, RgbaImage, codecs::png::PngEncoder};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock};
-use tokio::task::JoinHandle;
 use tower::ServiceExt;
-use tracing_subscriber::fmt::MakeWriter;
 use zeroize::Zeroizing;
 
-use kagidrop_api::adapters::fnn_rpc::FnnRpcClient;
+use common::{
+    INITIAL_DIRECTIONAL_UDT_BASE, MockFiberTrio, SharedBufferMakeWriter, TempDirGuard,
+    channel_local_balance, current_unix_secs, direct_list_channels, ensure_global_tracing_noop,
+    expected_fee_base, make_sample_png_bytes, next_sse_frame, read_http_json, test_signing_key,
+};
 use kagidrop_api::adapters::http::{build_router_with_drop_service, build_router_with_storage};
 use kagidrop_api::adapters::local_store::LocalBlobStore;
-use kagidrop_api::adapters::logging::ScrubbingWriter;
 use kagidrop_api::adapters::ram_vault::RamPreimageVault;
 use kagidrop_api::adapters::sqlite::SqliteDropRepository;
 use kagidrop_api::application::config::{AppConfig, EXAMPLE_WORKER_PRIVKEY_HEX};
@@ -38,54 +35,7 @@ use kagidrop_api::domain::models::{
     HoldInvoiceParams, InvoiceState, NodeHealth, PaymentResult, UdtTypeScript,
 };
 use kagidrop_api::domain::ports::{DropRepository, FiberGateway, PreimageVault};
-use kagidrop_api::domain::pricing::{LSP_FEE_PPM, PPM_DENOMINATOR};
 use kagidrop_api::workers::settlement_watcher::SettlementWatcher;
-
-const INITIAL_DIRECTIONAL_UDT_BASE: u64 = 1_000_000_000_000;
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "kagidrop_{prefix}_{}_{}_{}",
-            std::process::id(),
-            nanos,
-            seq
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn test_signing_key() -> SigningKey {
-    let mut seed = [0u8; 32];
-    hex::decode_to_slice(EXAMPLE_WORKER_PRIVKEY_HEX, &mut seed).expect("valid key hex");
-    SigningKey::from_bytes(&seed)
-}
 
 fn default_udt_script() -> UdtTypeScript {
     UdtTypeScript {
@@ -93,24 +43,6 @@ fn default_udt_script() -> UdtTypeScript {
         hash_type: "type".to_string(),
         args: "0x01020304".to_string(),
     }
-}
-
-fn expected_fee_base(net_udt_base: u64) -> u64 {
-    let fee_u128 =
-        (u128::from(net_udt_base) * u128::from(LSP_FEE_PPM)).div_ceil(u128::from(PPM_DENOMINATOR));
-    u64::try_from(fee_u128).expect("fee fits u64")
-}
-
-fn make_sample_png_bytes() -> Vec<u8> {
-    let mut img = RgbaImage::new(16, 16);
-    for (x, y, px) in img.enumerate_pixels_mut() {
-        *px = image::Rgba([(x * 16) as u8, (y * 16) as u8, 210, 255]);
-    }
-    let mut buf = Vec::new();
-    PngEncoder::new(&mut buf)
-        .write_image(&img, 16, 16, ExtendedColorType::Rgba8)
-        .expect("encode sample png");
-    buf
 }
 
 fn build_test_config(
@@ -209,546 +141,6 @@ fn make_drop_record(
     (record, attest.preimage_k, seller_token)
 }
 
-async fn read_http_json(resp: axum::response::Response) -> (StatusCode, axum::http::HeaderMap, Value) {
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1_048_576)
-        .await
-        .expect("read body");
-    let json = serde_json::from_slice(&bytes).expect("valid JSON response");
-    (status, headers, json)
-}
-
-#[derive(Debug, Clone)]
-struct SseFrame {
-    event: String,
-    data: String,
-}
-
-async fn next_sse_frame(
-    resp: &mut reqwest::Response,
-    buf: &mut String,
-    timeout: Duration,
-) -> Option<SseFrame> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(idx) = buf.find("\n\n") {
-            let block = buf[..idx].to_string();
-            *buf = buf[idx + 2..].to_string();
-            let mut event = "message".to_string();
-            let mut data_lines = Vec::new();
-            for line in block.lines() {
-                if let Some(ev) = line.strip_prefix("event:") {
-                    event = ev.trim().to_string();
-                } else if let Some(d) = line.strip_prefix("data:") {
-                    data_lines.push(d.trim_start().to_string());
-                }
-            }
-            if !data_lines.is_empty() {
-                return Some(SseFrame {
-                    event,
-                    data: data_lines.join("\n"),
-                });
-            }
-            continue;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        let remaining = deadline - now;
-        match tokio::time::timeout(remaining, resp.chunk()).await {
-            Ok(Ok(Some(chunk))) => {
-                let normalized = String::from_utf8_lossy(&chunk).replace("\r\n", "\n");
-                buf.push_str(&normalized);
-            }
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return None,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct SharedBufferMakeWriter(Arc<Mutex<Vec<u8>>>);
-
-impl<'a> MakeWriter<'a> for SharedBufferMakeWriter {
-    type Writer = ScrubbingWriter<SharedVecSink>;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        ScrubbingWriter::new(SharedVecSink(Arc::clone(&self.0)))
-    }
-}
-
-struct SharedVecSink(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for SharedVecSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-// =============================================================================
-// Stateful 3-Node Mock Fiber Trio (`Buyer -> KagiDrop_LSP -> Seller`) with `list_channels`
-// =============================================================================
-
-#[derive(Clone, Debug)]
-struct MockPendingTlc {
-    payment_hash: String,
-    amount_base: u64,
-    expiry_unix: i64,
-}
-
-#[derive(Clone, Debug)]
-struct MockChannel {
-    channel_id: String,
-    side_a_local: u64,
-    side_b_local: u64,
-    pending_tlcs: Vec<MockPendingTlc>,
-}
-
-#[derive(Clone, Debug)]
-struct MockInvoiceRecord {
-    payment_hash: String,
-    amount_base: u64,
-    status: String,
-    tlc_expiry_unix: Option<i64>,
-}
-
-#[derive(Clone, Debug)]
-struct MockPaymentRecord {
-    payment_hash: String,
-    status: String,
-    fee_base: u64,
-    payment_preimage: Option<String>,
-}
-
-struct MockFiberTrioState {
-    udt_type_script: UdtTypeScript,
-    ch_buyer_lsp: MockChannel,
-    ch_lsp_seller: MockChannel,
-    invoices_by_hash: HashMap<String, MockInvoiceRecord>,
-    hash_by_invoice: HashMap<String, String>,
-    payments_by_hash: HashMap<String, MockPaymentRecord>,
-    captured_settle: Vec<Value>,
-    captured_cancel: Vec<Value>,
-    tlc_expiry_offset_secs: i64,
-}
-
-impl MockFiberTrioState {
-    fn new(udt_type_script: UdtTypeScript) -> Self {
-        Self {
-            udt_type_script,
-            ch_buyer_lsp: MockChannel {
-                channel_id: format!("0x{}", "11".repeat(32)),
-                side_a_local: INITIAL_DIRECTIONAL_UDT_BASE,
-                side_b_local: INITIAL_DIRECTIONAL_UDT_BASE,
-                pending_tlcs: Vec::new(),
-            },
-            ch_lsp_seller: MockChannel {
-                channel_id: format!("0x{}", "22".repeat(32)),
-                side_a_local: INITIAL_DIRECTIONAL_UDT_BASE,
-                side_b_local: INITIAL_DIRECTIONAL_UDT_BASE,
-                pending_tlcs: Vec::new(),
-            },
-            invoices_by_hash: HashMap::new(),
-            hash_by_invoice: HashMap::new(),
-            payments_by_hash: HashMap::new(),
-            captured_settle: Vec::new(),
-            captured_cancel: Vec::new(),
-            tlc_expiry_offset_secs: 3_600,
-        }
-    }
-
-    fn set_tlc_expiry_offset_secs(&mut self, offset: i64) {
-        self.tlc_expiry_offset_secs = offset;
-    }
-
-    fn format_channel(&self, channel: &MockChannel, perspective_is_a: bool) -> Value {
-        let (local, remote) = if perspective_is_a {
-            (channel.side_a_local, channel.side_b_local)
-        } else {
-            (channel.side_b_local, channel.side_a_local)
-        };
-        let tlcs: Vec<Value> = channel
-            .pending_tlcs
-            .iter()
-            .map(|t| {
-                json!({
-                    "payment_hash": format!("0x{}", t.payment_hash),
-                    "amount": format!("0x{:x}", t.amount_base),
-                    "expiry": format!("0x{:x}", t.expiry_unix.max(0)),
-                })
-            })
-            .collect();
-        json!({
-            "channel_id": channel.channel_id,
-            "state": "ChannelReady",
-            "local_balance": format!("0x{:x}", local),
-            "remote_balance": format!("0x{:x}", remote),
-            "pending_tlcs": tlcs,
-            "funding_udt_type_script": {
-                "code_hash": self.udt_type_script.code_hash,
-                "hash_type": self.udt_type_script.hash_type,
-                "args": self.udt_type_script.args,
-            }
-        })
-    }
-}
-
-struct MockFiberTrio {
-    state: Arc<Mutex<MockFiberTrioState>>,
-    buyer_url: String,
-    lsp_url: String,
-    seller_url: String,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl MockFiberTrio {
-    async fn spawn(udt_type_script: UdtTypeScript) -> Self {
-        let state = Arc::new(Mutex::new(MockFiberTrioState::new(udt_type_script)));
-        let (buyer_url, buyer_h) = spawn_node_rpc(Arc::clone(&state), TrioRole::Buyer).await;
-        let (lsp_url, lsp_h) = spawn_node_rpc(Arc::clone(&state), TrioRole::Lsp).await;
-        let (seller_url, seller_h) = spawn_node_rpc(Arc::clone(&state), TrioRole::Seller).await;
-        Self {
-            state,
-            buyer_url,
-            lsp_url,
-            seller_url,
-            handles: vec![buyer_h, lsp_h, seller_h],
-        }
-    }
-
-    fn client(&self, udt_type_script: UdtTypeScript) -> FnnRpcClient {
-        FnnRpcClient::new(
-            self.buyer_url.clone(),
-            self.lsp_url.clone(),
-            self.seller_url.clone(),
-            "Fibt",
-            udt_type_script,
-        )
-        .expect("construct FnnRpcClient")
-    }
-}
-
-impl Drop for MockFiberTrio {
-    fn drop(&mut self) {
-        for h in self.handles.drain(..) {
-            h.abort();
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TrioRole {
-    Buyer,
-    Lsp,
-    Seller,
-}
-
-async fn spawn_node_rpc(
-    state: Arc<Mutex<MockFiberTrioState>>,
-    role: TrioRole,
-) -> (String, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock Fiber node");
-    let addr = listener.local_addr().expect("local_addr");
-    let app = Router::new()
-        .route(
-            "/",
-            post(move |AxumState(s): AxumState<Arc<Mutex<MockFiberTrioState>>>, Json(req): Json<Value>| async move {
-                handle_trio_rpc(s, role, req).await
-            }),
-        )
-        .with_state(state);
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), handle)
-}
-
-fn parse_0x_u64(raw: Option<&Value>) -> Result<u64, String> {
-    let s = raw
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing 0x-hex string".to_string())?;
-    let hex_part = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .ok_or_else(|| format!("expected 0x prefix, got '{s}'"))?;
-    u64::from_str_radix(hex_part, 16).map_err(|e| format!("invalid hex '{s}': {e}"))
-}
-
-fn normalize_0x_hash32(raw: Option<&Value>) -> Result<String, String> {
-    let s = raw
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing payment_hash".to_string())?;
-    let stripped = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    if stripped.len() != 64 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid 32-byte payment_hash '{s}'"));
-    }
-    Ok(stripped.to_ascii_lowercase())
-}
-
-fn rpc_ok(id: Value, result: Value) -> axum::response::Response {
-    Json(json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    }))
-    .into_response()
-}
-
-fn rpc_err(id: Value, code: i64, msg: impl Into<String>) -> axum::response::Response {
-    Json(json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": msg.into(),
-        }
-    }))
-    .into_response()
-}
-
-async fn handle_trio_rpc(
-    state: Arc<Mutex<MockFiberTrioState>>,
-    role: TrioRole,
-    req: Value,
-) -> axum::response::Response {
-    let id = req.get("id").cloned().unwrap_or(json!(1));
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req
-        .get("params")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-
-    let mut guard = state.lock().expect("trio lock");
-
-    match (role, method) {
-        (TrioRole::Buyer, "list_channels") => rpc_ok(
-            id,
-            json!({
-                "channels": [guard.format_channel(&guard.ch_buyer_lsp, true)]
-            }),
-        ),
-        (TrioRole::Lsp, "list_channels") => rpc_ok(
-            id,
-            json!({
-                "channels": [
-                    guard.format_channel(&guard.ch_buyer_lsp, false),
-                    guard.format_channel(&guard.ch_lsp_seller, true),
-                ]
-            }),
-        ),
-        (TrioRole::Seller, "list_channels") => rpc_ok(
-            id,
-            json!({
-                "channels": [guard.format_channel(&guard.ch_lsp_seller, false)]
-            }),
-        ),
-        (TrioRole::Seller, "new_invoice") => {
-            let amount_base = match parse_0x_u64(params.get("amount")) {
-                Ok(v) if v > 0 => v,
-                _ => return rpc_err(id, -32602, "invalid amount"),
-            };
-            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
-                Ok(v) => v,
-                Err(e) => return rpc_err(id, -32602, e),
-            };
-            let invoice_address = format!("fib1hold_{}", &ph[..16]);
-            guard.hash_by_invoice.insert(invoice_address.clone(), ph.clone());
-            guard.invoices_by_hash.insert(
-                ph.clone(),
-                MockInvoiceRecord {
-                    payment_hash: ph,
-                    amount_base,
-                    status: "Open".to_string(),
-                    tlc_expiry_unix: None,
-                },
-            );
-            rpc_ok(
-                id,
-                json!({
-                    "invoice_address": invoice_address,
-                    "invoice": { "currency": "Fibt" }
-                }),
-            )
-        }
-        (TrioRole::Seller, "get_invoice") => {
-            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
-                Ok(v) => v,
-                Err(e) => return rpc_err(id, -32602, e),
-            };
-            let Some(inv) = guard.invoices_by_hash.get(&ph) else {
-                return rpc_err(id, -32004, "invoice not found");
-            };
-            let mut body = json!({
-                "status": inv.status,
-                "invoice": {
-                    "status": inv.status,
-                    "amount": format!("0x{:x}", inv.amount_base),
-                    "payment_hash": format!("0x{}", inv.payment_hash),
-                }
-            });
-            if let Some(exp) = inv.tlc_expiry_unix {
-                body["tlc_expiry_unix"] = json!(format!("0x{:x}", exp.max(0)));
-            }
-            rpc_ok(id, body)
-        }
-        (TrioRole::Buyer, "send_payment") => {
-            let invoice_addr = params
-                .get("invoice")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let Some(ph) = guard.hash_by_invoice.get(&invoice_addr).cloned() else {
-                return rpc_err(id, -32004, "unknown invoice");
-            };
-            let Some(inv_snapshot) = guard.invoices_by_hash.get(&ph).cloned() else {
-                return rpc_err(id, -32004, "unknown invoice hash");
-            };
-            if inv_snapshot.status != "Open" {
-                return rpc_err(id, -32005, "invoice is no longer Open");
-            }
-            let fee_base = expected_fee_base(inv_snapshot.amount_base);
-            let buyer_lock_amt = inv_snapshot.amount_base.saturating_add(fee_base);
-            let lsp_lock_amt = inv_snapshot.amount_base;
-            if guard.ch_buyer_lsp.side_a_local < buyer_lock_amt {
-                return rpc_err(id, -32010, "insufficient Buyer channel UDT liquidity");
-            }
-            if guard.ch_lsp_seller.side_a_local < lsp_lock_amt {
-                return rpc_err(id, -32010, "insufficient LSP->Seller channel UDT liquidity");
-            }
-
-            let tlc_expiry_unix = current_unix_secs().saturating_add(guard.tlc_expiry_offset_secs);
-            guard.ch_buyer_lsp.side_a_local -= buyer_lock_amt;
-            guard.ch_buyer_lsp.pending_tlcs.push(MockPendingTlc {
-                payment_hash: ph.clone(),
-                amount_base: buyer_lock_amt,
-                expiry_unix: tlc_expiry_unix,
-            });
-            guard.ch_lsp_seller.side_a_local -= lsp_lock_amt;
-            guard.ch_lsp_seller.pending_tlcs.push(MockPendingTlc {
-                payment_hash: ph.clone(),
-                amount_base: lsp_lock_amt,
-                expiry_unix: tlc_expiry_unix,
-            });
-
-            if let Some(inv) = guard.invoices_by_hash.get_mut(&ph) {
-                inv.status = "Received".to_string();
-                inv.tlc_expiry_unix = Some(tlc_expiry_unix);
-            }
-            guard.payments_by_hash.insert(
-                ph.clone(),
-                MockPaymentRecord {
-                    payment_hash: ph.clone(),
-                    status: "Inflight".to_string(),
-                    fee_base,
-                    payment_preimage: None,
-                },
-            );
-
-            rpc_ok(
-                id,
-                json!({
-                    "payment_hash": format!("0x{ph}"),
-                    "status": "Inflight",
-                    "fee": format!("0x{:x}", fee_base),
-                }),
-            )
-        }
-        (TrioRole::Buyer, "get_payment") => {
-            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
-                Ok(v) => v,
-                Err(e) => return rpc_err(id, -32602, e),
-            };
-            let Some(pay) = guard.payments_by_hash.get(&ph) else {
-                return rpc_err(id, -32004, "payment not found");
-            };
-            let mut body = json!({
-                "payment_hash": format!("0x{}", pay.payment_hash),
-                "status": pay.status,
-                "fee": format!("0x{:x}", pay.fee_base),
-            });
-            if let Some(ref pre) = pay.payment_preimage {
-                body["payment_preimage"] = json!(pre);
-            }
-            rpc_ok(id, body)
-        }
-        (TrioRole::Seller, "settle_invoice") => {
-            guard.captured_settle.push(params);
-            rpc_err(id, -32099, "settle_invoice must not be invoked in Story 4.2 cancel/timeout test")
-        }
-        (TrioRole::Seller, "cancel_invoice") => {
-            guard.captured_cancel.push(params.clone());
-            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
-                Ok(v) => v,
-                Err(e) => return rpc_err(id, -32602, e),
-            };
-            if let Some(inv) = guard.invoices_by_hash.get_mut(&ph) {
-                inv.status = "Cancelled".to_string();
-            }
-            if let Some(idx) = guard
-                .ch_buyer_lsp
-                .pending_tlcs
-                .iter()
-                .position(|t| t.payment_hash == ph)
-            {
-                let tlc = guard.ch_buyer_lsp.pending_tlcs.remove(idx);
-                guard.ch_buyer_lsp.side_a_local += tlc.amount_base;
-            }
-            if let Some(idx) = guard
-                .ch_lsp_seller
-                .pending_tlcs
-                .iter()
-                .position(|t| t.payment_hash == ph)
-            {
-                let tlc = guard.ch_lsp_seller.pending_tlcs.remove(idx);
-                guard.ch_lsp_seller.side_a_local += tlc.amount_base;
-            }
-            if let Some(pay) = guard.payments_by_hash.get_mut(&ph) {
-                pay.status = "Failed".to_string();
-            }
-            rpc_ok(id, json!({}))
-        }
-        _ => rpc_err(id, -32601, format!("unsupported RPC method '{method}'")),
-    }
-}
-
-async fn direct_list_channels(http: &reqwest::Client, url: &str) -> Vec<Value> {
-    let resp = http
-        .post(url)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "list_channels",
-            "params": [{}]
-        }))
-        .send()
-        .await
-        .expect("list_channels RPC");
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = resp.json().await.expect("list_channels json");
-    body["result"]["channels"]
-        .as_array()
-        .expect("channels array")
-        .clone()
-}
-
-fn channel_local_balance(ch: &Value) -> u64 {
-    parse_0x_u64(ch.get("local_balance")).expect("local_balance hex")
-}
-
 // =============================================================================
 // Scripted Mock Gateway for Transient Retry & Panic RAII Tests
 // =============================================================================
@@ -765,6 +157,7 @@ struct ScriptedTimeoutGateway {
     cancel_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     send_payment_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     panic_on_first_cancel: AtomicBool,
+    panic_on_send_payment_before_lock: AtomicBool,
     panic_on_send_payment_after_lock: Mutex<Option<String>>,
     cancel_invocation_count: AtomicUsize,
 }
@@ -881,6 +274,9 @@ impl FiberGateway for ScriptedTimeoutGateway {
             entered.notify_one();
             proceed.notified().await;
         }
+        if self.panic_on_send_payment_before_lock.swap(false, Ordering::SeqCst) {
+            panic!("simulated panic in buyer_send_payment before locking TLC");
+        }
         let ph_opt = self.panic_on_send_payment_after_lock.lock().unwrap().take();
         if let Some(ph) = ph_opt {
             self.set_invoice_sequence(
@@ -912,7 +308,10 @@ impl FiberGateway for ScriptedTimeoutGateway {
         {
             return res;
         }
-        Err(DomainError::NotFound("payment not found".to_string()))
+        Err(DomainError::UpstreamRpc(
+            "[fnn-buyer] RPC 'get_payment' error: {\"code\":-32004,\"message\":\"payment not found\"}"
+                .to_string(),
+        ))
     }
 
     async fn node_health(&self) -> Vec<NodeHealth> {
@@ -1590,6 +989,7 @@ async fn demo_timeout_end_to_end_sse_single_flight_rebalance_guard_zero_leak_and
         ],
     );
 
+    ensure_global_tracing_noop();
     let log_buf = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .json()
@@ -1597,6 +997,7 @@ async fn demo_timeout_end_to_end_sse_single_flight_rebalance_guard_zero_leak_and
         .with_writer(SharedBufferMakeWriter(Arc::clone(&log_buf)))
         .finish();
     let _log_guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
 
     let repo = Arc::new(SqliteDropRepository::connect(&cfg.database_url).await.unwrap());
     let local_store = Arc::new(LocalBlobStore::new(&cfg.local_storage_dir));
@@ -1789,6 +1190,11 @@ async fn demo_timeout_end_to_end_sse_single_flight_rebalance_guard_zero_leak_and
 
     // Verify zero-leak logging (`K`, `#s`, and `seller_token` never appear in tracing output).
     let logs = String::from_utf8_lossy(&log_buf.lock().unwrap()).to_string();
+    assert!(!logs.trim().is_empty(), "tracing log buffer must capture JSON events");
+    assert!(
+        logs.contains(created.drop_id.as_str()),
+        "expected drop_id in captured tracing logs: {logs}"
+    );
     assert!(!logs.contains(&secret_k_hex));
     assert!(!logs.contains(&secret_salt));
     assert!(!logs.contains(&secret_seller_token));
@@ -2282,13 +1688,19 @@ async fn demo_timeout_cross_endpoint_single_flight_abort_dispatch_failure_and_wa
         let drop_service = Arc::new(
             DropService::new(
                 Arc::clone(&cfg),
-                store,
+                store.clone(),
                 repo.clone(),
                 gw.clone(),
                 vault.clone(),
             )
             .with_rebalance_lock(Arc::clone(&rebalance_lock))
             .with_demo_timeout_hold_duration(Duration::from_millis(40)),
+        );
+        let app = build_router_with_drop_service(
+            Arc::clone(&cfg),
+            store,
+            repo.clone(),
+            Arc::clone(&drop_service),
         );
         let watcher = SettlementWatcher::new(
             Arc::clone(&cfg),
@@ -2514,5 +1926,305 @@ async fn demo_timeout_cross_endpoint_single_flight_abort_dispatch_failure_and_wa
             assert!(Instant::now() < wait_paid);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
+        // 7. CancelRetryOutcome::NonTransientRpcError stops after 1 attempt (no 3x retry) and
+        //    reconciles Expired / Cancelled / Paid / Received (purges K -> watcher) / Open (keeps K).
+        let non_transient_err = || {
+            Err(DomainError::UpstreamRpc(
+                "[fnn-seller] RPC 'cancel_invoice' error: {\"code\":-32005,\"message\":\"cannot cancel\"}"
+                    .to_string(),
+            ))
+        };
+
+        // 7a. NonTransient -> seller_get_invoice reports Expired -> commits Expired without retry.
+        let (rec_nt_exp, k_nt_exp, _) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_nt_exp).await.unwrap();
+        vault.insert(&rec_nt_exp.drop_id, k_nt_exp).await;
+        gw.set_invoice_sequence(
+            &rec_nt_exp.payment_hash,
+            vec![
+                Ok(InvoiceState {
+                    status: FiberInvoiceStatus::Received,
+                    tlc_expiry_unix: Some(now + 3_600),
+                }),
+                Ok(InvoiceState {
+                    status: FiberInvoiceStatus::Expired,
+                    tlc_expiry_unix: None,
+                }),
+            ],
+        );
+        gw.push_cancel_result(non_transient_err());
+        let calls_before_nt_exp = gw.cancel_calls.lock().unwrap().len();
+        drop_service.demo_timeout(rec_nt_exp.drop_id.as_str()).await.unwrap();
+        let wait_nt = Instant::now() + Duration::from_secs(3);
+        while repo.get_drop(&rec_nt_exp.drop_id).await.unwrap().unwrap().status != DropStatus::Expired
+            || rebalance_lock.try_write().is_err()
+        {
+            assert!(Instant::now() < wait_nt);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gw.cancel_calls.lock().unwrap().len(), calls_before_nt_exp + 1);
+        assert!(vault.get(&rec_nt_exp.drop_id).await.is_none());
+
+        // 7b. NonTransient -> seller_get_invoice reports Cancelled -> commits Cancelled + AutoRefund.
+        let (rec_nt_can, k_nt_can, _) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_nt_can).await.unwrap();
+        vault.insert(&rec_nt_can.drop_id, k_nt_can).await;
+        let auto_before_nt_can = repo.get_telemetry_counters().await.unwrap().auto_refunds_count;
+        gw.set_invoice_sequence(
+            &rec_nt_can.payment_hash,
+            vec![
+                Ok(InvoiceState {
+                    status: FiberInvoiceStatus::Received,
+                    tlc_expiry_unix: Some(now + 3_600),
+                }),
+                Ok(InvoiceState {
+                    status: FiberInvoiceStatus::Cancelled,
+                    tlc_expiry_unix: None,
+                }),
+            ],
+        );
+        gw.push_cancel_result(non_transient_err());
+        let calls_before_nt_can = gw.cancel_calls.lock().unwrap().len();
+        drop_service.demo_timeout(rec_nt_can.drop_id.as_str()).await.unwrap();
+        let wait_nt_can = Instant::now() + Duration::from_secs(3);
+        while repo.get_drop(&rec_nt_can.drop_id).await.unwrap().unwrap().status != DropStatus::Cancelled
+            || rebalance_lock.try_write().is_err()
+        {
+            assert!(Instant::now() < wait_nt_can);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gw.cancel_calls.lock().unwrap().len(), calls_before_nt_can + 1);
+        assert_eq!(
+            repo.get_telemetry_counters().await.unwrap().auto_refunds_count,
+            auto_before_nt_can + 1
+        );
+
+        // 7c. NonTransient -> seller_get_invoice reports Paid -> recovers K -> Settled.
+        let (rec_nt_paid, k_nt_paid, _) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_nt_paid).await.unwrap();
+        vault.insert(&rec_nt_paid.drop_id, k_nt_paid).await;
+        gw.set_invoice_sequence(
+            &rec_nt_paid.payment_hash,
+            vec![
+                Ok(InvoiceState {
+                    status: FiberInvoiceStatus::Received,
+                    tlc_expiry_unix: Some(now + 3_600),
+                }),
+                Ok(InvoiceState {
+                    status: FiberInvoiceStatus::Paid,
+                    tlc_expiry_unix: None,
+                }),
+            ],
+        );
+        gw.push_cancel_result(non_transient_err());
+        drop_service.demo_timeout(rec_nt_paid.drop_id.as_str()).await.unwrap();
+        let wait_nt_paid = Instant::now() + Duration::from_secs(3);
+        while repo.get_drop(&rec_nt_paid.drop_id).await.unwrap().unwrap().status != DropStatus::Settled
+            || rebalance_lock.try_write().is_err()
+        {
+            assert!(Instant::now() < wait_nt_paid);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 7d. NonTransient -> still Received -> purges K before clearing withhold_settle so next
+        //     SettlementWatcher tick cancels rather than settles.
+        let (rec_nt_recv, k_nt_recv, _) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_nt_recv).await.unwrap();
+        vault.insert(&rec_nt_recv.drop_id, k_nt_recv).await;
+        gw.set_invoice_sequence(
+            &rec_nt_recv.payment_hash,
+            vec![Ok(InvoiceState {
+                status: FiberInvoiceStatus::Received,
+                tlc_expiry_unix: Some(now + 3_600),
+            })],
+        );
+        gw.push_cancel_result(non_transient_err());
+        let calls_before_nt_recv = gw.cancel_calls.lock().unwrap().len();
+        drop_service.demo_timeout(rec_nt_recv.drop_id.as_str()).await.unwrap();
+        let wait_nt_recv = Instant::now() + Duration::from_secs(3);
+        while vault.get(&rec_nt_recv.drop_id).await.is_some()
+            || vault.is_withhold_settle(&rec_nt_recv.drop_id).await
+            || rebalance_lock.try_write().is_err()
+        {
+            assert!(Instant::now() < wait_nt_recv);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gw.cancel_calls.lock().unwrap().len(), calls_before_nt_recv + 1);
+        assert_eq!(repo.get_drop(&rec_nt_recv.drop_id).await.unwrap().unwrap().status, DropStatus::Held);
+        watcher.tick_once(now + 2).await.unwrap();
+        assert_eq!(repo.get_drop(&rec_nt_recv.drop_id).await.unwrap().unwrap().status, DropStatus::Cancelled);
+
+        // 8. Real-shaped UpstreamRpc from buyer_get_payment on buyer_send_payment Err:
+        //    8a. "payment not found" -> Pending + K intact + 0 cancel calls.
+        let (rec_nf, k_nf, _) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_nf).await.unwrap();
+        vault.insert(&rec_nf.drop_id, k_nf).await;
+        gw.buyer_get_payment_results.lock().unwrap().insert(
+            rec_nf.payment_hash.clone(),
+            Err(DomainError::UpstreamRpc(
+                "[fnn-buyer] RPC 'get_payment' error: {\"code\":-32004,\"message\":\"payment not found\"}"
+                    .to_string(),
+            )),
+        );
+        gw.push_send_payment_result(Err(DomainError::UpstreamRpc(
+            "[fnn-buyer] RPC 'send_payment' transport error: timed out".to_string(),
+        )));
+        let cancel_before_nf = gw.cancel_calls.lock().unwrap().len();
+        let err_nf = drop_service.demo_timeout(rec_nf.drop_id.as_str()).await.unwrap_err();
+        assert!(matches!(err_nf, DomainError::UpstreamRpc(_)));
+        assert_eq!(gw.cancel_calls.lock().unwrap().len(), cancel_before_nf);
+        assert_eq!(repo.get_drop(&rec_nf.drop_id).await.unwrap().unwrap().status, DropStatus::Pending);
+        assert!(vault.get(&rec_nf.drop_id).await.is_some());
+        assert!(!vault.is_withhold_settle(&rec_nf.drop_id).await);
+
+        //    8b. Transport error on buyer_get_payment -> compensating cancel cleans up TLC + locks.
+        let (rec_tr, k_tr, _) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_tr).await.unwrap();
+        vault.insert(&rec_tr.drop_id, k_tr).await;
+        gw.set_invoice_sequence(
+            &rec_tr.payment_hash,
+            vec![Ok(InvoiceState {
+                status: FiberInvoiceStatus::Received,
+                tlc_expiry_unix: Some(now + 3_600),
+            })],
+        );
+        gw.buyer_get_payment_results.lock().unwrap().insert(
+            rec_tr.payment_hash.clone(),
+            Err(DomainError::UpstreamRpc(
+                "[fnn-buyer] RPC 'get_payment' transport error: connection reset".to_string(),
+            )),
+        );
+        gw.push_send_payment_result(Err(DomainError::UpstreamRpc(
+            "[fnn-buyer] RPC 'send_payment' transport error: timed out".to_string(),
+        )));
+        let err_tr = drop_service.demo_timeout(rec_tr.drop_id.as_str()).await.unwrap_err();
+        assert!(matches!(err_tr, DomainError::UpstreamRpc(_)));
+        let wait_tr = Instant::now() + Duration::from_secs(3);
+        while repo.get_drop(&rec_tr.drop_id).await.unwrap().unwrap().status != DropStatus::Cancelled
+            || vault.is_withhold_settle(&rec_tr.drop_id).await
+            || rebalance_lock.try_write().is_err()
+        {
+            assert!(Instant::now() < wait_tr);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 9. Pre-dispatch panic while invoice remains Open and buyer_get_payment returns "not found"
+        //    (`confirmed_no_payment == true`): preserves Pending + K, 0 cancel calls!
+        let (rec_p0, k_p0, _) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_p0).await.unwrap();
+        vault.insert(&rec_p0.drop_id, k_p0).await;
+        gw.panic_on_send_payment_before_lock.store(true, Ordering::SeqCst);
+        let cancel_before_p0 = gw.cancel_calls.lock().unwrap().len();
+        let err_p0 = drop_service.demo_timeout(rec_p0.drop_id.as_str()).await.unwrap_err();
+        assert!(matches!(err_p0, DomainError::Internal(_)));
+        let wait_p0 = Instant::now() + Duration::from_secs(3);
+        while vault.is_withhold_settle(&rec_p0.drop_id).await || rebalance_lock.try_write().is_err() {
+            assert!(Instant::now() < wait_p0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gw.cancel_calls.lock().unwrap().len(), cancel_before_p0);
+        assert_eq!(repo.get_drop(&rec_p0.drop_id).await.unwrap().unwrap().status, DropStatus::Pending);
+        assert!(vault.get(&rec_p0.drop_id).await.is_some());
+
+        // 10. Cross-story interaction: concurrent Story 4.1 POST /cancel is rejected with 409
+        //     ALREADY_INFLIGHT while demo-timeout runs, AND external terminal commit during
+        //     run_simulation_inner exits cleanly without duplicate cancel_invoice.
+        let (rec_xs, k_xs, tok_xs) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_xs).await.unwrap();
+        vault.insert(&rec_xs.drop_id, k_xs).await;
+        gw.set_invoice_sequence(
+            &rec_xs.payment_hash,
+            vec![Ok(InvoiceState {
+                status: FiberInvoiceStatus::Open,
+                tlc_expiry_unix: None,
+            })],
+        );
+        let (st_xs_dt, _, _) = read_http_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/drops/{}/demo-timeout", rec_xs.drop_id))
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_xs_dt, StatusCode::ACCEPTED);
+
+        let (st_xs_cancel, _, j_xs_cancel) = read_http_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/drops/{}/cancel", rec_xs.drop_id))
+                        .header("X-Seller-Token", &tok_xs)
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_xs_cancel, StatusCode::CONFLICT);
+        assert_eq!(j_xs_cancel["error"]["code"], "ALREADY_INFLIGHT");
+
+        // Commit terminal Cancelled externally while run_simulation_inner polls Pending.
+        let cancel_before_ext = gw.cancel_calls.lock().unwrap().len();
+        let auto_before_ext = repo.get_telemetry_counters().await.unwrap().auto_refunds_count;
+        drop_service
+            .state_coordinator()
+            .commit_transition(kagidrop_api::application::state_coordinator::StateTransitionRequest {
+                drop_id: rec_xs.drop_id.clone(),
+                expected_from: vec![DropStatus::Pending],
+                new_status: DropStatus::Cancelled,
+                settled_preimage_hex: None,
+                counter_delta: kagidrop_api::domain::ports::CounterDelta::None,
+                updated_at: now + 1,
+            })
+            .await
+            .unwrap();
+        let wait_xs = Instant::now() + Duration::from_secs(3);
+        while vault.is_withhold_settle(&rec_xs.drop_id).await || rebalance_lock.try_write().is_err() {
+            assert!(Instant::now() < wait_xs);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gw.cancel_calls.lock().unwrap().len(), cancel_before_ext);
+        assert_eq!(
+            repo.get_telemetry_counters().await.unwrap().auto_refunds_count,
+            auto_before_ext
+        );
+
+        // 11. demo_pay.rs clears stale DemoPay inflight entry when buyer_get_payment returns
+        //     UpstreamRpc "payment not found" after an ambiguous failure.
+        let (rec_dp_nf, k_dp_nf, _) =
+            make_drop_record(DropStatus::Pending, true, 10_000_000, now, now + 3_600);
+        repo.insert_drop(&rec_dp_nf).await.unwrap();
+        vault.insert(&rec_dp_nf.drop_id, k_dp_nf).await;
+        gw.buyer_get_payment_results.lock().unwrap().insert(
+            rec_dp_nf.payment_hash.clone(),
+            Ok(PaymentResult {
+                status: FiberPaymentStatus::Inflight,
+                fee_base: Some(150_000),
+                payment_preimage_hex: None,
+            }),
+        );
+        gw.push_send_payment_result(Err(DomainError::UpstreamRpc(
+            "[fnn-buyer] RPC 'send_payment' transport error: timed out".to_string(),
+        )));
+        let _ = drop_service.demo_pay(rec_dp_nf.drop_id.as_str()).await.unwrap_err();
+        gw.buyer_get_payment_results.lock().unwrap().remove(&rec_dp_nf.payment_hash);
+        drop_service.demo_pay(rec_dp_nf.drop_id.as_str()).await.unwrap();
     }
 }

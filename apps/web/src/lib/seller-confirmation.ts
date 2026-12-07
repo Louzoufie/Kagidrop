@@ -15,7 +15,10 @@ export interface SellerCancelGuardInput {
   sellerToken: string;
   actionBusy: boolean;
   notFoundNotice: boolean;
+  isLocallyExpired?: boolean;
 }
+
+export type SellerStepState = "done" | "active" | "closed" | "waiting";
 
 export interface SellerReissueGuardInput {
   status: DropStatus;
@@ -48,13 +51,104 @@ export function canSellerCancelDrop({
   sellerToken,
   actionBusy,
   notFoundNotice,
+  isLocallyExpired = false,
 }: SellerCancelGuardInput): boolean {
   return (
     status === "Pending" &&
+    !isLocallyExpired &&
     sellerToken.trim().length > 0 &&
     !actionBusy &&
     !notFoundNotice
   );
+}
+
+/**
+ * Resolves per-drop Hold Invoice reissue eligibility, failing closed while `"Expired"` metadata is unverified.
+ */
+export function resolveSellerCanReissue(
+  status: DropStatus,
+  perDropCanReissue: boolean | null,
+  canReissueEnabled: boolean
+): boolean {
+  if (status === "Expired") {
+    return perDropCanReissue === true;
+  }
+  return perDropCanReissue !== null ? perDropCanReissue : canReissueEnabled;
+}
+
+const TERMINAL_SELLER_STATUSES = new Set<DropStatus>(["Settled", "Cancelled"]);
+
+/**
+ * Monotonic guard preventing stale SSE frames from regressing terminal or Held Seller state.
+ */
+export function shouldApplySellerSseUpdate(
+  current: SellerDropSessionRecord,
+  nextStatus: DropStatus,
+  drop?: PublicDropMetadataDto
+): boolean {
+  if (TERMINAL_SELLER_STATUSES.has(current.status)) {
+    return false;
+  }
+  if (current.status === "Held" && nextStatus === "Pending") {
+    return false;
+  }
+  if (current.status === "Expired" && nextStatus === "Pending") {
+    return Boolean(
+      drop &&
+        (drop.expires_at > current.expires_at ||
+          drop.hold_invoice !== current.hold_invoice)
+    );
+  }
+  if (nextStatus !== current.status) {
+    return true;
+  }
+  return Boolean(
+    drop &&
+      (drop.expires_at > current.expires_at ||
+        drop.hold_invoice !== current.hold_invoice)
+  );
+}
+
+/**
+ * Maps Drop status to the Seller confirmation header title.
+ */
+export function getSellerHeaderTitle(status: DropStatus): string {
+  if (status === "Settled") return "Atomic Drop settled";
+  if (status === "Cancelled") return "Atomic Drop cancelled";
+  if (status === "Expired") return "Hold Invoice expired";
+  if (status === "Held") return "Payment locked in flight";
+  return "Atomic Drop ready to share";
+}
+
+/**
+ * Resolves visual rail state (`done`, `active`, `closed`, `waiting`) for a `SellerStatusRail` step.
+ */
+export function resolveSellerStepState({
+  status,
+  stepStatus,
+  wasHeld,
+}: {
+  status: DropStatus;
+  stepStatus: "Pending" | "Held" | "Settled";
+  wasHeld: boolean;
+}): SellerStepState {
+  if (status === "Settled") {
+    return "done";
+  }
+  if (status === "Cancelled" || status === "Expired") {
+    if (wasHeld) {
+      if (stepStatus === "Pending") return "done";
+      if (stepStatus === "Held") return "closed";
+      return "waiting";
+    }
+    return stepStatus === "Pending" ? "closed" : "waiting";
+  }
+  if (status === "Held") {
+    if (stepStatus === "Pending") return "done";
+    if (stepStatus === "Held") return "active";
+    return "waiting";
+  }
+  return stepStatus === "Pending" ? "active" : "waiting";
 }
 
 /**

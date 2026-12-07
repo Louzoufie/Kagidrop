@@ -156,9 +156,15 @@ impl FnnRpcClient {
 
         let mut obj: serde_json::Map<String, Value> = response.json().await.map_err(|err| {
             let detail = redact_sensitive_text(&err.to_string());
-            DomainError::UpstreamRpc(format!(
-                "[{node_name}] RPC '{method}' invalid JSON-RPC response: {detail}"
-            ))
+            if err.is_timeout() || err.is_connect() || err.is_body() {
+                DomainError::UpstreamRpc(format!(
+                    "[{node_name}] RPC '{method}' transport error: {detail}"
+                ))
+            } else {
+                DomainError::UpstreamRpc(format!(
+                    "[{node_name}] RPC '{method}' invalid JSON-RPC response: {detail}"
+                ))
+            }
         })?;
 
         if let Some(resp_id) = obj.get("id")

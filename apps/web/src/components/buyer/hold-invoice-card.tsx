@@ -60,7 +60,6 @@ export function HoldInvoiceCard({
   const totalFormatted = formatUdtTwoDecimals(BigInt(buyerTotalBase));
 
   const {
-    isLocallyExpired,
     isClosedDrop,
     canPay,
     canCopyInvoice,
@@ -135,7 +134,7 @@ export function HoldInvoiceCard({
               aria-hidden="true"
             />
             <p>
-              Hold Invoice QR and invoice copy are blocked because Attestation Manifest verification failed.
+              Hold Invoice QR and invoice copy are blocked because Attestation Manifest verification failed
             </p>
           </div>
           <SecondaryButton data-testid="copy-invoice-btn" disabled>
@@ -153,7 +152,7 @@ export function HoldInvoiceCard({
           </div>
           <p className="text-[13px] leading-[1.45] text-text-secondary">
             Hold Invoice QR and copy action are disabled because this drop is{" "}
-            {status === "Cancelled" ? "cancelled" : "expired"}.
+            {status === "Cancelled" ? "cancelled" : "expired"}
           </p>
           <SecondaryButton data-testid="copy-invoice-btn" disabled>
             <Copy size={16} strokeWidth={1.5} aria-hidden="true" />

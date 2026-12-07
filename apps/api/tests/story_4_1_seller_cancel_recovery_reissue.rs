@@ -1,8 +1,9 @@
+mod common;
+
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -11,17 +12,18 @@ use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::routing::post;
 use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
-use image::{ExtendedColorType, ImageEncoder, RgbaImage, codecs::png::PngEncoder};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tower::ServiceExt;
-use tracing_subscriber::fmt::MakeWriter;
 use zeroize::Zeroizing;
 
+use common::{
+    SharedBufferMakeWriter, TempDirGuard, current_unix_secs, ensure_global_tracing_noop,
+    make_sample_png_bytes, read_http_json, test_signing_key,
+};
 use kagidrop_api::adapters::http::{build_router, build_router_with_drop_service};
 use kagidrop_api::adapters::local_store::LocalBlobStore;
-use kagidrop_api::adapters::logging::ScrubbingWriter;
 use kagidrop_api::adapters::ram_vault::RamPreimageVault;
 use kagidrop_api::adapters::sqlite::SqliteDropRepository;
 use kagidrop_api::application::config::{AppConfig, EXAMPLE_WORKER_PRIVKEY_HEX};
@@ -43,38 +45,10 @@ use kagidrop_api::domain::models::{
 };
 use kagidrop_api::domain::ports::{CounterDelta, DropRepository, FiberGateway, PreimageVault};
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "kagidrop_{prefix}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        std::fs::create_dir_all(&dir).expect("failed to create temp test directory");
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct ChildKillGuard(Option<Child>);
+struct ChildKillGuard(Option<std::process::Child>);
 
 impl ChildKillGuard {
-    fn new(child: Child) -> Self {
+    fn new(child: std::process::Child) -> Self {
         Self(Some(child))
     }
 
@@ -104,34 +78,6 @@ impl Drop for ChildKillGuard {
     }
 }
 
-fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn test_signing_key() -> SigningKey {
-    SigningKey::from_bytes(
-        &hex::decode(EXAMPLE_WORKER_PRIVKEY_HEX)
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    )
-}
-
-fn make_sample_png_bytes() -> Vec<u8> {
-    let mut img = RgbaImage::new(16, 16);
-    for (x, y, px) in img.enumerate_pixels_mut() {
-        *px = image::Rgba([(x * 16) as u8, (y * 16) as u8, 190, 255]);
-    }
-    let mut buf = Vec::new();
-    PngEncoder::new(&mut buf)
-        .write_image(&img, 16, 16, ExtendedColorType::Rgba8)
-        .unwrap();
-    buf
-}
-
 fn build_test_config(base_dir: &std::path::Path, can_reissue: bool, blob_ttl_secs: u64) -> Arc<AppConfig> {
     let pubkey_hex = hex::encode(test_signing_key().verifying_key().to_bytes());
     let mut vars = HashMap::new();
@@ -159,6 +105,8 @@ fn build_test_config(base_dir: &std::path::Path, can_reissue: bool, blob_ttl_sec
         if can_reissue { "true" } else { "false" }.to_string(),
     );
     vars.insert("BLOB_TTL_SECS".to_string(), blob_ttl_secs.to_string());
+    vars.insert("RATE_LIMIT_DEMO_PAY_PER_MIN".to_string(), "240".to_string());
+    vars.insert("RATE_LIMIT_DEMO_PAY_BURST".to_string(), "100".to_string());
     Arc::new(AppConfig::from_map(&vars).expect("valid test config"))
 }
 
@@ -209,16 +157,6 @@ fn make_drop_record(
     };
 
     (record, attest.preimage_k, seller_token)
-}
-
-async fn read_http_json(resp: axum::response::Response) -> (StatusCode, axum::http::HeaderMap, Value) {
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1_048_576)
-        .await
-        .expect("read body");
-    let json = serde_json::from_slice(&bytes).expect("valid JSON response");
-    (status, headers, json)
 }
 
 #[derive(Default)]
@@ -401,30 +339,6 @@ impl FiberGateway for MockLifecycleFiberGateway {
     }
 
     async fn execute_reverse_rebalance(&self, _amount_udt_base: u64) -> Result<(), DomainError> {
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
-struct SharedBufferMakeWriter(Arc<Mutex<Vec<u8>>>);
-
-impl<'a> MakeWriter<'a> for SharedBufferMakeWriter {
-    type Writer = ScrubbingWriter<SharedVecSink>;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        ScrubbingWriter::new(SharedVecSink(Arc::clone(&self.0)))
-    }
-}
-
-struct SharedVecSink(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for SharedVecSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -881,6 +795,7 @@ async fn cancel_endpoint_enforces_auth_pending_only_conflicts_sla_and_zero_auto_
     assert!(vault.get(&rec_to.drop_id).await.is_some());
 
     // 11. Zero secret leaks in ScrubbingWriter logs during cancel/auth errors.
+    ensure_global_tracing_noop();
     let log_buf = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .json()
@@ -889,7 +804,9 @@ async fn cancel_endpoint_enforces_auth_pending_only_conflicts_sla_and_zero_auto_
     let secret_tok = "tok_ultra_secret_41_value";
     let secret_k_hex = hex::encode(*k_pending);
     let secret_salt = "k9P2mV8xQ4rT7nB1wZ5cAA";
-    tracing::subscriber::with_default(subscriber, || {
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
         tracing::error!(
             seller_token = secret_tok,
             preimage_hex = %secret_k_hex,
@@ -897,8 +814,10 @@ async fn cancel_endpoint_enforces_auth_pending_only_conflicts_sla_and_zero_auto_
             msg = %format!("x-seller-token={secret_tok} #s={secret_salt}"),
             "simulated cancel failure log"
         );
-    });
+    }
     let logs_str = String::from_utf8_lossy(&log_buf.lock().unwrap()).to_string();
+    assert!(!logs_str.trim().is_empty(), "tracing subscriber must capture simulated error event");
+    assert!(logs_str.contains("simulated cancel failure log"));
     assert!(!logs_str.contains(secret_tok));
     assert!(!logs_str.contains(&secret_k_hex));
     assert!(!logs_str.contains(secret_salt));
@@ -1055,9 +974,12 @@ async fn startup_recovery_handles_paid_orphans_is_demo_and_readiness_backoff() {
 
     assert_eq!(report.active_checked, 8);
     assert_eq!(report.settled_recovered, 1);
-    assert_eq!(report.expired_orphans, 7);
+    assert_eq!(report.expired_orphans, 5);
+    assert_eq!(report.cancelled_reconciled, 2);
     assert_eq!(report.cancel_attempted, 4);
     assert_eq!(report.cancel_errors, 0);
+    assert_eq!(report.deferred_to_watcher, 0);
+    assert_eq!(report.row_errors, 0);
 
     // Check individual drop statuses.
     let loaded_paid = repo.get_drop(&d_paid_ok.drop_id).await.unwrap().unwrap();
@@ -1072,14 +994,20 @@ async fn startup_recovery_handles_paid_orphans_is_demo_and_readiness_backoff() {
         &d_open_pending.drop_id,
         &d_recv_pending.drop_id,
         &d_expired_held.drop_id,
-        &d_cancelled_held.drop_id,
-        &d_cancelled_pending.drop_id,
         &d_rpc_err_pending.drop_id,
     ] {
         assert_eq!(
             repo.get_drop(id).await.unwrap().unwrap().status,
             DropStatus::Expired,
             "drop {id} must be Expired"
+        );
+    }
+
+    for id in [&d_cancelled_held.drop_id, &d_cancelled_pending.drop_id] {
+        assert_eq!(
+            repo.get_drop(id).await.unwrap().unwrap().status,
+            DropStatus::Cancelled,
+            "drop {id} must be reconciled as terminal Cancelled"
         );
     }
 
@@ -1831,7 +1759,7 @@ async fn cancel_edge_cases_shared_sla_and_real_log_scrubbing() {
     ));
     let app = build_router_with_drop_service(
         Arc::clone(&cfg),
-        local_store,
+        local_store.clone(),
         repo.clone(),
         Arc::clone(&drop_service),
     );
@@ -2017,6 +1945,7 @@ async fn cancel_edge_cases_shared_sla_and_real_log_scrubbing() {
     );
 
     // 6. Real ScrubbingWriter capture executing actual /cancel HTTP + failure flows.
+    ensure_global_tracing_noop();
     let log_buf = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .json()
@@ -2027,43 +1956,172 @@ async fn cancel_edge_cases_shared_sla_and_real_log_scrubbing() {
     let app_log = app.clone();
     let drop_id_str = rec_sla.drop_id.to_string();
     let tok_ok = tok_sla.clone();
-    tracing::instrument::WithSubscriber::with_subscriber(
-        async move {
-            let _ = app_log
-                .clone()
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let _ = app_log
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/drops/{drop_id_str}/cancel"))
+                    .header("X-Seller-Token", "tok_wrong_token_secret_41")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st_ok, _, _) = read_http_json(
+            app_log
                 .oneshot(
                     Request::builder()
                         .method("POST")
                         .uri(format!("/api/drops/{drop_id_str}/cancel"))
-                        .header("X-Seller-Token", "tok_wrong_token_secret_41")
+                        .header("X-Seller-Token", &tok_ok)
                         .body(Body::from("{}"))
                         .unwrap(),
                 )
                 .await
-                .unwrap();
-            let (st_ok, _, _) = read_http_json(
-                app_log
-                    .oneshot(
-                        Request::builder()
-                            .method("POST")
-                            .uri(format!("/api/drops/{drop_id_str}/cancel"))
-                            .header("X-Seller-Token", &tok_ok)
-                            .body(Body::from("{}"))
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(st_ok, StatusCode::OK);
-        },
-        subscriber,
-    )
-    .await;
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+    }
     let logs = String::from_utf8_lossy(&log_buf.lock().unwrap()).to_string();
+    assert!(!logs.trim().is_empty(), "ScrubbingWriter log buffer must be non-empty");
+    assert!(logs.contains(&drop_id_str), "expected drop_id in captured JSON logs: {logs}");
+    assert!(
+        logs.contains("seller cancelled Pending drop cleanly"),
+        "expected structured cancel completion log: {logs}"
+    );
     assert!(!logs.contains(&tok_sla));
     assert!(!logs.contains("tok_wrong_token_secret_41"));
     assert!(!logs.contains(&secret_k_hex));
+
+    // 7. Pre-lock auth check rejects bogus X-Seller-Token even while lifecycle_lock is held,
+    //    lifecycle rate limiter returns 429 on /cancel & /reissue bursts, and non-transient
+    //    Open -> Paid race during seller_cancel_invoice reconciles to 409 instead of 502.
+    let (rec_prelock, k_prelock, tok_prelock) =
+        make_drop_record(DropStatus::Pending, false, now, now + 3_600);
+    repo.insert_drop(&rec_prelock).await.unwrap();
+    vault.insert(&rec_prelock.drop_id, k_prelock).await;
+    let held_guard = drop_service
+        .state_coordinator()
+        .acquire_lifecycle_lock(&rec_prelock.drop_id)
+        .await;
+    let prelock_cancel = tokio::time::timeout(
+        Duration::from_millis(200),
+        drop_service.cancel_drop(rec_prelock.drop_id.as_str(), "wrong-token"),
+    )
+    .await
+    .expect("bad X-Seller-Token must fail pre-lock without waiting on lifecycle_lock");
+    assert!(matches!(prelock_cancel, Err(DomainError::Forbidden(_))));
+    drop(held_guard);
+
+    // Non-transient Open -> Paid race during seller_cancel_invoice reconciles to 409!
+    gw.set_invoice_sequence(
+        &rec_prelock.payment_hash,
+        vec![
+            Ok(InvoiceState {
+                status: FiberInvoiceStatus::Open,
+                tlc_expiry_unix: None,
+            }),
+            Ok(InvoiceState {
+                status: FiberInvoiceStatus::Paid,
+                tlc_expiry_unix: None,
+            }),
+        ],
+    );
+    gw.push_cancel_result(Err(DomainError::UpstreamRpc(
+        "[fnn-seller] RPC 'cancel_invoice' error: invoice already settled".to_string(),
+    )));
+    let (st_race, _, j_race) = read_http_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/drops/{}/cancel", rec_prelock.drop_id))
+                    .header("X-Seller-Token", &tok_prelock)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_race, StatusCode::CONFLICT);
+    assert_eq!(j_race["error"]["code"], "STATE_CONFLICT");
+    assert_eq!(
+        repo.get_drop(&rec_prelock.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Settled
+    );
+
+    // Rate limiter test on /cancel & /reissue with tight burst=1.
+    let mut rl_vars = HashMap::new();
+    rl_vars.insert("KAGIDROP_ENV".to_string(), "test".to_string());
+    rl_vars.insert("FIBER_NETWORK_CURRENCY".to_string(), "Fibt".to_string());
+    rl_vars.insert(
+        "WORKER_ED25519_PRIVKEY".to_string(),
+        EXAMPLE_WORKER_PRIVKEY_HEX.to_string(),
+    );
+    rl_vars.insert(
+        "EXPECTED_WORKER_PUBKEY_ED25519".to_string(),
+        hex::encode(test_signing_key().verifying_key().to_bytes()),
+    );
+    rl_vars.insert("STORAGE_BACKEND".to_string(), "local".to_string());
+    rl_vars.insert(
+        "LOCAL_STORAGE_DIR".to_string(),
+        temp.path().join("rl_blobs").to_string_lossy().to_string(),
+    );
+    rl_vars.insert(
+        "DATABASE_URL".to_string(),
+        format!(
+            "sqlite://{}",
+            temp.path().join("rl.db").to_string_lossy().replace('\\', "/")
+        ),
+    );
+    rl_vars.insert("RATE_LIMIT_DEMO_PAY_PER_MIN".to_string(), "1".to_string());
+    rl_vars.insert("RATE_LIMIT_DEMO_PAY_BURST".to_string(), "1".to_string());
+    let cfg_rl = Arc::new(AppConfig::from_map(&rl_vars).unwrap());
+    let ds_rl = Arc::new(DropService::new_with_coordinator(
+        Arc::clone(&cfg_rl),
+        local_store.clone(),
+        repo.clone(),
+        gw.clone(),
+        vault.clone(),
+        Arc::clone(drop_service.state_coordinator()),
+    ));
+    let app_rl = build_router_with_drop_service(cfg_rl, local_store.clone(), repo.clone(), ds_rl);
+    let _ = app_rl
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/drops/{}/cancel", rec_prelock.drop_id))
+                .header("X-Seller-Token", "bad")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st_429, h_429, j_429) = read_http_json(
+        app_rl
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/drops/{}/reissue", rec_prelock.drop_id))
+                    .header("X-Seller-Token", "bad")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_429, StatusCode::TOO_MANY_REQUESTS);
+    assert!(h_429.contains_key(header::RETRY_AFTER));
+    assert_eq!(j_429["error"]["code"], "RATE_LIMITED");
 }
 
 #[tokio::test]
@@ -2297,10 +2355,22 @@ async fn startup_recovery_buyer_transient_retry_unreachable_hold_and_prod_fast_f
         StartupRecoveryReport {
             active_checked: 2,
             settled_recovered: 0,
-            expired_orphans: 2,
-            cancel_attempted: 2,
+            expired_orphans: 0,
+            cancelled_reconciled: 0,
+            cancel_attempted: 0,
             cancel_errors: 0,
+            deferred_to_watcher: 2,
+            row_errors: 0,
         }
+    );
+    // In production, unreachable fnn-seller preserves active Pending/Held rows for SettlementWatcher!
+    assert_eq!(
+        repo_prod_dyn.get_drop(&d_prod_1.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Pending
+    );
+    assert_eq!(
+        repo_prod_dyn.get_drop(&d_prod_2.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Pending
     );
     // 1st drop probes up to 15s total budget (<= 5 attempts); 2nd drop must fast-fail in 500ms (1 call).
     let d2_calls = gw_prod
@@ -2315,6 +2385,84 @@ async fn startup_recovery_buyer_transient_retry_unreachable_hold_and_prod_fast_f
         prod_virtual_elapsed < Duration::from_secs(17),
         "expected 2nd drop to fast-fail in 500ms rather than full 15s probe; virtual elapsed = {:?}",
         prod_virtual_elapsed
+    );
+
+    // Companion check: cancel_errors > 0, Held transient cancel deferral in production,
+    // and per-row corrupt fee_base isolation (row_errors == 1 without aborting remaining orphans).
+    let repo_mix = Arc::new(SqliteDropRepository::connect("sqlite::memory:").await.unwrap());
+    let repo_mix_dyn: Arc<dyn DropRepository> = repo_mix.clone();
+    let (mut d_bad_fee, k_bad, _) =
+        make_drop_record(DropStatus::Pending, false, now - 30, now + 3_600);
+    d_bad_fee.fee_base = "corrupt_fee".to_string();
+    let (d_open_err, _, _) = make_drop_record(DropStatus::Pending, false, now - 20, now + 3_600);
+    let (d_held_err, _, _) = make_drop_record(DropStatus::Held, false, now - 10, now + 3_600);
+    for rec in [&d_bad_fee, &d_open_err, &d_held_err] {
+        repo_mix.insert_drop(rec).await.unwrap();
+    }
+    let gw_mix = Arc::new(MockLifecycleFiberGateway::default());
+    let gw_mix_dyn: Arc<dyn FiberGateway> = gw_mix.clone();
+    let coord_mix = Arc::new(DropStateCoordinator::new(
+        repo_mix_dyn.clone(),
+        vault_dyn.clone(),
+        false,
+    ));
+    gw_mix.set_invoice_sequence(
+        &d_bad_fee.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Paid,
+            tlc_expiry_unix: None,
+        })],
+    );
+    gw_mix.set_buyer_payment(
+        &d_bad_fee.payment_hash,
+        Ok(PaymentResult {
+            status: FiberPaymentStatus::Success,
+            fee_base: Some(150_000),
+            payment_preimage_hex: Some(hex::encode(*k_bad)),
+        }),
+    );
+    gw_mix.set_invoice_sequence(
+        &d_open_err.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Open,
+            tlc_expiry_unix: None,
+        })],
+    );
+    gw_mix.set_invoice_sequence(
+        &d_held_err.payment_hash,
+        vec![Ok(InvoiceState {
+            status: FiberInvoiceStatus::Received,
+            tlc_expiry_unix: Some(now + 1_200),
+        })],
+    );
+    gw_mix.push_cancel_result(Err(DomainError::UpstreamRpc(
+        "[fnn-seller] RPC 'cancel_invoice' error: invoice busy".to_string(),
+    )));
+    gw_mix.push_cancel_result(Err(DomainError::UpstreamRpc(
+        "[fnn-seller] RPC 'cancel_invoice' transport error: connection reset".to_string(),
+    )));
+    let report_mix = run_startup_recovery(
+        &cfg_prod,
+        &repo_mix_dyn,
+        &gw_mix_dyn,
+        &vault_dyn,
+        &coord_mix,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report_mix.row_errors, 1);
+    assert_eq!(report_mix.cancel_attempted, 2);
+    assert_eq!(report_mix.cancel_errors, 2);
+    assert_eq!(report_mix.expired_orphans, 1);
+    assert_eq!(report_mix.deferred_to_watcher, 1);
+    assert_eq!(
+        repo_mix.get_drop(&d_open_err.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Expired
+    );
+    assert_eq!(
+        repo_mix.get_drop(&d_held_err.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Held
     );
 }
 
@@ -2462,7 +2610,8 @@ async fn reissue_edge_cases_withhold_clear_commit_rollback_and_post_reissue_canc
     *gw.new_invoice_gate.lock().unwrap() = None;
     assert!(matches!(ni_res, Err(DomainError::UpstreamRpc(_))));
 
-    // 4. SQLite commit failure triggers compensating best_effort_cancel_expired_invoice.
+    // 4. SQLite commit failure (Err) AND lost-CAS (Ok(false)) trigger compensating
+    //    best_effort_cancel_expired_invoice without broadcasting SSE Pending or mutating withhold_settle.
     let fail_repo: Arc<dyn DropRepository> = Arc::new(FailingReissueRepo {
         inner: Arc::clone(&repo),
         fail_err: true,
@@ -2481,6 +2630,67 @@ async fn reissue_edge_cases_withhold_clear_commit_rollback_and_post_reissue_canc
     assert!(matches!(fail_res, Err(DomainError::Internal(_))));
     assert!(gw_fail.cancel_calls.lock().unwrap().contains(&rec_exp.payment_hash));
     assert!(vault.get(&rec_exp.drop_id).await.is_some());
+
+    let cas_false_repo: Arc<dyn DropRepository> = Arc::new(FailingReissueRepo {
+        inner: Arc::clone(&repo),
+        fail_err: false,
+    });
+    let gw_cas_false = Arc::new(MockLifecycleFiberGateway::default());
+    let coord_cas_false = Arc::new(DropStateCoordinator::new(
+        Arc::clone(&cas_false_repo),
+        vault.clone(),
+        true,
+    ));
+    let mut sse_rx_cas = coord_cas_false.subscribe(&rec_exp.drop_id).await;
+    let svc_cas_false = DropService::new_with_coordinator(
+        Arc::clone(&cfg_on),
+        store.clone(),
+        cas_false_repo,
+        gw_cas_false.clone(),
+        vault.clone(),
+        coord_cas_false,
+    );
+    let cas_false_res = svc_cas_false
+        .reissue_drop(&rec_exp.drop_id.to_string(), &tok_exp)
+        .await;
+    assert!(matches!(cas_false_res, Err(DomainError::Conflict(_))));
+    assert!(gw_cas_false.cancel_calls.lock().unwrap().contains(&rec_exp.payment_hash));
+    assert!(sse_rx_cas.try_recv().is_err(), "lost CAS Ok(false) must not emit SSE Pending");
+    assert!(vault.is_withhold_settle(&rec_exp.drop_id).await);
+
+    // 4b. Reissue near 7-day blob_ttl_secs clamps expires_at to blob TTL, and rejects when <= safety margin.
+    let ttl_rec_created = now - 200;
+    let (rec_ttl_clamp, k_ttl_clamp, tok_ttl_clamp) =
+        make_drop_record(DropStatus::Expired, false, ttl_rec_created, now - 10);
+    repo.insert_drop(&rec_ttl_clamp).await.unwrap();
+    vault.insert(&rec_ttl_clamp.drop_id, k_ttl_clamp).await;
+    let gw_clamp = Arc::new(MockLifecycleFiberGateway::default());
+    let svc_clamp = DropService::new(
+        Arc::clone(&cfg_on),
+        store.clone(),
+        repo.clone(),
+        gw_clamp.clone(),
+        vault.clone(),
+    );
+    let clamped = svc_clamp
+        .reissue_drop_at(rec_ttl_clamp.drop_id.as_str(), &tok_ttl_clamp, now)
+        .await
+        .unwrap();
+    assert!(
+        clamped.expires_at <= ttl_rec_created + 600,
+        "reissued expires_at must be clamped within blob_ttl_secs"
+    );
+    assert_eq!(clamped.manifest.expiry_unix, clamped.expires_at);
+
+    let (rec_ttl_close, k_ttl_close, tok_ttl_close) =
+        make_drop_record(DropStatus::Expired, false, now - 595, now - 5);
+    repo.insert_drop(&rec_ttl_close).await.unwrap();
+    vault.insert(&rec_ttl_close.drop_id, k_ttl_close).await;
+    let err_ttl_close = svc_clamp
+        .reissue_drop_at(rec_ttl_close.drop_id.as_str(), &tok_ttl_close, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_ttl_close, DomainError::Conflict(_)));
 
     // 5. Successful reissue clears withhold_settle, updates GET /api/drops/{id} + persisted manifest_json,
     //    and permits immediate post-reissue POST /cancel!

@@ -2620,6 +2620,14 @@ async fn demo_pay_client_abort_64_entry_prune_and_post_rebalance_safety_recheck(
     let (rec_abort, k_ab) = make_drop_record(DropStatus::Pending, 10_000_000, now, now + 3_600);
     repo.insert_drop(&rec_abort).await.unwrap();
     vault.insert(&rec_abort.drop_id, k_ab).await;
+    gw.set_get_payment_result(
+        &rec_abort.payment_hash,
+        Ok(PaymentResult {
+            status: FiberPaymentStatus::Inflight,
+            fee_base: None,
+            payment_preimage_hex: None,
+        }),
+    );
     let entered_send = Arc::new(Notify::new());
     let proceed_send = Arc::new(Notify::new());
     gw.set_send_payment_gate(Arc::clone(&entered_send), Arc::clone(&proceed_send));

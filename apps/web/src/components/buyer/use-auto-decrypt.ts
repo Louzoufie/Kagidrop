@@ -28,7 +28,7 @@ export interface UseAutoDecryptOptions {
     status: DropStatus;
     preimageHex: string | null;
     drop?: PublicDropMetadataDto;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
 }
 
 /**

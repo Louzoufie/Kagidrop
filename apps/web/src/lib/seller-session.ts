@@ -3,18 +3,15 @@
  * Never writes `#s` or `seller_token` to `localStorage`, cookies, query strings, or analytics.
  */
 
-import type { AttestationManifest, DropStatus } from "./api-client.ts";
+import {
+  isValidDropStatus,
+  type AttestationManifest,
+  type DropStatus,
+} from "./api-client.ts";
 import { SALT_B64URL_RE } from "./salt.ts";
 
 const ACTIVE_DROP_KEY = "kagidrop:seller:active_drop_id";
 const DROP_RECORD_PREFIX = "kagidrop:seller:drop:";
-const VALID_DROP_STATUSES = new Set<DropStatus>([
-  "Pending",
-  "Held",
-  "Settled",
-  "Cancelled",
-  "Expired",
-]);
 const UNSIGNED_DIGITS_RE = /^\d+$/;
 
 export interface StorageLike {
@@ -51,9 +48,7 @@ function dropRecordKey(dropId: string): string {
   return `${DROP_RECORD_PREFIX}${dropId}`;
 }
 
-export function isValidDropStatus(value: unknown): value is DropStatus {
-  return typeof value === "string" && VALID_DROP_STATUSES.has(value as DropStatus);
-}
+export { isValidDropStatus };
 
 function isValidSellerDropSessionRecord(
   value: unknown

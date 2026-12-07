@@ -13,9 +13,9 @@ use crate::adapters::logging::redact_sensitive_text;
 use crate::application::config::AppConfig;
 use crate::application::state_coordinator::{
     DropStateCoordinator, StateTransitionRequest, current_unix_secs,
-    is_transient_fiber_transport_error, is_ttl_expired, recover_preimage_from_buyer_payment,
+    is_transient_fiber_transport_error, is_ttl_expired, parse_fee_base,
+    recover_settled_preimage_with_vault,
 };
-use crate::domain::crypto::sha256_hex;
 use crate::domain::error::DomainError;
 use crate::domain::models::{DropId, DropRecord, DropStatus, FiberInvoiceStatus};
 use crate::domain::ports::{CounterDelta, DropRepository, FiberGateway, PreimageVault};
@@ -325,6 +325,11 @@ impl SettlementWatcher {
             return Ok(());
         }
 
+        // Guard against stale pre-reissue Fiber invoice observations across a concurrent /reissue.
+        if fresh.expiry_unix != initial.expiry_unix || fresh.hold_invoice != initial.hold_invoice {
+            return Ok(());
+        }
+
         if is_ttl_expired(fresh.created_at, self.config.blob_ttl_secs, now_unix)
             && invoice_state.status != FiberInvoiceStatus::Paid
         {
@@ -384,8 +389,16 @@ impl SettlementWatcher {
         fresh: &DropRecord,
         now_unix: i64,
     ) -> Result<(), DomainError> {
-        let fee_base_delta = parse_fee_base(fresh)?;
-        let preimage_hex = match self.recover_settled_preimage_hex(fresh).await {
+        let fee_base_delta = parse_fee_base(&fresh.drop_id, &fresh.fee_base)?;
+        let preimage_hex = match recover_settled_preimage_with_vault(
+            Some(&self.preimage_vault),
+            &self.fiber_gateway,
+            &fresh.drop_id,
+            &fresh.payment_hash,
+            SETTLE_SLA_DURATION,
+        )
+        .await
+        {
             Ok(hex_val) => {
                 let mut seen = self
                     .unrecoverable_ttl_paid
@@ -435,33 +448,6 @@ impl SettlementWatcher {
             )
             .await?;
         Ok(())
-    }
-
-    async fn recover_settled_preimage_hex(
-        &self,
-        fresh: &DropRecord,
-    ) -> Result<Zeroizing<String>, DomainError> {
-        if let Some(k) = self.preimage_vault.get(&fresh.drop_id).await {
-            if sha256_hex(&*k) != fresh.payment_hash {
-                tracing::error!(
-                    drop_id = %fresh.drop_id,
-                    "PreimageVault entry SHA-256 digest does not match drop payment_hash"
-                );
-                return Err(DomainError::Internal(format!(
-                    "PreimageVault digest mismatch for {}",
-                    fresh.drop_id
-                )));
-            }
-            return Ok(Zeroizing::new(hex::encode(*k)));
-        }
-
-        recover_preimage_from_buyer_payment(
-            &self.fiber_gateway,
-            &fresh.drop_id,
-            &fresh.payment_hash,
-            SETTLE_SLA_DURATION,
-        )
-        .await
     }
 
     async fn cancel_ttl_expired_received(
@@ -600,7 +586,7 @@ impl SettlementWatcher {
         let safe_to_settle = now_unix.saturating_add(margin_secs) < effective_cutoff_unix;
 
         if safe_to_settle && let Some(k) = self.preimage_vault.get(&fresh.drop_id).await {
-            let fee_base_delta = parse_fee_base(fresh)?;
+            let fee_base_delta = parse_fee_base(&fresh.drop_id, &fresh.fee_base)?;
             let settle_start = Instant::now();
             let settle_outcome = tokio::time::timeout(
                 SETTLE_SLA_DURATION,
@@ -702,10 +688,4 @@ impl SettlementWatcher {
 
         Ok(())
     }
-}
-
-fn parse_fee_base(fresh: &DropRecord) -> Result<u64, DomainError> {
-    fresh.fee_base.parse::<u64>().map_err(|err| {
-        DomainError::Internal(format!("corrupt fee_base for {}: {err}", fresh.drop_id))
-    })
 }

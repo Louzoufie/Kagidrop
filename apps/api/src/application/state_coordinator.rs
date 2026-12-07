@@ -52,6 +52,20 @@ pub enum BuyerPreimageProbe {
     Unrecoverable(String),
 }
 
+/// Parses a drop's persisted `fee_base` integer or returns [`DomainError::Internal`].
+pub fn parse_fee_base(drop_id: &DropId, raw_fee_base: &str) -> Result<u64, DomainError> {
+    raw_fee_base
+        .parse::<u64>()
+        .map_err(|err| DomainError::Internal(format!("corrupt fee_base for {drop_id}: {err}")))
+}
+
+/// Returns `true` when an upstream Fiber lookup error indicates no payment record exists yet.
+#[must_use]
+pub fn is_payment_not_found_error(err: &DomainError) -> bool {
+    matches!(err, DomainError::NotFound(_))
+        || err.to_string().to_ascii_lowercase().contains("not found")
+}
+
 /// Returns `true` when an upstream Fiber error reflects a transient transport/connect/HTTP-5xx
 /// failure where bounded readiness retry is appropriate.
 #[must_use]
@@ -67,6 +81,33 @@ pub fn is_transient_fiber_transport_error(err: &DomainError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Recovers a verified `64`-char lowercase hex preimage `K` from `PreimageVault` (when present)
+/// or falls back to `Buyer fnn` `get_payment` within `timeout`.
+pub async fn recover_settled_preimage_with_vault(
+    preimage_vault: Option<&Arc<dyn PreimageVault>>,
+    fiber_gateway: &Arc<dyn FiberGateway>,
+    drop_id: &DropId,
+    payment_hash: &str,
+    timeout: Duration,
+) -> Result<Zeroizing<String>, DomainError> {
+    if let Some(vault) = preimage_vault
+        && let Some(k) = vault.get(drop_id).await
+    {
+        if sha256_hex(&*k) != payment_hash {
+            tracing::error!(
+                drop_id = %drop_id,
+                "PreimageVault entry SHA-256 digest does not match drop payment_hash"
+            );
+            return Err(DomainError::Internal(format!(
+                "PreimageVault digest mismatch for {drop_id}"
+            )));
+        }
+        return Ok(Zeroizing::new(hex::encode(*k)));
+    }
+
+    recover_preimage_from_buyer_payment(fiber_gateway, drop_id, payment_hash, timeout).await
 }
 
 /// Queries `Buyer fnn` `get_payment` within `timeout`, classifying recovered preimages vs.

@@ -35,6 +35,7 @@ export interface BuyerStatusBannerSpec {
   title: string;
   body: string;
   showRetrySync: boolean;
+  retryLabel?: string;
 }
 
 export interface ResolveBuyerStatusBannerInput {
@@ -89,7 +90,8 @@ export function resolveBuyerStatusBannerConfig({
       role: "alert",
       title: "Hold Invoice expired",
       body: `The 24-hour invoice window elapsed before settlement, and 100% of any locked UDT remains safely in the Buyer's channel. ${recoveryPrompt}`,
-      showRetrySync: false,
+      showRetrySync: canReissue,
+      ...(canReissue ? { retryLabel: "Check for reissued invoice" } : {}),
     };
   }
 
@@ -291,7 +293,7 @@ export function isMonotonicDropRegression(
   if (prev.status === "Expired" && nextStatus === "Pending") {
     const isGenuineReissue =
       Boolean(reconciledDrop) &&
-      (reconciledDrop!.expires_at !== prev.expires_at ||
+      (reconciledDrop!.expires_at > prev.expires_at ||
         reconciledDrop!.hold_invoice !== prev.hold_invoice);
     return !isGenuineReissue;
   }

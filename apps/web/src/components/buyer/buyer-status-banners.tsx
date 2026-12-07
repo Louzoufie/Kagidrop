@@ -82,7 +82,7 @@ export function BuyerStatusBanners({
             <div className="mt-3">
               <SecondaryButton onClick={onRefreshMetadata}>
                 <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
-                <span>Retry sync</span>
+                <span>{primaryBanner.retryLabel ?? "Retry sync"}</span>
               </SecondaryButton>
             </div>
           ) : null}

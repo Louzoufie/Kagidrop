@@ -209,12 +209,12 @@ export function useBuyerDropSession({
       status: DropStatus;
       preimageHex: string | null;
       drop?: PublicDropMetadataDto;
-    }) => {
+    }): Promise<boolean> => {
       const targetDropId = dropId;
       const seq = ++dropMutationSeqRef.current;
 
       if (!mountedRef.current || activeDropIdRef.current !== targetDropId) {
-        return;
+        return false;
       }
 
       let nextVerification: ManifestVerificationResult | null = null;
@@ -225,7 +225,7 @@ export function useBuyerDropSession({
           activeDropIdRef.current !== targetDropId ||
           seq !== dropMutationSeqRef.current
         ) {
-          return;
+          return false;
         }
       }
 
@@ -247,12 +247,12 @@ export function useBuyerDropSession({
               }
             : prev
         );
-        return;
+        return false;
       }
 
       const previousDrop = latestDropRef.current;
       if (isMonotonicDropRegression(previousDrop, status, reconciledDrop)) {
-        return;
+        return false;
       }
 
       const previousStatus = prevStatusRef.current;
@@ -260,6 +260,8 @@ export function useBuyerDropSession({
 
       if (status === "Held" || status === "Settled") {
         setWasHeld(true);
+      } else if (previousStatus === "Expired" && status === "Pending") {
+        setWasHeld(false);
       }
 
       if (status !== "Pending") {
@@ -320,6 +322,7 @@ export function useBuyerDropSession({
           verification: nextVerification ?? prev.verification,
         };
       });
+      return true;
     },
     [dropId, announce, verifyDropPayload, onManifestInvalidated]
   );
@@ -568,12 +571,13 @@ export function useBuyerDropSession({
               return;
             }
             setNowSec(Math.floor(Date.now() / 1000));
-            await applyDropUpdate({
+            const applied = await applyDropUpdate({
               status: fresh.status,
               preimageHex: fresh.settled_preimage_hex,
               drop: fresh,
             });
             if (
+              applied &&
               isAlreadyInflight &&
               fresh.status === "Pending" &&
               prevStatusRef.current === "Pending"
