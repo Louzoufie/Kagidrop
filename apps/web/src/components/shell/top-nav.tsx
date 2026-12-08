@@ -3,7 +3,7 @@
 import { useId, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { KeyRound } from "lucide-react";
+import { KagiDropLogo } from "./kagidrop-logo";
 import { LiveDevnetBadge } from "./live-devnet-badge";
 import { LiveDevnetMatrixModal } from "./live-devnet-modal";
 
@@ -32,18 +32,16 @@ export function TopNav() {
             href="/"
             className="inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-[6px] text-[14px] font-medium tracking-[-0.01em] text-text-primary md:min-h-[36px]"
           >
-            <KeyRound
-              size={16}
-              strokeWidth={1.5}
-              className="shrink-0 text-accent-brass"
-              aria-hidden="true"
-            />
-            <span>KagiDrop</span>
+            <KagiDropLogo size={24} className="shrink-0" />
+            <span className="tracking-[-0.02em]">
+              <span className="text-text-primary">Kagi</span>
+              <span className="text-text-secondary">Drop</span>
+            </span>
           </Link>
 
           <nav
             aria-label="Primary navigation"
-            className="flex items-center gap-2"
+            className="flex items-center gap-2 sm:gap-3"
           >
             {NAV_LINKS.map((item) => {
               const isActive = pathname === item.href;
