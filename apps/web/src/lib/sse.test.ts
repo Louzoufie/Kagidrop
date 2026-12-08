@@ -540,6 +540,7 @@ test("subscribeDropEvents pauses cleanly on bfcache pagehide, resumes on pagesho
 
     assert.equal(sources.length, 1);
     assert.equal(sources[0].closed, false);
+    assert.equal(listeners.has("beforeunload"), false);
 
     for (const cb of listeners.get("pagehide") ?? []) {
       cb({ persisted: true });
@@ -567,5 +568,70 @@ test("subscribeDropEvents pauses cleanly on bfcache pagehide, resumes on pagesho
       configurable: true,
       value: previousWindow,
     });
+  }
+});
+
+test("subscribeDropEvents attaches beforeunload pause only on WebKit engines without breaking pageshow restore", () => {
+  const listeners = new Map<string, Set<(ev: { persisted?: boolean }) => void>>();
+  const prevWindow = globalThis.window;
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      addEventListener(type: string, cb: (ev: { persisted?: boolean }) => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: (ev: { persisted?: boolean }) => void) {
+        listeners.get(type)?.delete(cb);
+      },
+    },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      userAgent:
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+    },
+  });
+
+  const sources: MockEventSource[] = [];
+  let unsub: (() => void) | null = null;
+  try {
+    unsub = subscribeDropEvents({
+      dropId: "kd_01JE0ABC1234567890WEBKIT",
+      onStatus: () => {},
+      eventSourceFactory: (url) => {
+        const es = new MockEventSource(url);
+        sources.push(es);
+        return es;
+      },
+    });
+
+    assert.equal(listeners.has("beforeunload"), true);
+    for (const cb of listeners.get("beforeunload") ?? []) {
+      cb({});
+    }
+    assert.equal(sources[0].closed, true);
+
+    for (const cb of listeners.get("pageshow") ?? []) {
+      cb({ persisted: true });
+    }
+    assert.equal(sources.length, 2);
+    assert.equal(sources[1].closed, false);
+  } finally {
+    unsub?.();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: prevWindow,
+    });
+    if (prevNavigatorDesc) {
+      Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+    }
   }
 });

@@ -177,7 +177,7 @@ CONFIG_YAML="$(docker run --rm \
       "",
     ];
     process.stdout.write(lines.join("\n"));
-  }')"
+')"
 
 for role in buyer lsp seller; do
   VOL_NAME="${COMPOSE_PROJECT}_fnn_${role}_data"

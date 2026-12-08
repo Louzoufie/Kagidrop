@@ -239,7 +239,7 @@ export function DropsTelemetryTable({
                           disabled={!buttonEnabled}
                           aria-busy={isSimulatingThisRow ? true : undefined}
                           onClick={() => onTriggerDemoTimeout(drop.drop_id)}
-                          className="max-w-[172px] whitespace-normal text-center leading-[1.25] md:min-h-[36px] md:px-3 md:py-2 md:text-[12px]"
+                          className="relative max-w-[172px] whitespace-normal text-center leading-[1.25] md:min-h-[36px] md:px-3 md:py-2 md:text-[12px]"
                         >
                           {isSimulatingThisRow ? (
                             <>
@@ -250,9 +250,19 @@ export function DropsTelemetryTable({
                                 aria-hidden="true"
                               />
                               <span>Simulating timeout...</span>
+                              <span className="sr-only">
+                                {" "}
+                                for {drop.filename} ({formatShortTelemetryId(drop.drop_id)})
+                              </span>
                             </>
                           ) : (
-                            <span>Simulate Seller Timeout / Cancel Refund</span>
+                            <>
+                              <span>Simulate Seller Timeout / Cancel Refund</span>
+                              <span className="sr-only">
+                                {" "}
+                                for {drop.filename} ({formatShortTelemetryId(drop.drop_id)})
+                              </span>
+                            </>
                           )}
                         </DestructiveOutlineButton>
                       ) : (

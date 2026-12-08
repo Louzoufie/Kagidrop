@@ -87,7 +87,7 @@ if [ "${SKIP_DNS_CHECK:-0}" != "1" ]; then
     exit 1
   fi
   RESOLVED_IPS="$(getent ahostsv4 "${DOMAIN}" | awk '{print $1}' | sort -u || true)"
-  RESOLVED_IPV6S="$(getent ahostsv6 "${DOMAIN}" | awk '{print $1}' | sort -u || true)"
+  RESOLVED_IPV6S="$(getent ahostsv6 "${DOMAIN}" | awk '$1 !~ /^::ffff:/ {print $1}' | sort -u || true)"
   HOST_PUBLIC_IP="$(curl -4 -sf --max-time 5 https://api.ipify.org || true)"
   if [ -z "${RESOLVED_IPS}" ]; then
     echo "ERROR: DNS A-record for '${DOMAIN}' did not resolve; configure DNS-only A record before continuing (or SKIP_DNS_CHECK=1)." >&2

@@ -9,8 +9,9 @@ use tracing_subscriber::{EnvFilter, fmt};
 pub const SENSITIVE_HEADER_NAMES: [&str; 2] = ["x-seller-token", "authorization"];
 
 const MAX_SCRUB_BUFFER_BYTES: usize = 16_384;
+const SCRUB_OVERLAP_TAIL_BYTES: usize = 256;
 
-const KV_MARKERS: [&str; 24] = [
+const KV_MARKERS: [&str; 32] = [
     "#s=",
     "%23s=",
     "%23s%3d",
@@ -35,6 +36,14 @@ const KV_MARKERS: [&str; 24] = [
     "r2_secret_access_key=",
     "aws_access_key_id=",
     "aws_secret_access_key=",
+    "fiber_secret_key_password=",
+    "fiber_secret_key_password%3d",
+    "fiber_buyer_password=",
+    "fiber_buyer_password%3d",
+    "fiber_lsp_password=",
+    "fiber_lsp_password%3d",
+    "fiber_seller_password=",
+    "fiber_seller_password%3d",
 ];
 
 const EXTRA_QUERY_AUTH_MARKERS: [&str; 6] = [
@@ -46,7 +55,7 @@ const EXTRA_QUERY_AUTH_MARKERS: [&str; 6] = [
     "x-amz-credential%3d",
 ];
 
-const JSON_SECRET_KEYS: [&str; 17] = [
+const JSON_SECRET_KEYS: [&str; 21] = [
     "seller_token",
     "x-seller-token",
     "authorization",
@@ -64,9 +73,13 @@ const JSON_SECRET_KEYS: [&str; 17] = [
     "x-amz-signature",
     "x-amz-security-token",
     "x-amz-credential",
+    "fiber_secret_key_password",
+    "fiber_buyer_password",
+    "fiber_lsp_password",
+    "fiber_seller_password",
 ];
 
-const HEADER_COLON_MARKERS: [&str; 17] = [
+const HEADER_COLON_MARKERS: [&str; 21] = [
     "x-seller-token:",
     "authorization:",
     "seller_token:",
@@ -84,6 +97,10 @@ const HEADER_COLON_MARKERS: [&str; 17] = [
     "x-amz-signature:",
     "x-amz-security-token:",
     "x-amz-credential:",
+    "fiber_secret_key_password:",
+    "fiber_buyer_password:",
+    "fiber_lsp_password:",
+    "fiber_seller_password:",
 ];
 
 /// `tracing_subscriber` writer factory that scrubs sensitive fields before writing to stdout.
@@ -120,6 +137,20 @@ impl<W: Write> ScrubbingWriter<W> {
         Ok(())
     }
 
+    fn flush_partial_with_overlap(&mut self) -> io::Result<()> {
+        if self.buf.len() <= SCRUB_OVERLAP_TAIL_BYTES {
+            return Ok(());
+        }
+        let mut split = self.buf.len() - SCRUB_OVERLAP_TAIL_BYTES;
+        while split > 0 && (self.buf[split] & 0xC0) == 0x80 {
+            split -= 1;
+        }
+        if split == 0 {
+            return self.flush_scrubbed();
+        }
+        self.flush_range(split - 1)
+    }
+
     fn flush_scrubbed(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
@@ -135,7 +166,7 @@ impl<W: Write> Write for ScrubbingWriter<W> {
         if let Some(last_nl) = self.buf.iter().rposition(|&b| b == b'\n') {
             self.flush_range(last_nl)?;
         } else if self.buf.len() >= MAX_SCRUB_BUFFER_BYTES {
-            self.flush_scrubbed()?;
+            self.flush_partial_with_overlap()?;
         }
         Ok(data.len())
     }
@@ -467,4 +498,60 @@ fn redact_escaped_json_field(input: &str, key_lower: &str) -> String {
     }
     result.push_str(rest);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use super::{MAX_SCRUB_BUFFER_BYTES, ScrubbingWriter, redact_sensitive_text};
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn redacts_fiber_password_variants_across_kv_json_and_headers() {
+        let input = concat!(
+            "fiber_secret_key_password=s3cr3tA ",
+            "fiber_buyer_password%3ds3cr3tB ",
+            r#"{"fiber_lsp_password":"s3cr3tC","fiber_seller_password": "s3cr3tD"} "#,
+            "fiber_buyer_password: s3cr3tE\n"
+        );
+        let out = redact_sensitive_text(input);
+        for secret in ["s3cr3tA", "s3cr3tB", "s3cr3tC", "s3cr3tD", "s3cr3tE"] {
+            assert!(!out.contains(secret), "leaked secret {secret}: {out}");
+        }
+        assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn scrubbing_writer_retains_overlap_across_16k_boundary_without_newlines() {
+        let sink = SharedBuf::default();
+        let mut writer = ScrubbingWriter::new(sink.clone());
+
+        let pad_len = MAX_SCRUB_BUFFER_BYTES - 10;
+        let padding = "x".repeat(pad_len);
+        writer.write_all(padding.as_bytes()).unwrap();
+        writer.write_all(b"fiber_secret_key_password=hunter").unwrap();
+        writer.write_all(b"2_split_boundary_secret").unwrap();
+        writer.flush().unwrap();
+
+        let captured = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !captured.contains("hunter2_split_boundary_secret"),
+            "split secret leaked across 16 KiB boundary"
+        );
+        assert!(captured.contains("fiber_secret_key_password=[REDACTED]"));
+    }
 }

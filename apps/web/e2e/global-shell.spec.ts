@@ -163,6 +163,7 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
         '[data-testid="create-drop-btn"]',
         '[data-testid="open-demo-drop-btn"]',
       ]);
+      await page.waitForLoadState("networkidle");
 
       // 2) Buyer Delivery Vault /d/[id]#s=...
       await page.goto(`/d/${buyerFixture.dropId}#s=${buyerFixture.saltB64url}`);
@@ -173,6 +174,7 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
         vp.height,
         ['[data-testid="htlc-progress-rail"]', '[data-testid="demo-pay-btn"]']
       );
+      await page.waitForLoadState("networkidle");
 
       // 3) Dashboard /dashboard
       await page.goto("/dashboard");
@@ -185,6 +187,7 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
         vp.height,
         ['[data-testid="reset-channels-btn"]']
       );
+      await page.waitForLoadState("networkidle");
     }
 
     guard.assertZeroErrors();

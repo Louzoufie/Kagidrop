@@ -147,7 +147,7 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
 1. **Ecosystem & Builder Channels (Sellers 1–25)**: Direct demos in Nervos CKB, Fiber Network, and Bitcoin Lightning builder communities (Discord/X/Telegram) targeting Web3 designers, illustrators, and auditors.
 2. **SEA Creative Export Studios — Bali, Jakarta, Bandung (Sellers 25–60)**: Leverage MDI/BRI mentor introductions and local remote-work/design agency communities (Dribbble/Behance Indonesian export circles) offering **$0-fee first 5 drops** for cross-border client deliveries.
 3. **AI Asset & Indie Dev Micro-Sellers (Sellers 60–85)**: Outreach on indie game asset Discords (itch.io creators), AI LoRA/dataset communities, and Figma/UI kit creators tired of Gumroad's 10%+ cut.
-4. **Built-In Viral Loop (Sellers 85–100+)**: Every buyer delivery page displays a clean footer: *"Delivered atomically via KagiDrop — Zero escrow fees. Send your next deliverable in 30 seconds."* Every satisfied client who is also a freelancer or agency sees the product in action at peak delight (instant decryption).
+4. **Built-In Viral Loop (Sellers 85–100+)**: Every buyer delivery page displays a clean footer: *"Delivered atomically via KagiDrop — Non-custodial Fiber escrow. Send your next deliverable in 30 seconds."* Every satisfied client who is also a freelancer or agency sees the product in action at peak delight (instant decryption).
 
 ---
 

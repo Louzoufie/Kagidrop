@@ -422,8 +422,11 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
             .await
             {
                 Ok(Ok(inv)) if inv.status == FiberInvoiceStatus::Received => {
-                    let lifecycle_lock =
-                        acquire_lifecycle_preserving_rebalance_read(&ctx, guard).await;
+                    let Ok(lifecycle_lock) =
+                        acquire_lifecycle_preserving_rebalance_read(&ctx, guard).await
+                    else {
+                        return false;
+                    };
 
                     if let Ok(Some(fresh)) = ctx.drop_repo.get_drop(&ctx.drop_id).await {
                         if fresh.expiry_unix != ctx.inflight_key.1 {
@@ -517,7 +520,10 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
         tokio::time::sleep(hold_duration).await;
     }
 
-    let lifecycle_lock = acquire_lifecycle_preserving_rebalance_read(&ctx, guard).await;
+    let Ok(lifecycle_lock) = acquire_lifecycle_preserving_rebalance_read(&ctx, guard).await
+    else {
+        return false;
+    };
     let reacquired_rebalance = guard.rebalance_read.take();
 
     let fresh = match ctx.drop_repo.get_drop(&ctx.drop_id).await {
@@ -577,7 +583,7 @@ async fn run_simulation_inner(guard: &mut TimeoutSimulationGuard, hold_duration:
 async fn acquire_lifecycle_preserving_rebalance_read(
     ctx: &SimulationContext,
     guard: &mut TimeoutSimulationGuard,
-) -> OwnedMutexGuard<()> {
+) -> Result<OwnedMutexGuard<()>, DomainError> {
     // Try non-blocking lifecycle_lock first so uncontended simulations never drop `rebalance_read`
     // and never expose transient TLC-depleted balances to `AutoRebalancer` / `reset-channels`.
     if guard.has_rebalance_read()
@@ -586,24 +592,40 @@ async fn acquire_lifecycle_preserving_rebalance_read(
             .try_acquire_lifecycle_lock(&ctx.drop_id)
             .await
     {
-        return lifecycle_lock;
+        return Ok(lifecycle_lock);
     }
     // Contended path: drop rebalance_read BEFORE blocking on `lifecycle_lock` (`AD-6`, `AD-7`, `AD-8`),
-    // then re-acquire `rebalance_read` (bounded) under `lifecycle_lock`.
+    // then re-acquire `rebalance_read` (bounded to REBALANCE_READ_LOCK_TIMEOUT) under `lifecycle_lock`.
     guard.release_rebalance_read();
     let lifecycle_lock = ctx
         .state_coordinator
         .acquire_lifecycle_lock(&ctx.drop_id)
         .await;
-    if let Ok(reacquired) = tokio::time::timeout(
-        DEMO_TIMEOUT_SEND_PAYMENT_TIMEOUT,
+    match tokio::time::timeout(
+        REBALANCE_READ_LOCK_TIMEOUT,
         ctx.rebalance_lock.clone().read_owned(),
     )
     .await
     {
-        guard.set_rebalance_read(reacquired);
+        Ok(reacquired) => {
+            guard.set_rebalance_read(reacquired);
+            Ok(lifecycle_lock)
+        }
+        Err(_) => {
+            drop(lifecycle_lock);
+            tracing::warn!(
+                drop_id = %ctx.drop_id,
+                is_demo = true,
+                timeout_secs = REBALANCE_READ_LOCK_TIMEOUT.as_secs(),
+                "demo-timeout timed out re-acquiring rebalance_lock.read() under lifecycle_lock; aborting without unlocked Fiber mutation"
+            );
+            Err(DomainError::ServiceUnavailable {
+                message: "rebalance lock busy during demo-timeout simulation; deferring cleanup"
+                    .to_string(),
+                retry_after_secs: Some(5),
+            })
+        }
     }
-    lifecycle_lock
 }
 
 async fn compensate_aborted_simulation(ctx: &SimulationContext, payment_dispatched: bool) {
@@ -611,12 +633,25 @@ async fn compensate_aborted_simulation(ctx: &SimulationContext, payment_dispatch
         .state_coordinator
         .acquire_lifecycle_lock(&ctx.drop_id)
         .await;
-    let _rebalance_read = tokio::time::timeout(
+    let Ok(_rebalance_read) = tokio::time::timeout(
         REBALANCE_READ_LOCK_TIMEOUT,
         ctx.rebalance_lock.clone().read_owned(),
     )
     .await
-    .ok();
+    else {
+        tracing::warn!(
+            drop_id = %ctx.drop_id,
+            is_demo = true,
+            payment_dispatched,
+            timeout_secs = REBALANCE_READ_LOCK_TIMEOUT.as_secs(),
+            "demo-timeout compensation timed out acquiring rebalance_lock.read(); purging K and deferring Fiber cleanup to SettlementWatcher"
+        );
+        if payment_dispatched {
+            ctx.preimage_vault.remove(&ctx.drop_id).await;
+        }
+        clear_withhold_and_inflight(ctx).await;
+        return;
+    };
 
     let fresh = match ctx.drop_repo.get_drop(&ctx.drop_id).await {
         Ok(Some(rec)) => rec,

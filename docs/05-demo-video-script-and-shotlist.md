@@ -14,7 +14,8 @@
    - `archviz-render.png` (HD illustration for optional visual cut or pre-seeded demo drop)
 3. Open a clean terminal split on monitor 2 (or picture-in-picture overlay for Scene 4) tailing live `fnn` & `kagidrop-api` logs:
    ```bash
-   docker compose -f infra/docker-compose.yml -f infra/docker-compose.fiber.yml logs -f --tail=40 fnn-buyer fnn-lsp fnn-seller kagidrop-api
+   docker compose --env-file /opt/kagidrop/.env -f infra/docker-compose.fiber.yml logs -f --tail=40 fnn-buyer fnn-lsp fnn-seller
+   docker compose --env-file /opt/kagidrop/.env -f infra/docker-compose.yml logs -f --tail=40 kagidrop-api
    ```
 4. Set browser zoom to `100%` (`1920x1080` window, dark system chrome, clean bookmarks bar hidden) and enable OBS noise suppression + lossless MKV recording.
 

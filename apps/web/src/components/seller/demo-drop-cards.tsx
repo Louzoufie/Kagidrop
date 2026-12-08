@@ -113,7 +113,7 @@ export function DemoDropCards({
                         href={href}
                         aria-describedby={filenameId}
                         data-testid="open-demo-drop-btn"
-                        className="inline-flex min-h-[44px] min-w-[44px] w-full shrink-0 items-center justify-center gap-2 rounded-[6px] bg-accent-brass px-3 py-2 text-[13px] font-medium leading-[1.25] text-accent-brass-ink transition-[filter,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none hover:brightness-105 sm:w-auto md:min-h-[32px] md:min-w-0 md:py-1"
+                        className="inline-flex min-h-[44px] min-w-[44px] w-full shrink-0 items-center justify-center gap-2 rounded-[6px] bg-accent-brass px-3 py-2 text-[13px] font-medium leading-[1.25] text-accent-brass-ink transition-colors duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none hover:bg-status-warning-border sm:w-auto md:min-h-[32px] md:min-w-0 md:py-1"
                       >
                         <span>Open Demo Drop</span>
                         <ArrowUpRight size={16} strokeWidth={1.5} aria-hidden="true" />

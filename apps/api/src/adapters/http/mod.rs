@@ -37,6 +37,9 @@ use rate_limit::IpRateLimiter;
 pub const MAX_MULTIPART_BODY_BYTES: usize = 265 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_SSE_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_CONCURRENT_TELEMETRY_REQUESTS: usize = 32;
+/// Per-IP rate budget for `GET /api/dashboard/telemetry` (must keep burst > `DEFAULT_MAX_CONCURRENT_TELEMETRY_REQUESTS`).
+pub const TELEMETRY_RATE_LIMIT_PER_MIN: u32 = 120;
+pub const TELEMETRY_RATE_LIMIT_BURST: u32 = 60;
 
 /// Dependency container configuring the Axum HTTP router via [`build_router_with_deps`].
 #[derive(Clone)]
@@ -128,33 +131,42 @@ pub struct AppState {
     pub drops_rate_limiter: Arc<IpRateLimiter>,
     pub demo_pay_rate_limiter: Arc<IpRateLimiter>,
     pub lifecycle_rate_limiter: Arc<IpRateLimiter>,
+    pub telemetry_rate_limiter: Arc<IpRateLimiter>,
     pub sse_connection_semaphore: Arc<Semaphore>,
     pub telemetry_semaphore: Arc<Semaphore>,
 }
 
-fn build_rate_limiters(
-    config: &AppConfig,
-) -> (Arc<IpRateLimiter>, Arc<IpRateLimiter>, Arc<IpRateLimiter>) {
-    (
-        Arc::new(IpRateLimiter::new(
+struct RateLimiters {
+    drops: Arc<IpRateLimiter>,
+    demo_pay: Arc<IpRateLimiter>,
+    lifecycle: Arc<IpRateLimiter>,
+    telemetry: Arc<IpRateLimiter>,
+}
+
+fn build_rate_limiters(config: &AppConfig) -> RateLimiters {
+    RateLimiters {
+        drops: Arc::new(IpRateLimiter::new(
             config.rate_limit_drops_per_min,
             config.rate_limit_drops_burst,
         )),
-        Arc::new(IpRateLimiter::new(
+        demo_pay: Arc::new(IpRateLimiter::new(
             config.rate_limit_demo_pay_per_min,
             config.rate_limit_demo_pay_burst,
         )),
-        Arc::new(IpRateLimiter::new(
+        lifecycle: Arc::new(IpRateLimiter::new(
             config.rate_limit_demo_pay_per_min,
             config.rate_limit_demo_pay_burst,
         )),
-    )
+        telemetry: Arc::new(IpRateLimiter::new(
+            TELEMETRY_RATE_LIMIT_PER_MIN,
+            TELEMETRY_RATE_LIMIT_BURST,
+        )),
+    }
 }
 
 /// Builds the canonical Axum HTTP router from explicit [`RouterDeps`].
 pub fn build_router_with_deps(deps: RouterDeps) -> Router {
-    let (drops_rate_limiter, demo_pay_rate_limiter, lifecycle_rate_limiter) =
-        build_rate_limiters(&deps.config);
+    let limiters = build_rate_limiters(&deps.config);
     let telemetry_service = deps.telemetry_service.or_else(|| {
         deps.drop_service.as_ref().map(|ds| {
             let repo = deps.drop_repo.as_ref().unwrap_or_else(|| ds.drop_repo());
@@ -174,9 +186,10 @@ pub fn build_router_with_deps(deps: RouterDeps) -> Router {
         telemetry_service,
         state_coordinator: deps.state_coordinator,
         shutdown_rx: deps.shutdown_rx,
-        drops_rate_limiter,
-        demo_pay_rate_limiter,
-        lifecycle_rate_limiter,
+        drops_rate_limiter: limiters.drops,
+        demo_pay_rate_limiter: limiters.demo_pay,
+        lifecycle_rate_limiter: limiters.lifecycle,
+        telemetry_rate_limiter: limiters.telemetry,
         sse_connection_semaphore: Arc::new(Semaphore::new(deps.max_sse_connections.max(1))),
         telemetry_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_TELEMETRY_REQUESTS)),
     })

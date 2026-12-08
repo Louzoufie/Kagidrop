@@ -383,6 +383,11 @@ function checkCaddyfile(repoRoot, errors) {
     }
     if (routeIdx < 0) {
       errors.push("infra/Caddyfile should wrap handle blocks in `route {` to prevent Caddy matcher reordering");
+    } else {
+      const firstHandleIdx = Math.min(sseIdx, uploadIdx);
+      if (/\bencode\b/.test(cleanCaddy.slice(routeIdx, firstHandleIdx))) {
+        errors.push("infra/Caddyfile must NOT define encode inside `route {` before @sse/@upload handles");
+      }
     }
     const sseSlice = cleanCaddy.slice(sseIdx, uploadIdx > sseIdx ? uploadIdx : apiIdx);
     if (!sseSlice.includes("flush_interval -1")) {
@@ -390,6 +395,9 @@ function checkCaddyfile(repoRoot, errors) {
     }
     if (!sseSlice.includes("read_timeout 0") || !sseSlice.includes("write_timeout 0")) {
       errors.push("infra/Caddyfile @sse handler must set read_timeout 0 and write_timeout 0");
+    }
+    if (!sseSlice.includes("reverse_proxy kagidrop-api:8080")) {
+      errors.push("infra/Caddyfile @sse handler must reverse_proxy kagidrop-api:8080");
     }
     if (/\bencode\b/.test(sseSlice)) {
       errors.push("infra/Caddyfile @sse handler must NOT apply encode compression");
@@ -401,10 +409,16 @@ function checkCaddyfile(repoRoot, errors) {
     if (!/read_timeout\s+120s/.test(uploadSlice) || !/write_timeout\s+120s/.test(uploadSlice)) {
       errors.push("infra/Caddyfile @upload handler must set >= 120s read/write timeouts");
     }
+    if (!uploadSlice.includes("reverse_proxy kagidrop-api:8080")) {
+      errors.push("infra/Caddyfile @upload handler must reverse_proxy kagidrop-api:8080");
+    }
     if (/\bencode\b/.test(uploadSlice)) {
       errors.push("infra/Caddyfile @upload handler must NOT apply encode compression");
     }
     const apiSlice = cleanCaddy.slice(apiIdx, webIdx);
+    if (!apiSlice.includes("reverse_proxy kagidrop-api:8080")) {
+      errors.push("infra/Caddyfile /api/* handler must reverse_proxy kagidrop-api:8080");
+    }
     if (/\bencode\b/.test(apiSlice)) {
       errors.push("infra/Caddyfile /api/* handler must NOT apply encode compression");
     }

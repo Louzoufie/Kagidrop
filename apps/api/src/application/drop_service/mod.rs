@@ -263,6 +263,36 @@ impl DropService {
         &self.drop_repo
     }
 
+    /// Best-effort rollback of a newly created demo drop when post-create registration aborts.
+    pub(crate) async fn rollback_orphan_demo_drop_locked(
+        &self,
+        lifecycle_lock: &tokio::sync::OwnedMutexGuard<()>,
+        drop_id: &DropId,
+        payment_hash: &str,
+    ) {
+        self.preimage_vault.remove(drop_id).await;
+        let _ = self.blob_store.delete_drop_blobs(drop_id).await;
+        let _ = self.fiber_gateway.seller_cancel_invoice(payment_hash).await;
+        if let Ok(Some(rec)) = self.drop_repo.get_drop(drop_id).await
+            && rec.status == DropStatus::Pending
+        {
+            let _ = self
+                .state_coordinator
+                .commit_transition_locked(
+                    lifecycle_lock,
+                    crate::application::state_coordinator::StateTransitionRequest {
+                        drop_id: drop_id.clone(),
+                        expected_from: vec![DropStatus::Pending],
+                        new_status: DropStatus::Cancelled,
+                        settled_preimage_hex: None,
+                        counter_delta: crate::domain::ports::CounterDelta::None,
+                        updated_at: crate::application::state_coordinator::current_unix_secs(),
+                    },
+                )
+                .await;
+        }
+    }
+
     /// Returns active, non-expired `Pending` `is_demo = true` drops ordered deterministically
     /// (`HdImage` then `ZipArchive`), pruning stale volatile RAM entries automatically.
     pub async fn list_demo_drops(&self) -> Result<Vec<DemoDropDto>, DomainError> {

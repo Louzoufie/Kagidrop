@@ -1,11 +1,11 @@
 //! Live 3-node telemetry aggregation and shared reverse-rebalance orchestration
 //! (`FR-15`, `FR-16`, `NFR-5`, `AD-9`, `AD-12`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockWriteGuard, oneshot};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockWriteGuard, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::adapters::logging::redact_sensitive_text;
@@ -134,7 +134,7 @@ pub struct TelemetryService {
     rebalancer_mode: RebalancerMode,
     node_health_timeout: Duration,
     recent_drops_limit: usize,
-    active_reset_tasks: Arc<tokio::sync::Mutex<Vec<JoinHandle<()>>>>,
+    active_reset_tasks: Arc<StdMutex<Vec<JoinHandle<()>>>>,
 }
 
 impl TelemetryService {
@@ -152,8 +152,14 @@ impl TelemetryService {
             rebalancer_mode,
             node_health_timeout: DEFAULT_TELEMETRY_NODE_HEALTH_TIMEOUT,
             recent_drops_limit: DEFAULT_RECENT_DROPS_LIMIT,
-            active_reset_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            active_reset_tasks: Arc::new(StdMutex::new(Vec::new())),
         }
+    }
+
+    /// Returns a shared handle to track reset/cleanup tasks for graceful shutdown draining.
+    #[must_use]
+    pub fn active_reset_tasks_handle(&self) -> Arc<StdMutex<Vec<JoinHandle<()>>>> {
+        Arc::clone(&self.active_reset_tasks)
     }
 
     #[must_use]
@@ -182,14 +188,22 @@ impl TelemetryService {
         Ok(())
     }
 
-    /// Awaits any detached manual reset tasks during graceful shutdown so SQLite updates finish cleanly.
+    /// Awaits any detached manual reset and cleanup tasks during graceful shutdown so SQLite updates finish cleanly.
     pub async fn drain_pending_resets(&self) {
-        let handles = {
-            let mut guard = self.active_reset_tasks.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        for handle in handles {
-            let _ = handle.await;
+        loop {
+            let handles = {
+                let mut guard = self
+                    .active_reset_tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            if handles.is_empty() {
+                break;
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
         }
     }
 
@@ -273,16 +287,19 @@ impl TelemetryService {
         let fiber_gateway = Arc::clone(&self.fiber_gateway);
         let drop_repo = Arc::clone(&self.drop_repo);
         let node_health_timeout = self.node_health_timeout;
+        let reset_tasks = Arc::clone(&self.active_reset_tasks);
         let (result_tx, result_rx) = oneshot::channel();
 
         let task_handle = tokio::spawn(async move {
             let res = async move {
-                let outcome = run_guarded_reverse_rebalance(
+                let outcome = run_guarded_reverse_rebalance_with_options(
                     &write_guard,
                     &fiber_gateway,
                     &drop_repo,
                     node_health_timeout,
                     RebalanceTrigger::ManualReset,
+                    None,
+                    Some(&reset_tasks),
                 )
                 .await?;
 
@@ -307,7 +324,10 @@ impl TelemetryService {
         });
 
         {
-            let mut active = self.active_reset_tasks.lock().await;
+            let mut active = self
+                .active_reset_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             active.retain(|h| !h.is_finished());
             active.push(task_handle);
         }
@@ -346,15 +366,29 @@ pub(crate) async fn fetch_buyer_balance_summary(
 
 struct RunningStatusCleanupGuard {
     drop_repo: Arc<dyn DropRepository>,
+    active_reset_tasks: Option<Arc<StdMutex<Vec<JoinHandle<()>>>>>,
+    fallback_status: String,
+    fallback_unix: Option<i64>,
     armed: bool,
 }
 
 impl RunningStatusCleanupGuard {
-    fn new(drop_repo: Arc<dyn DropRepository>) -> Self {
+    fn new(
+        drop_repo: Arc<dyn DropRepository>,
+        active_reset_tasks: Option<Arc<StdMutex<Vec<JoinHandle<()>>>>>,
+    ) -> Self {
         Self {
             drop_repo,
+            active_reset_tasks,
+            fallback_status: "Failed: Rebalance interrupted".to_string(),
+            fallback_unix: None,
             armed: true,
         }
+    }
+
+    fn set_fallback(&mut self, status: String, last_rebalance_unix: Option<i64>) {
+        self.fallback_status = status;
+        self.fallback_unix = last_rebalance_unix;
     }
 
     fn disarm(&mut self) {
@@ -370,17 +404,24 @@ impl Drop for RunningStatusCleanupGuard {
         self.armed = false;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let drop_repo = Arc::clone(&self.drop_repo);
-            drop(handle.spawn(async move {
+            let status = self.fallback_status.clone();
+            let last_unix = self.fallback_unix;
+            let cleanup_handle = handle.spawn(async move {
                 let _ = drop_repo
-                    .update_rebalance_status(
-                        "Failed: Rebalance interrupted",
-                        None,
-                        current_unix_secs(),
-                    )
+                    .update_rebalance_status(&status, last_unix, current_unix_secs())
                     .await;
-            }));
+            });
+            if let Some(tasks) = &self.active_reset_tasks {
+                let mut active = tasks.lock().unwrap_or_else(|e| e.into_inner());
+                active.retain(|h| !h.is_finished());
+                active.push(cleanup_handle);
+            }
         }
     }
+}
+
+fn is_watch_shutdown(rx: Option<&watch::Receiver<bool>>) -> bool {
+    rx.is_some_and(|r| *r.borrow() || r.has_changed().is_err())
 }
 
 fn safe_public_rebalance_failure_status(err: &DomainError) -> &'static str {
@@ -400,12 +441,42 @@ fn safe_public_rebalance_failure_status(err: &DomainError) -> &'static str {
 /// `execute_reverse_rebalance(0)`, never acquires `lifecycle_lock`, and never modifies
 /// `cumulative_lsp_fees_base`, `settled_drops_count`, or `auto_refunds_count`.
 pub async fn run_guarded_reverse_rebalance<G: RebalanceWriteLockProof>(
-    _write_guard: &G,
+    write_guard: &G,
     fiber_gateway: &Arc<dyn FiberGateway>,
     drop_repo: &Arc<dyn DropRepository>,
     node_health_timeout: Duration,
     trigger: RebalanceTrigger,
 ) -> Result<RebalanceOutcome, DomainError> {
+    run_guarded_reverse_rebalance_with_options(
+        write_guard,
+        fiber_gateway,
+        drop_repo,
+        node_health_timeout,
+        trigger,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Executes a circular reverse rebalance under `write_guard` with optional cooperative shutdown
+/// checks and shutdown-tracked cleanup handles (`AD-9`, `FR-16`).
+pub async fn run_guarded_reverse_rebalance_with_options<G: RebalanceWriteLockProof>(
+    _write_guard: &G,
+    fiber_gateway: &Arc<dyn FiberGateway>,
+    drop_repo: &Arc<dyn DropRepository>,
+    node_health_timeout: Duration,
+    trigger: RebalanceTrigger,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+    active_reset_tasks: Option<&Arc<StdMutex<Vec<JoinHandle<()>>>>>,
+) -> Result<RebalanceOutcome, DomainError> {
+    if is_watch_shutdown(shutdown_rx) {
+        return Ok(RebalanceOutcome::Skipped {
+            reason: "shutdown",
+            rebalancer_status: "Idle".to_string(),
+        });
+    }
+
     let summary = match fetch_buyer_balance_summary(fiber_gateway, node_health_timeout).await {
         BuyerBalanceProbe::Ready(summary) => summary,
         BuyerBalanceProbe::TimedOut => {
@@ -434,6 +505,13 @@ pub async fn run_guarded_reverse_rebalance<G: RebalanceWriteLockProof>(
             };
         }
     };
+
+    if is_watch_shutdown(shutdown_rx) {
+        return Ok(RebalanceOutcome::Skipped {
+            reason: "shutdown",
+            rebalancer_status: "Idle".to_string(),
+        });
+    }
 
     if summary.capacity_base == 0 {
         return match trigger {
@@ -486,7 +564,8 @@ pub async fn run_guarded_reverse_rebalance<G: RebalanceWriteLockProof>(
     drop_repo
         .update_rebalance_status("Running", None, current_unix_secs())
         .await?;
-    let mut running_guard = RunningStatusCleanupGuard::new(Arc::clone(drop_repo));
+    let mut running_guard =
+        RunningStatusCleanupGuard::new(Arc::clone(drop_repo), active_reset_tasks.cloned());
 
     tracing::info!(
         trigger = ?trigger,
@@ -500,12 +579,17 @@ pub async fn run_guarded_reverse_rebalance<G: RebalanceWriteLockProof>(
         Ok(()) => {
             let done_unix = current_unix_secs();
             let status = format!("Rebalanced +{target} base UDT");
+            running_guard.set_fallback(status.clone(), Some(done_unix));
+            let mut persisted = false;
             for attempt in 0..2 {
                 match drop_repo
                     .update_rebalance_status(&status, Some(done_unix), done_unix)
                     .await
                 {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        persisted = true;
+                        break;
+                    }
                     Err(repo_err) if attempt == 0 => {
                         let safe_err = redact_sensitive_text(&repo_err.to_string());
                         tracing::warn!(
@@ -518,16 +602,19 @@ pub async fn run_guarded_reverse_rebalance<G: RebalanceWriteLockProof>(
                         let safe_err = redact_sensitive_text(&repo_err.to_string());
                         tracing::error!(
                             error = %safe_err,
-                            "rebalance succeeded on Fiber but failed to persist final SQLite status"
+                            "rebalance succeeded on Fiber but failed to persist final SQLite status; deferring cleanup retry"
                         );
                     }
                 }
             }
-            running_guard.disarm();
+            if persisted {
+                running_guard.disarm();
+            }
             tracing::info!(
                 trigger = ?trigger,
                 target_udt_base = target,
                 status = %status,
+                persisted,
                 "completed guarded circular reverse rebalance"
             );
             Ok(RebalanceOutcome::Rebalanced {
@@ -645,6 +732,27 @@ fn format_rebalancer_status(
     buyer_capacity_zero: bool,
     buyer_below_threshold: bool,
 ) -> String {
+    if persisted_status == "Running" {
+        return "Running".to_string();
+    }
+    if mode == RebalancerMode::Auto {
+        if !buyer_online {
+            return "Idle (Buyer Offline)".to_string();
+        }
+        if buyer_capacity_zero {
+            return "Idle (No Active Buyer UDT Capacity)".to_string();
+        }
+        if buyer_below_threshold {
+            return "Pending Rebalance (< 25%)".to_string();
+        }
+    } else if persisted_status != "Idle" {
+        if !buyer_online {
+            return "Manual (Buyer Offline)".to_string();
+        }
+        if buyer_capacity_zero {
+            return "Manual (No Active Buyer UDT Capacity)".to_string();
+        }
+    }
     if persisted_status != "Idle" {
         let mut safe = redact_sensitive_text(persisted_status);
         const MAX_STATUS_LEN: usize = 160;
@@ -660,17 +768,7 @@ fn format_rebalancer_status(
     }
     match mode {
         RebalancerMode::Manual => "Manual (Idle)".to_string(),
-        RebalancerMode::Auto => {
-            if !buyer_online {
-                "Idle (Buyer Offline)".to_string()
-            } else if buyer_capacity_zero {
-                "Idle (No Active Buyer UDT Capacity)".to_string()
-            } else if buyer_below_threshold {
-                "Pending Rebalance (< 25%)".to_string()
-            } else {
-                "Idle (Healthy)".to_string()
-            }
-        }
+        RebalancerMode::Auto => "Idle (Healthy)".to_string(),
     }
 }
 

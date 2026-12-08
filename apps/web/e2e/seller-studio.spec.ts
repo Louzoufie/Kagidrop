@@ -532,7 +532,7 @@ test.describe("Seller Studio / & SellerConfirmation (P1-003, P1-014, P1-019, Sto
       "Cancel requires the original Seller browser session"
     );
 
-    // 5) ExpiredFallbackStrip: can_reissue: false -> recreate-drop-btn.
+    // 5) ExpiredFallbackStrip: can_reissue: false -> recreate-drop-btn navigates back to / & resumes /api/demo-drops polling.
     currentMeta = {
       ...fixture.metadata,
       status: "Expired",
@@ -546,8 +546,17 @@ test.describe("Seller Studio / & SellerConfirmation (P1-003, P1-014, P1-019, Sto
     }, fixture.sellerSessionRecord);
     await page.goto(`/?drop=${fixture.dropId}`);
     await expect(page.getByTestId("expired-fallback-strip")).toBeVisible();
-    await expect(page.getByTestId("recreate-drop-btn")).toBeVisible();
-    await page.waitForLoadState("networkidle");
+    const recreateBtn = page.getByTestId("recreate-drop-btn");
+    await expect(recreateBtn).toBeVisible();
+    const demoDropsResPromise = page.waitForResponse(
+      (res) => res.url().includes("/api/demo-drops") && res.status() === 200
+    );
+    await recreateBtn.click();
+    await expect(page).toHaveURL(/\/(?:\?.*)?$/);
+    expect(page.url()).not.toContain(`?drop=${fixture.dropId}`);
+    await expect(page.getByTestId("dropzone")).toBeVisible();
+    await demoDropsResPromise;
+    await expect(page.getByTestId("demo-drop-cards")).toBeVisible();
 
     // 6) ExpiredFallbackStrip: can_reissue: true -> reissue-invoice-btn regenerates invoice.
     currentMeta = {

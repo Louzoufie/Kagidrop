@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -55,6 +56,12 @@ test("verifyInfraRepo rejects Caddy Content-Security-Policy overrides and SSE co
 
   writeFileSync(caddyPath, orig.replace("route {", "encode gzip\n  route {"), "utf8");
   assert.throws(() => verifyInfraRepo(tempRoot), /must NOT define global encode/);
+
+  writeFileSync(caddyPath, orig.replace("route {", "route {\n    encode gzip"), "utf8");
+  assert.throws(() => verifyInfraRepo(tempRoot), /must NOT define encode inside `route \{`/);
+
+  writeFileSync(caddyPath, orig.replace("reverse_proxy kagidrop-api:8080 {", "reverse_proxy kagidrop-wrong:8080 {"), "utf8");
+  assert.throws(() => verifyInfraRepo(tempRoot), /@sse handler must reverse_proxy kagidrop-api:8080/);
 });
 
 test("verifyInfraRepo rejects host ports on fnn containers, Fibb leakage, and excess memory caps", (t) => {
@@ -92,4 +99,81 @@ test("verifyInfraRepo rejects leaked WORKER_ED25519_PRIVKEY inside apps/web/Dock
   const origInit = readFileSync(initShPath, "utf8");
   writeFileSync(initShPath, origInit.replace("- cell_dep:", "- out_point:"), "utf8");
   assert.throws(() => verifyInfraRepo(tempRoot), /must wrap every cell_deps out_point under - cell_dep:/);
+});
+
+test("verifyInfraRepo rejects docker-compose.yml host ports and leaked secrets on kagidrop-web", (t) => {
+  const tempRoot = cloneRepoSubsetToTemp(t);
+  const appComposePath = resolve(tempRoot, "infra/docker-compose.yml");
+  const origApp = readFileSync(appComposePath, "utf8");
+
+  writeFileSync(
+    appComposePath,
+    origApp.replace('    expose:\n      - "8080"', '    ports:\n      - "8080:8080"'),
+    "utf8",
+  );
+  assert.throws(() => verifyInfraRepo(tempRoot), /service 'kagidrop-api' must not expose host ports directly/);
+
+  writeFileSync(
+    appComposePath,
+    origApp.replace('    expose:\n      - "3000"', '    ports:\n      - "3000:3000"'),
+    "utf8",
+  );
+  assert.throws(() => verifyInfraRepo(tempRoot), /service 'kagidrop-web' must not expose host ports directly/);
+
+  writeFileSync(
+    appComposePath,
+    origApp.replace('PORT: "3000"', 'PORT: "3000"\n      WORKER_ED25519_PRIVKEY: ${WORKER_ED25519_PRIVKEY}'),
+    "utf8",
+  );
+  assert.throws(() => verifyInfraRepo(tempRoot), /kagidrop-web must never receive privkey or R2 secrets/);
+
+  writeFileSync(
+    appComposePath,
+    origApp.replace('PORT: "3000"', 'PORT: "3000"\n      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}'),
+    "utf8",
+  );
+  assert.throws(() => verifyInfraRepo(tempRoot), /kagidrop-web must never receive privkey or R2 secrets/);
+});
+
+test("init-fiber-devnet.sh embedded Node YAML builder validates hex hashes and emits Fiber 0.11 schema", (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "kagidrop-init-fiber-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+
+  const initSh = readFileSync(resolve(REPO_ROOT, "infra/scripts/init-fiber-devnet.sh"), "utf8");
+  const match = initSh.match(/CONFIG_YAML="\$\([\s\S]*?node --input-type=module -e '([\s\S]*?)'\)"/);
+  assert.ok(match, "Expected embedded Node YAML generator block in init-fiber-devnet.sh");
+
+  const tempEnvPath = resolve(tempDir, "kagidrop.env");
+  const scriptSrc = match[1].replaceAll('"/tmp/kagidrop.env"', JSON.stringify(tempEnvPath));
+
+  const validEnv = [
+    'UDT_TYPE_SCRIPT_JSON={"code_hash":"0x' + "11".repeat(32) + '","hash_type":"type","args":"0xabcd"}',
+    "FIBER_FUNDING_LOCK_CODE_HASH=0x" + "22".repeat(32),
+    "FIBER_FUNDING_LOCK_TX_HASH=0x" + "33".repeat(32),
+    "FIBER_FUNDING_LOCK_INDEX=0x0",
+    "FIBER_COMMITMENT_LOCK_CODE_HASH=0x" + "44".repeat(32),
+    "FIBER_COMMITMENT_LOCK_TX_HASH=0x" + "55".repeat(32),
+    "FIBER_COMMITMENT_LOCK_INDEX=0x1",
+    "UDT_CELL_DEP_TX_HASH=0x" + "66".repeat(32),
+    "UDT_CELL_DEP_INDEX=0x0",
+  ].join("\n");
+  writeFileSync(tempEnvPath, validEnv, "utf8");
+
+  const okRes = spawnSync(process.execPath, ["--input-type=module", "-e", scriptSrc], {
+    env: { ...process.env, UDT_TYPE_SCRIPT_JSON: "" },
+    encoding: "utf8",
+  });
+  assert.equal(okRes.status, 0, `Expected exit 0, stderr: ${okRes.stderr}`);
+  assert.match(okRes.stdout, /chain:\s*testnet/);
+  assert.match(okRes.stdout, /- cell_dep:/);
+  assert.match(okRes.stdout, /out_point:/);
+  assert.match(okRes.stdout, /udt_whitelist:/);
+
+  writeFileSync(tempEnvPath, validEnv.replace("0x" + "22".repeat(32), "0x" + "00".repeat(32)), "utf8");
+  const zeroRes = spawnSync(process.execPath, ["--input-type=module", "-e", scriptSrc], {
+    env: { ...process.env, FIBER_FUNDING_LOCK_CODE_HASH: "" },
+    encoding: "utf8",
+  });
+  assert.notEqual(zeroRes.status, 0);
+  assert.match(zeroRes.stderr, /must be a non-zero 0x \+ 64-hex hash/);
 });

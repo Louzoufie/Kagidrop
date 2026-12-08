@@ -11,9 +11,20 @@ test.describe("LSP Telemetry & Demo Ops Dashboard /dashboard (epic-4-retro-item-
     const guard = await attachRuntimeErrorGuard(page);
     let snapshot = buildTelemetrySnapshot();
     const now = Math.floor(Date.now() / 1000);
+    const secondDemoPending = {
+      ...snapshot.recent_drops[0],
+      drop_id: "kd_01JFKAGIDROPDEMOZIP000009",
+      filename: "second-demo-kit.zip",
+      file_type: "zip" as const,
+      is_demo: true,
+      status: "Pending" as const,
+      created_at: now - 240,
+      updated_at: now - 240,
+    };
     snapshot = buildTelemetrySnapshot({
       recent_drops: [
         snapshot.recent_drops[0],
+        secondDemoPending,
         {
           ...snapshot.recent_drops[0],
           drop_id: "kd_01JFKAGIDROPNONDEMOPEND01",
@@ -44,7 +55,21 @@ test.describe("LSP Telemetry & Demo Ops Dashboard /dashboard (epic-4-retro-item-
       });
     });
 
+    let timeoutMode: "ok" | "502" = "ok";
     await page.route("**/api/drops/*/demo-timeout", async (route) => {
+      if (timeoutMode === "502") {
+        await route.fulfill({
+          status: 502,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: {
+              code: "UPSTREAM_FIBER_ERROR",
+              message: "Simulated fnn-seller timeout RPC fault",
+            },
+          }),
+        });
+        return;
+      }
       const targetId = snapshot.recent_drops[0].drop_id;
       snapshot = buildTelemetrySnapshot({
         kpis: {
@@ -52,13 +77,13 @@ test.describe("LSP Telemetry & Demo Ops Dashboard /dashboard (epic-4-retro-item-
           settled_drops: 3,
           auto_refunds_verified: 2,
         },
-          recent_drops: [
-            {
-              ...snapshot.recent_drops[0],
-              status: "Cancelled",
-            },
-            ...snapshot.recent_drops.slice(1),
-          ],
+        recent_drops: [
+          {
+            ...snapshot.recent_drops[0],
+            status: "Cancelled",
+          },
+          ...snapshot.recent_drops.slice(1),
+        ],
       });
       expect(route.request().url()).toContain(targetId);
       await route.fulfill({
@@ -68,16 +93,50 @@ test.describe("LSP Telemetry & Demo Ops Dashboard /dashboard (epic-4-retro-item-
       });
     });
 
+    let resetCount = 0;
+    let resetMode: "rebalanced" | "skipped" | "409" = "rebalanced";
     await page.route("**/api/dashboard/reset-channels", async (route) => {
+      if (resetMode === "409") {
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: {
+              code: "STATE_CONFLICT",
+              message: "Channel liquidity rebalance lock is busy",
+            },
+          }),
+        });
+        return;
+      }
+      resetCount += 1;
+      if (resetMode === "skipped" || resetCount > 1) {
+        snapshot = buildTelemetrySnapshot({
+          kpis: snapshot.kpis,
+          recent_drops: snapshot.recent_drops,
+          rebalancer_status: "Skipped (Healthy >= 60%)",
+        });
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            rebalanced_base: "0",
+            rebalancer_status: "Skipped (Healthy >= 60%)",
+          }),
+        });
+        return;
+      }
       snapshot = buildTelemetrySnapshot({
-        rebalancer_status: "Healthy",
+        kpis: snapshot.kpis,
+        recent_drops: snapshot.recent_drops,
+        rebalancer_status: "Rebalanced +300000000000 base UDT",
       });
       await route.fulfill({
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
           rebalanced_base: "300000000000",
-          rebalancer_status: "Healthy",
+          rebalancer_status: "Rebalanced +300000000000 base UDT",
         }),
       });
     });
@@ -108,20 +167,31 @@ test.describe("LSP Telemetry & Demo Ops Dashboard /dashboard (epic-4-retro-item-
     });
     expect(syncTimestampInLiveRegion).toBe(false);
 
-    // DropsTelemetryTable: demo-timeout button appears strictly on is_demo && Pending rows.
+    // DropsTelemetryTable: demo-timeout button appears strictly on is_demo && Pending rows,
+    // with unique accessible names per filename + short drop ID.
     const table = page.getByTestId("drops-telemetry-table");
     const demoTimeoutBtn = page.getByTestId(
       `demo-timeout-btn-${snapshot.recent_drops[0].drop_id}`
     );
     await expect(demoTimeoutBtn).toBeVisible();
     await expect(
-      page.getByTestId(`demo-timeout-btn-${snapshot.recent_drops[1].drop_id}`)
-    ).toHaveCount(0);
+      page.getByRole("button", {
+        name: /Simulate Seller Timeout \/ Cancel Refund for bali-villa-archviz\.png/i,
+      })
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", {
+        name: /Simulate Seller Timeout \/ Cancel Refund for second-demo-kit\.zip/i,
+      })
+    ).toBeVisible();
     await expect(
       page.getByTestId(`demo-timeout-btn-${snapshot.recent_drops[2].drop_id}`)
     ).toHaveCount(0);
     await expect(
       page.getByTestId(`demo-timeout-btn-${snapshot.recent_drops[3].drop_id}`)
+    ).toHaveCount(0);
+    await expect(
+      page.getByTestId(`demo-timeout-btn-${snapshot.recent_drops[4].drop_id}`)
     ).toHaveCount(0);
 
     await demoTimeoutBtn.click();
@@ -131,17 +201,44 @@ test.describe("LSP Telemetry & Demo Ops Dashboard /dashboard (epic-4-retro-item-
     await expect(page.getByTestId("live-announcer")).toContainText(
       "Cancelled and returned 100% of locked UDT to Buyer"
     );
-    await expect(table).toContainText("Refunded");
+    await expect(table).toContainText("100% Refunded");
     await expect(page.getByTestId("kpi-auto-refunds")).toContainText("2");
 
-    // Reset Demo Channels updates banner and live announcer cleanly.
+    // Reset Demo Channels updates banner, RebalancerCard formatted UDT badge, and handles rebalanced_base === "0" skip.
+    const rebalancerCard = page.getByTestId("rebalancer-card");
     await page.getByTestId("reset-channels-btn").click();
     await expect(page.getByTestId("dashboard-action-banner")).toContainText(
-      "Channels reset: rebalanced"
+      "Channels reset: rebalanced +300,000.00 UDT to Buyer"
     );
+    await expect(rebalancerCard).toContainText("Rebalanced +300,000.00 UDT");
     await expect(page.getByTestId("live-announcer")).toContainText(
       "Channels reset: rebalanced"
     );
+
+    resetMode = "skipped";
+    await page.getByTestId("reset-channels-btn").click();
+    await expect(page.getByTestId("dashboard-action-banner")).toContainText(
+      "Channel reset check complete (Skipped (Healthy >= 60%))"
+    );
+    await expect(rebalancerCard).toContainText("Skipped (Healthy >= 60%)");
+
+    // 409 Conflict on reset-channels and 502 Bad Gateway on demo-timeout surface role="alert" banners cleanly.
+    resetMode = "409";
+    guard.setAllowedHttpStatuses([409]);
+    await page.getByTestId("reset-channels-btn").click();
+    await expect(page.locator('[data-testid="status-banner"][role="alert"]')).toContainText(
+      "Channel liquidity rebalance lock is busy"
+    );
+    await page.getByRole("button", { name: "Dismiss" }).click();
+
+    timeoutMode = "502";
+    guard.setAllowedHttpStatuses([502]);
+    await page.getByTestId(`demo-timeout-btn-${secondDemoPending.drop_id}`).click();
+    await expect(page.locator('[data-testid="status-banner"][role="alert"]')).toContainText(
+      "Simulated fnn-seller timeout RPC fault"
+    );
+    await page.getByRole("button", { name: "Dismiss" }).click();
+    guard.setAllowedHttpStatuses([]);
 
     // Offline / Degraded node state hides stale balances.
     snapshot = buildTelemetrySnapshot({

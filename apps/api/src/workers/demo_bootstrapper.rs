@@ -27,6 +27,10 @@ use super::demo_fixtures::demo_fixture_spec;
 pub const DEFAULT_DEMO_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_BACKOFF_SCHEDULE_MS: [u64; 6] = [25, 50, 100, 250, 500, 1_000];
 
+fn is_shutdown_signaled(rx: &watch::Receiver<bool>) -> bool {
+    *rx.borrow() || rx.has_changed().is_err()
+}
+
 /// Summary of a single `DemoBootstrapper::reconcile_once` pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BootstrapReport {
@@ -118,7 +122,7 @@ impl DemoBootstrapper {
         let mut first_err: Option<DomainError> = None;
 
         for slot in missing {
-            if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            if shutdown.as_deref().is_some_and(is_shutdown_signaled) {
                 break;
             }
 
@@ -159,7 +163,7 @@ impl DemoBootstrapper {
                 let mut shutdown_signaled = false;
                 for &delay_ms in &self.backoff_schedule_ms {
                     if let Some(rx) = shutdown.as_deref_mut() {
-                        if *rx.borrow() {
+                        if is_shutdown_signaled(rx) {
                             shutdown_signaled = true;
                             break;
                         }
@@ -236,15 +240,31 @@ impl DemoBootstrapper {
                 .await;
             let persisted = match self.drop_repo.get_drop(&created.drop_id).await {
                 Ok(Some(rec)) => rec,
-                Ok(None) => continue,
+                Ok(None) => {
+                    self.drop_service
+                        .rollback_orphan_demo_drop_locked(
+                            &_lifecycle_lock,
+                            &created.drop_id,
+                            &created.manifest.payment_hash,
+                        )
+                        .await;
+                    continue;
+                }
                 Err(err) => {
                     let safe_err = redact_sensitive_text(&err.to_string());
                     tracing::warn!(
                         drop_id = %created.drop_id,
                         slot = ?slot,
                         error = %safe_err,
-                        "failed to re-read created demo drop under lifecycle_lock; skipping slot"
+                        "failed to re-read created demo drop under lifecycle_lock; rolling back orphan demo drop"
                     );
+                    self.drop_service
+                        .rollback_orphan_demo_drop_locked(
+                            &_lifecycle_lock,
+                            &created.drop_id,
+                            &created.manifest.payment_hash,
+                        )
+                        .await;
                     first_err.get_or_insert(err);
                     continue;
                 }
@@ -258,6 +278,15 @@ impl DemoBootstrapper {
                 || post_now.saturating_add(margin_secs) >= persisted.expiry_unix
                 || is_ttl_expired(persisted.created_at, self.config.blob_ttl_secs, post_now)
             {
+                if persisted.status == DropStatus::Pending {
+                    self.drop_service
+                        .rollback_orphan_demo_drop_locked(
+                            &_lifecycle_lock,
+                            &created.drop_id,
+                            &created.manifest.payment_hash,
+                        )
+                        .await;
+                }
                 continue;
             }
 
@@ -321,7 +350,7 @@ impl DemoBootstrapper {
             let mut backoff_idx = 0usize;
 
             loop {
-                if *shutdown.borrow() {
+                if is_shutdown_signaled(&shutdown) {
                     break;
                 }
 
@@ -357,7 +386,7 @@ impl DemoBootstrapper {
                     }
                 };
 
-                if *shutdown.borrow() {
+                if is_shutdown_signaled(&shutdown) {
                     break;
                 }
 

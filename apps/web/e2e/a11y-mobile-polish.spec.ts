@@ -253,9 +253,7 @@ test.describe("WCAG 2.2 AA, Motion-Reduce & 375px Polish Audit (AGENTS.md)", () 
     page,
   }, testInfo) => {
     test.setTimeout(120_000);
-    const guard = await attachRuntimeErrorGuard(page, {
-      allowHttpErrorStatuses: [404, 503],
-    });
+    const guard = await attachRuntimeErrorGuard(page);
 
     const pngFixture = await buildSignedDropFixture({
       dropId: "kd_01JFKAGIDROP55A11YPNG01",
@@ -460,8 +458,10 @@ test.describe("WCAG 2.2 AA, Motion-Reduce & 375px Polish Audit (AGENTS.md)", () 
       );
       await auditFullPage(page, vp, `/d/[id] tampered @ ${vp.width}x${vp.height}`, { isWebKit });
 
+      guard.setAllowedHttpStatuses([404]);
       await page.goto("/nonexistent-404");
       await auditFullPage(page, vp, `/nonexistent-404 @ ${vp.width}x${vp.height}`, { isWebKit });
+      guard.setAllowedHttpStatuses([]);
 
       // 5) Dashboard /dashboard (Online + LiveDevnetMatrixModal + 503 Offline/Degraded error state)
       telemetryOutage = false;
@@ -480,6 +480,7 @@ test.describe("WCAG 2.2 AA, Motion-Reduce & 375px Polish Audit (AGENTS.md)", () 
       await page.keyboard.press("Escape");
 
       telemetryOutage = true;
+      guard.setAllowedHttpStatuses([503]);
       await page.goto("/dashboard");
       await expect(page.getByTestId("retry-telemetry-btn")).toBeVisible();
       await auditFullPage(
@@ -489,6 +490,7 @@ test.describe("WCAG 2.2 AA, Motion-Reduce & 375px Polish Audit (AGENTS.md)", () 
         { isWebKit }
       );
       telemetryOutage = false;
+      guard.setAllowedHttpStatuses([]);
     }
 
     // Verify prefers-reduced-motion disables transitions across Seller, Buyer HTLC rail, and ManifestDrawer.

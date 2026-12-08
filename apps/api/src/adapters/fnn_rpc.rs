@@ -375,6 +375,32 @@ impl FnnRpcClient {
             },
         }
     }
+
+    async fn cancel_and_reconcile_rebalance_payment(&self, payment_hash: &str) -> bool {
+        let _ = self
+            .cancel_invoice_on_node_with_timeout(
+                "fnn-buyer",
+                &self.buyer_rpc_url,
+                payment_hash,
+                HEALTH_RPC_TIMEOUT,
+            )
+            .await;
+        if let Ok(final_resp) = self
+            .call_rpc::<_, Value>(
+                "fnn-seller",
+                &self.seller_rpc_url,
+                "get_payment",
+                vec![PaymentHashRequest { payment_hash }],
+                HEALTH_RPC_TIMEOUT,
+            )
+            .await
+            && let Ok(final_parsed) = parse_payment_result(&final_resp)
+            && final_parsed.status == FiberPaymentStatus::Success
+        {
+            return true;
+        }
+        false
+    }
 }
 
 #[async_trait]
@@ -636,27 +662,9 @@ impl FiberGateway for FnnRpcClient {
         while parsed.status == FiberPaymentStatus::Inflight {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let _ = self
-                    .cancel_invoice_on_node_with_timeout(
-                        "fnn-buyer",
-                        &self.buyer_rpc_url,
-                        &payment_hash,
-                        HEALTH_RPC_TIMEOUT,
-                    )
-                    .await;
-                if let Ok(final_resp) = self
-                    .call_rpc::<_, Value>(
-                        "fnn-seller",
-                        &self.seller_rpc_url,
-                        "get_payment",
-                        vec![PaymentHashRequest {
-                            payment_hash: &payment_hash,
-                        }],
-                        HEALTH_RPC_TIMEOUT,
-                    )
+                if self
+                    .cancel_and_reconcile_rebalance_payment(&payment_hash)
                     .await
-                    && let Ok(final_parsed) = parse_payment_result(&final_resp)
-                    && final_parsed.status == FiberPaymentStatus::Success
                 {
                     return Ok(());
                 }
@@ -684,14 +692,12 @@ impl FiberGateway for FnnRpcClient {
             {
                 Ok(resp) => resp,
                 Err(err) => {
-                    let _ = self
-                        .cancel_invoice_on_node_with_timeout(
-                            "fnn-buyer",
-                            &self.buyer_rpc_url,
-                            &payment_hash,
-                            HEALTH_RPC_TIMEOUT,
-                        )
-                        .await;
+                    if self
+                        .cancel_and_reconcile_rebalance_payment(&payment_hash)
+                        .await
+                    {
+                        return Ok(());
+                    }
                     return Err(err);
                 }
             };
@@ -1316,5 +1322,104 @@ mod tests {
         assert!(nodes[1].channels.is_empty());
         assert!(nodes[2].online);
         assert!(calls.load(AtomicOrdering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn call_rpc_enforces_url_scheme_query_cap_2mib_response_and_utf8_4kib_error_truncation() {
+        let udt = test_udt();
+
+        for bad_url in [
+            "ws://127.0.0.1:8227",
+            "file:///tmp/fiber.sock",
+            "http://127.0.0.1:8227/?token=abc",
+            "http://127.0.0.1:8227/#frag",
+        ] {
+            let err = FnnRpcClient::new(
+                bad_url,
+                "http://127.0.0.1:8228",
+                "http://127.0.0.1:8229",
+                "Fibt",
+                udt.clone(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, DomainError::Internal(_)),
+                "expected rejection for URL '{bad_url}', got {err:?}"
+            );
+        }
+
+        // 1) Over-2 MiB JSON-RPC body must fail closed with byte cap error
+        let huge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let huge_addr = huge_listener.local_addr().unwrap();
+        let huge_app = Router::new().route(
+            "/",
+            post(|| async {
+                let padding = "a".repeat(MAX_RPC_RESPONSE_BYTES + 128);
+                (
+                    axum::http::StatusCode::OK,
+                    format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{padding}"}}"#),
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(huge_listener, huge_app).await;
+        });
+
+        let huge_client = FnnRpcClient::new(
+            format!("http://{huge_addr}"),
+            format!("http://{huge_addr}"),
+            format!("http://{huge_addr}"),
+            "Fibt",
+            udt.clone(),
+        )
+        .unwrap();
+        let huge_err = huge_client.buyer_get_payment(&"11".repeat(32)).await.unwrap_err();
+        let huge_msg = huge_err.to_string();
+        assert!(
+            huge_msg.contains("byte cap"),
+            "expected > 2 MiB byte cap error, got: {huge_msg}"
+        );
+
+        // 2) > 4 KiB multi-byte UTF-8 JSON-RPC error object truncates on valid char boundary
+        let utf8_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let utf8_addr = utf8_listener.local_addr().unwrap();
+        let utf8_app = Router::new().route(
+            "/",
+            post(|axum::Json(req): axum::Json<Value>| async move {
+                let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let multibyte_msg = "é🦀".repeat(1_200);
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": multibyte_msg }
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(utf8_listener, utf8_app).await;
+        });
+
+        let utf8_client = FnnRpcClient::new(
+            format!("http://{utf8_addr}"),
+            format!("http://{utf8_addr}"),
+            format!("http://{utf8_addr}"),
+            "Fibt",
+            udt,
+        )
+        .unwrap();
+        let utf8_err = utf8_client.buyer_get_payment(&"22".repeat(32)).await.unwrap_err();
+        let utf8_msg = utf8_err.to_string();
+        assert!(
+            utf8_msg.ends_with("...[truncated]"),
+            "expected truncated error suffix, got tail: {:?}",
+            &utf8_msg[utf8_msg.len().saturating_sub(40)..]
+        );
+        let detail_part = utf8_msg
+            .rsplit_once("error: ")
+            .map(|(_, tail)| tail)
+            .unwrap()
+            .strip_suffix("...[truncated]")
+            .unwrap();
+        assert!(detail_part.len() <= MAX_RPC_ERROR_BODY_BYTES);
     }
 }

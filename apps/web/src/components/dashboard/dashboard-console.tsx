@@ -326,7 +326,11 @@ export function DashboardConsole() {
   );
 
   const handleResetChannels = useCallback(async () => {
-    if (resettingRef.current || simulatingRef.current !== null) {
+    if (
+      resettingRef.current ||
+      simulatingRef.current !== null ||
+      pendingTimeoutSimRef.current !== null
+    ) {
       return;
     }
     resettingRef.current = true;
@@ -498,7 +502,7 @@ export function DashboardConsole() {
           loading={loading}
           telemetryStale={telemetryStale}
           isResetting={isResetting}
-          isSimulatingTimeout={simulatingDropId !== null}
+          isSimulatingTimeout={activeSimulatingId !== null}
           onResetChannels={() => void handleResetChannels()}
         />
       </div>

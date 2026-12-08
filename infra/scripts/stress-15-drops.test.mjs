@@ -160,9 +160,10 @@ function createMockStressServer(options = {}) {
 
     if (req.method === "GET" && (path === "/" || path === "/d/demo-drop" || path === "/dashboard")) {
       const nonce = Buffer.from(`nonce-${nonceCounter++}-1234567890`).toString("base64");
+      const r2Directive = options.r2CspOrigin ? ` ${options.r2CspOrigin}` : "";
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": `default-src 'self'; script-src 'self' 'nonce-${nonce}'; object-src 'none'; frame-ancestors 'none'`,
+        "content-security-policy": `default-src 'self'; script-src 'self' 'nonce-${nonce}'; img-src 'self'${r2Directive}; connect-src 'self'${r2Directive}; object-src 'none'; frame-ancestors 'none'`,
         "x-frame-options": "DENY",
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
@@ -201,6 +202,27 @@ function createMockStressServer(options = {}) {
           rebalancer_mode: options.manualRebalancerMode ? "manual" : "auto",
           rebalancer_status: "Rebalanced +778550000000 base UDT",
           buyer_below_threshold: false,
+          nodes: options.omitTelemetryArrays
+            ? null
+            : [
+                { role: "Buyer", alias: "KagiDrop-Buyer", online: true },
+                { role: "LSP", alias: "KagiDrop_LSP", online: true },
+                { role: "Seller", alias: "KagiDrop-Seller", online: true },
+              ],
+          channels: options.omitTelemetryArrays
+            ? null
+            : [
+                {
+                  channel_id: "0x" + "11".repeat(32),
+                  node_name: "Buyer",
+                  local_balance_base: "800000000000",
+                  remote_balance_base: "200000000000",
+                  outbound_ratio_pct: 80,
+                },
+              ],
+          recent_drops: options.leakFieldInTelemetry
+            ? [{ drop_id: seeded.drop_id, status: "Settled", payment_preimage: "00".repeat(32) }]
+            : [{ drop_id: seeded.drop_id, status: seeded.status }],
         }),
       );
       return;
@@ -358,7 +380,11 @@ function createMockStressServer(options = {}) {
     if (req.method === "POST" && timeoutMatch) {
       const rec = drops.get(timeoutMatch[1]);
       res.writeHead(202, { "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify({ status: "Inflight" }));
+      res.end(
+        JSON.stringify({
+          status: options.wrongTimeoutStatus ?? "SimulatingTimeout",
+        }),
+      );
       setTimeout(() => {
         if (!options.skipTimeoutHeld) {
           rec.status = "Held";
@@ -525,6 +551,30 @@ test("stress-15-drops rejects HTTP 429 rate limiting, tampered manifest signatur
   await assert.rejects(
     () => runStress15Drops({ baseUrl: srvCrossOriginCsp.baseUrl, workerPubkeyHex: srvCrossOriginCsp.pubHex, dropCount: 1 }),
     /CSP img-src must allow cross-origin blob origin/,
+  );
+
+  const srvTrailingSlashR2 = await createMockStressServer({ r2CspOrigin: "https://cdn.example.com" });
+  t.after(() => srvTrailingSlashR2.close());
+  const normalizedRes = await runStress15Drops({
+    baseUrl: srvTrailingSlashR2.baseUrl,
+    workerPubkeyHex: srvTrailingSlashR2.pubHex,
+    dropCount: 1,
+    r2PublicOrigin: "https://cdn.example.com/",
+  });
+  assert.equal(normalizedRes.ok, true);
+
+  const srvWrongTimeoutStatus = await createMockStressServer({ wrongTimeoutStatus: "Inflight" });
+  t.after(() => srvWrongTimeoutStatus.close());
+  await assert.rejects(
+    () => runStress15Drops({ baseUrl: srvWrongTimeoutStatus.baseUrl, workerPubkeyHex: srvWrongTimeoutStatus.pubHex, dropCount: 1 }),
+    /expected status 'SimulatingTimeout'/,
+  );
+
+  const srvLeakTel = await createMockStressServer({ leakFieldInTelemetry: true });
+  t.after(() => srvLeakTel.close());
+  await assert.rejects(
+    () => runStress15Drops({ baseUrl: srvLeakTel.baseUrl, workerPubkeyHex: srvLeakTel.pubHex, dropCount: 1 }),
+    /SM-4 leak: telemetry payload unexpectedly contained 'payment_preimage'/,
   );
 });
 

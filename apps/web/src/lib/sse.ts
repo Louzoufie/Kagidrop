@@ -100,6 +100,14 @@ export function computeSseBackoffMs(consecutiveFailures: number): number {
   return Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** exponent);
 }
 
+function isWebKitEngine(): boolean {
+  const ua = globalThis.navigator?.userAgent ?? "";
+  return (
+    /AppleWebKit\//i.test(ua) &&
+    !/Chrome\/|Chromium\/|CriOS\/|Edg\/|OPR\/|Firefox\/|FxiOS\//i.test(ua)
+  );
+}
+
 /**
  * Subscribes to live status deltas for `dropId`, returning an unmount/cleanup callback.
  */
@@ -361,13 +369,18 @@ export function subscribeDropEvents({
     }
   };
 
+  const attachBeforeUnload = isWebKitEngine();
+
   if (
     typeof globalThis.window !== "undefined" &&
     typeof globalThis.window.addEventListener === "function"
   ) {
     globalThis.window.addEventListener("pagehide", handlePageHide);
     globalThis.window.addEventListener("pageshow", handlePageShow);
-    globalThis.window.addEventListener("beforeunload", stopOnUnload);
+    if (attachBeforeUnload) {
+      // WebKit aborts open EventSource sockets before firing `pagehide` during full navigation.
+      globalThis.window.addEventListener("beforeunload", pauseForBfcache);
+    }
   }
 
   return () => {
@@ -378,7 +391,9 @@ export function subscribeDropEvents({
     ) {
       globalThis.window.removeEventListener("pagehide", handlePageHide);
       globalThis.window.removeEventListener("pageshow", handlePageShow);
-      globalThis.window.removeEventListener("beforeunload", stopOnUnload);
+      if (attachBeforeUnload) {
+        globalThis.window.removeEventListener("beforeunload", pauseForBfcache);
+      }
     }
   };
 }

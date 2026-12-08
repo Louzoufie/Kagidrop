@@ -21,7 +21,8 @@ use kagidrop_api::application::telemetry_service::TelemetryService;
 use kagidrop_api::domain::models::{RebalancerMode, StorageBackend};
 use kagidrop_api::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 use kagidrop_api::workers::{
-    auto_rebalancer::AutoRebalancer, demo_bootstrapper::DemoBootstrapper,
+    GRACEFUL_SHUTDOWN_TIMEOUT, auto_rebalancer::AutoRebalancer,
+    demo_bootstrapper::DemoBootstrapper, join_workers_with_timeout,
     settlement_watcher::SettlementWatcher, ttl_sweeper::TtlSweeper,
 };
 
@@ -189,6 +190,7 @@ async fn main() -> ExitCode {
                 config.rebalancer_mode,
                 shutdown_rx.clone(),
             )
+            .with_active_reset_tasks(telemetry_service.active_reset_tasks_handle())
             .spawn(),
         )
     } else {
@@ -229,7 +231,8 @@ async fn main() -> ExitCode {
         "kagidrop-api listening"
     );
 
-    if let Err(err) = axum::serve(
+    let shutdown_tx_post = shutdown_tx.clone();
+    let serve_res = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
@@ -237,20 +240,9 @@ async fn main() -> ExitCode {
         shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     })
-    .await
-    {
-        tracing::error!(error = %err, "HTTP server terminated with error");
-        join_workers(
-            sweeper_handle,
-            watcher_handle,
-            demo_bootstrapper_handle,
-            auto_rebalancer_handle,
-            &telemetry_service,
-        )
-        .await;
-        return ExitCode::FAILURE;
-    }
+    .await;
 
+    let _ = shutdown_tx_post.send(true);
     join_workers(
         sweeper_handle,
         watcher_handle,
@@ -259,6 +251,12 @@ async fn main() -> ExitCode {
         &telemetry_service,
     )
     .await;
+
+    if let Err(err) = serve_res {
+        tracing::error!(error = %err, "HTTP server terminated with error");
+        return ExitCode::FAILURE;
+    }
+
     tracing::info!("kagidrop-api shutdown complete");
     ExitCode::SUCCESS
 }
@@ -270,14 +268,14 @@ async fn join_workers(
     auto_rebalancer_handle: Option<tokio::task::JoinHandle<()>>,
     telemetry_service: &TelemetryService,
 ) {
-    let _ = tokio::join!(sweeper_handle, watcher_handle);
+    let mut handles = vec![sweeper_handle, watcher_handle];
     if let Some(handle) = demo_bootstrapper_handle {
-        let _ = handle.await;
+        handles.push(handle);
     }
     if let Some(handle) = auto_rebalancer_handle {
-        let _ = handle.await;
+        handles.push(handle);
     }
-    telemetry_service.drain_pending_resets().await;
+    let _ = join_workers_with_timeout(handles, telemetry_service, GRACEFUL_SHUTDOWN_TIMEOUT).await;
 }
 
 async fn shutdown_signal() {

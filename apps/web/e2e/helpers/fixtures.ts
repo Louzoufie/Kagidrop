@@ -450,6 +450,7 @@ export function buildTelemetrySnapshot(
 
 export interface RuntimeErrorGuard {
   assertZeroErrors: () => void;
+  setAllowedHttpStatuses: (statuses: number[]) => void;
 }
 
 /**
@@ -461,7 +462,7 @@ export async function attachRuntimeErrorGuard(
   options?: { allowHttpErrorStatuses?: number[] }
 ): Promise<RuntimeErrorGuard> {
   const errors: string[] = [];
-  const allowedStatuses = options?.allowHttpErrorStatuses ?? [];
+  let allowedStatuses = [...(options?.allowHttpErrorStatuses ?? [])];
 
   await page.addInitScript(() => {
     document.addEventListener("securitypolicyviolation", (ev) => {
@@ -506,6 +507,9 @@ export async function attachRuntimeErrorGuard(
   return {
     assertZeroErrors: () => {
       expect(errors, `Unexpected runtime/CSP/hydration errors:\n${errors.join("\n")}`).toEqual([]);
+    },
+    setAllowedHttpStatuses: (statuses: number[]) => {
+      allowedStatuses = [...statuses];
     },
   };
 }

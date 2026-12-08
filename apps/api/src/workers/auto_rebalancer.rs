@@ -1,6 +1,6 @@
 //! Circular Auto-Rebalancer worker maintaining Buyer UDT liquidity (`FR-16`, `NFR-2`, `AD-9`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::sync::{Notify, RwLock, watch};
@@ -10,7 +10,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::adapters::logging::redact_sensitive_text;
 use crate::application::telemetry_service::{
     BuyerBalanceProbe, DEFAULT_TELEMETRY_NODE_HEALTH_TIMEOUT, RebalanceOutcome, RebalanceTrigger,
-    fetch_buyer_balance_summary, run_guarded_reverse_rebalance,
+    fetch_buyer_balance_summary, run_guarded_reverse_rebalance_with_options,
 };
 use crate::domain::models::RebalancerMode;
 use crate::domain::ports::{DropRepository, FiberGateway};
@@ -29,6 +29,7 @@ pub struct AutoRebalancer {
     check_interval: Duration,
     node_health_timeout: Duration,
     shutdown_rx: watch::Receiver<bool>,
+    active_reset_tasks: Option<Arc<StdMutex<Vec<JoinHandle<()>>>>>,
 }
 
 fn is_shutdown_signaled(shutdown_rx: &watch::Receiver<bool>) -> bool {
@@ -54,7 +55,18 @@ impl AutoRebalancer {
             check_interval: DEFAULT_REBALANCE_CHECK_INTERVAL,
             node_health_timeout: DEFAULT_TELEMETRY_NODE_HEALTH_TIMEOUT,
             shutdown_rx,
+            active_reset_tasks: None,
         }
+    }
+
+    /// Attaches the shared shutdown-drained cleanup task registry.
+    #[must_use]
+    pub fn with_active_reset_tasks(
+        mut self,
+        active_reset_tasks: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    ) -> Self {
+        self.active_reset_tasks = Some(active_reset_tasks);
+        self
     }
 
     #[must_use]
@@ -179,12 +191,14 @@ impl AutoRebalancer {
             return;
         }
 
-        match run_guarded_reverse_rebalance(
+        match run_guarded_reverse_rebalance_with_options(
             &write_guard,
             &self.fiber_gateway,
             &self.drop_repo,
             self.node_health_timeout,
             RebalanceTrigger::Auto,
+            Some(&self.shutdown_rx),
+            self.active_reset_tasks.as_ref(),
         )
         .await
         {

@@ -1180,5 +1180,5 @@ test("Static infra contracts enforce v0.11.0-rc2 pins, RAM/swap caps, Fibt-only,
     "utf8",
   );
   assert.match(deferred, /day1-rpc-gate\.sh/);
-  assert.match(deferred, /Check #7.*Check #8|Checks #7\/#8/s);
+  assert.match(deferred, /epic-1-retro-item-5.*bootstrap-fiber-trio\.sh.*day1-rpc-gate\.sh.*stress-15-drops\.sh/s);
 });

@@ -3,15 +3,17 @@ mod common;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Notify, RwLock, watch};
 use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
@@ -21,9 +23,10 @@ use common::{
     SharedBufferMakeWriter, TempDirGuard, TrioRole, ensure_global_tracing_noop, expected_fee_base,
     make_sample_png_bytes, read_http_json, test_signing_key,
 };
+use kagidrop_api::adapters::fnn_rpc::FnnRpcClient;
 use kagidrop_api::adapters::http::{
-    DEFAULT_MAX_CONCURRENT_TELEMETRY_REQUESTS, RouterDeps, build_router, build_router_with_deps,
-    build_router_with_drop_service, build_router_with_services,
+    DEFAULT_MAX_CONCURRENT_TELEMETRY_REQUESTS, RouterDeps, TELEMETRY_RATE_LIMIT_BURST, build_router,
+    build_router_with_deps, build_router_with_drop_service, build_router_with_services,
 };
 use kagidrop_api::adapters::local_store::LocalBlobStore;
 use kagidrop_api::adapters::ram_vault::RamPreimageVault;
@@ -31,11 +34,16 @@ use kagidrop_api::adapters::sqlite::SqliteDropRepository;
 use kagidrop_api::application::config::{AppConfig, EXAMPLE_WORKER_PRIVKEY_HEX};
 use kagidrop_api::application::demo_registry::DemoDropRegistry;
 use kagidrop_api::application::drop_service::{CreateDropInput, DropService};
-use kagidrop_api::application::state_coordinator::DropStateCoordinator;
+use kagidrop_api::application::state_coordinator::{DropStateCoordinator, current_unix_secs};
 use kagidrop_api::application::telemetry_service::TelemetryService;
-use kagidrop_api::domain::models::{RebalancerMode, UdtTypeScript};
+use kagidrop_api::domain::error::DomainError;
+use kagidrop_api::domain::models::{
+    DropStatus, HoldInvoiceCreated, HoldInvoiceParams, InvoiceState, NodeHealth, PaymentResult,
+    RebalancerMode, UdtTypeScript,
+};
 use kagidrop_api::domain::ports::{BlobStore, DropRepository, FiberGateway, PreimageVault};
 use kagidrop_api::workers::auto_rebalancer::AutoRebalancer;
+use kagidrop_api::workers::join_workers_with_timeout;
 use kagidrop_api::workers::settlement_watcher::SettlementWatcher;
 
 fn default_udt() -> UdtTypeScript {
@@ -1677,4 +1685,443 @@ async fn recent_drops_sanitization_and_zero_leak_tracing_capture_audit() {
             "secret '{forbidden}' leaked into tracing logs:\n{logs}"
         );
     }
+}
+
+#[tokio::test]
+async fn telemetry_rate_limiter_enforces_429_and_live_offline_status_precedence() {
+    let udt = default_udt();
+    let trio = MockFiberTrio::spawn(udt.clone()).await;
+    let temp = TempDirGuard::new("story52_tel_ratelimit");
+    let cfg = Arc::new(AppConfig::from_map(&base_env(temp.path(), &trio, "auto")).unwrap());
+    let repo: Arc<dyn DropRepository> =
+        Arc::new(SqliteDropRepository::connect(&cfg.database_url).await.unwrap());
+    let local_store = Arc::new(LocalBlobStore::new(&cfg.local_storage_dir));
+    local_store.ensure_root_dir().await.unwrap();
+    let store: Arc<dyn BlobStore> = local_store;
+    let vault: Arc<dyn PreimageVault> = Arc::new(RamPreimageVault::new());
+    let gw: Arc<dyn FiberGateway> = Arc::new(FnnRpcClient::from_app_config(&cfg).unwrap());
+    let coordinator = Arc::new(DropStateCoordinator::new(
+        Arc::clone(&repo),
+        Arc::clone(&vault),
+        false,
+    ));
+    let drop_service = Arc::new(DropService::new_with_coordinator(
+        Arc::clone(&cfg),
+        Arc::clone(&store),
+        Arc::clone(&repo),
+        Arc::clone(&gw),
+        Arc::clone(&vault),
+        coordinator,
+    ));
+    let app = build_router_with_services(
+        Arc::clone(&cfg),
+        Arc::clone(&store),
+        Arc::clone(&repo),
+        Arc::clone(&gw),
+        Arc::clone(&vault),
+    );
+
+    // 1. Burst requests up to TELEMETRY_RATE_LIMIT_BURST from one dedicated IP succeed, then 429
+    //    (loop a few extra requests in case slow localhost node_health polls refilled ~1 token).
+    for idx in 0..TELEMETRY_RATE_LIMIT_BURST {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/dashboard/telemetry")
+                    .header("x-forwarded-for", "198.51.100.77")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "burst request #{idx} should succeed");
+    }
+
+    let mut hit_429 = None;
+    for _ in 0..8 {
+        let (st, hdr, json) = read_http_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/dashboard/telemetry")
+                        .header("x-forwarded-for", "198.51.100.77")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            hit_429 = Some((hdr, json));
+            break;
+        }
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (hdr_429, json_429) = hit_429.expect("expected 429 RATE_LIMITED after saturating burst");
+    assert_eq!(hdr_429.get(header::RETRY_AFTER).unwrap(), "5");
+    assert_eq!(hdr_429.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(json_429["error"]["code"], "RATE_LIMITED");
+
+    // Distinct client IP remains unaffected by 198.51.100.77 saturation
+    let other_ip_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/dashboard/telemetry")
+                .header("x-forwarded-for", "198.51.100.78")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_ip_resp.status(), StatusCode::OK);
+
+    // 2. Stale persisted "Rebalanced +..." status must not mask live Buyer offline state
+    repo.update_rebalance_status("Rebalanced +1000000 base UDT", Some(1_700_000_000), 1_700_000_000)
+        .await
+        .unwrap();
+    trio.state
+        .lock()
+        .unwrap()
+        .behavior_mut(TrioRole::Buyer)
+        .list_channels_error = Some("buyer rpc down".to_string());
+
+    let (st_off, _, json_off) = read_http_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/dashboard/telemetry")
+                .header("x-forwarded-for", "198.51.100.79")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_off, StatusCode::OK);
+    assert_eq!(json_off["rebalancer_status"], "Idle (Buyer Offline)");
+
+    // Manual mode with non-Idle persisted status also surfaces live Buyer offline instead of stale Rebalanced
+    let manual_tel = TelemetryService::new(
+        Arc::clone(&gw),
+        Arc::clone(&repo),
+        Arc::clone(drop_service.rebalance_lock()),
+        RebalancerMode::Manual,
+    );
+    assert_eq!(
+        manual_tel.snapshot().await.unwrap().rebalancer_status,
+        "Manual (Buyer Offline)"
+    );
+}
+
+#[tokio::test]
+async fn seeded_stale_running_status_cleared_on_live_binary_startup_and_shutdown_drain() {
+    let udt = default_udt();
+    let trio = MockFiberTrio::spawn(udt).await;
+    let tmp = TempDirGuard::new("story52_stale_running");
+    let env = base_env(tmp.path(), &trio, "manual");
+    let cfg = AppConfig::from_map(&env).unwrap();
+
+    // Seed stale "Running" status into SQLite BEFORE spawning binary (simulates hard crash recovery)
+    let seed_repo = SqliteDropRepository::connect(&cfg.database_url).await.unwrap();
+    seed_repo
+        .update_rebalance_status("Running", None, 1_700_000_000)
+        .await
+        .unwrap();
+    drop(seed_repo);
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind_addr = format!("127.0.0.1:{}", probe.local_addr().unwrap().port());
+    drop(probe);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kagidrop-api"));
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    cmd.env("BIND_ADDR", &bind_addr)
+        .stdout(Stdio::from(
+            std::fs::File::create(tmp.path().join("stdout.log")).unwrap(),
+        ))
+        .stderr(Stdio::from(
+            std::fs::File::create(tmp.path().join("stderr.log")).unwrap(),
+        ));
+
+    let mut child_guard = ChildKillGuard(Some(cmd.spawn().expect("spawn binary")));
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{bind_addr}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Ok(resp) = http.get(format!("{base}/api/dashboard/telemetry")).send().await
+            && resp.status() == reqwest::StatusCode::OK
+        {
+            let json: Value = resp.json().await.unwrap();
+            assert_eq!(
+                json["rebalancer_status"], "Manual (Idle)",
+                "startup must clear seeded 'Running' status before serving HTTP"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "binary failed to become ready");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut child = child_guard.0.take().unwrap();
+        let pid_str = child.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .expect("send SIGTERM via kill");
+        assert!(kill_status.success(), "kill -TERM failed");
+        let exit = tokio::time::timeout(Duration::from_secs(6), async move {
+            loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("binary did not exit cleanly after SIGTERM");
+        assert!(exit.success(), "binary exited non-zero after SIGTERM: {exit:?}");
+    }
+    #[cfg(not(unix))]
+    {
+        child_guard.stop_and_wait();
+    }
+}
+
+#[tokio::test]
+async fn join_workers_with_timeout_drains_cleanly_and_aborts_stuck_workers() {
+    let udt = default_udt();
+    let trio = MockFiberTrio::spawn(udt.clone()).await;
+    {
+        let mut st = trio.state.lock().unwrap();
+        st.ch_buyer_lsp.side_a_local = 400_000_000_000;
+        st.ch_buyer_lsp.side_b_local = 1_600_000_000_000;
+    }
+    let tmp = TempDirGuard::new("story52_join_workers");
+    let cfg = Arc::new(AppConfig::from_map(&base_env(tmp.path(), &trio, "manual")).unwrap());
+    let repo: Arc<dyn DropRepository> =
+        Arc::new(SqliteDropRepository::connect(&cfg.database_url).await.unwrap());
+    let gw: Arc<dyn FiberGateway> = Arc::new(FnnRpcClient::from_app_config(&cfg).unwrap());
+    let lock = Arc::new(RwLock::new(()));
+    let tel = TelemetryService::new(gw, Arc::clone(&repo), lock, RebalancerMode::Manual);
+
+    // 1. Clean drain awaits quick workers + tracked manual reset task
+    let (_tx, mut rx) = watch::channel(false);
+    let clean_worker = tokio::spawn(async move {
+        let _ = rx.changed().await;
+    });
+    let reset_res = tel.execute_manual_reset_channels().await.unwrap();
+    assert_eq!(reset_res.rebalanced_base, "800000000000");
+
+    let _ = _tx.send(true);
+    let drained_clean =
+        join_workers_with_timeout(vec![clean_worker], &tel, Duration::from_secs(2)).await;
+    assert!(drained_clean, "clean shutdown must complete within timeout");
+
+    // 2. Stuck worker exceeding shutdown budget is aborted without hanging caller
+    let stuck_worker = tokio::spawn(std::future::pending::<()>());
+    let stuck_abort = stuck_worker.abort_handle();
+    let started = Instant::now();
+    let drained_stuck =
+        join_workers_with_timeout(vec![stuck_worker], &tel, Duration::from_millis(80)).await;
+    assert!(!drained_stuck, "stuck worker must report timeout");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    tokio::task::yield_now().await;
+    assert!(stuck_abort.is_finished(), "timed-out worker handle must be aborted");
+}
+
+#[tokio::test]
+async fn contended_demo_timeout_and_auto_rebalancer_preserve_lock_exclusivity() {
+    struct GatedRebalanceGateway {
+        inner: Arc<dyn FiberGateway>,
+        rebalance_active: Arc<AtomicBool>,
+        rebalance_started: Arc<Notify>,
+        rebalance_release: Arc<Notify>,
+        cancel_while_rebalancing: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl FiberGateway for GatedRebalanceGateway {
+        async fn seller_new_hold_invoice(
+            &self,
+            params: HoldInvoiceParams,
+        ) -> Result<HoldInvoiceCreated, DomainError> {
+            self.inner.seller_new_hold_invoice(params).await
+        }
+        async fn seller_get_invoice(&self, payment_hash: &str) -> Result<InvoiceState, DomainError> {
+            self.inner.seller_get_invoice(payment_hash).await
+        }
+        async fn seller_settle_invoice(
+            &self,
+            payment_hash: &str,
+            preimage: &Zeroizing<[u8; 32]>,
+        ) -> Result<(), DomainError> {
+            self.inner.seller_settle_invoice(payment_hash, preimage).await
+        }
+        async fn seller_cancel_invoice(&self, payment_hash: &str) -> Result<(), DomainError> {
+            if self.rebalance_active.load(Ordering::SeqCst) {
+                self.cancel_while_rebalancing.store(true, Ordering::SeqCst);
+            }
+            self.inner.seller_cancel_invoice(payment_hash).await
+        }
+        async fn buyer_send_payment(
+            &self,
+            invoice: &str,
+            max_fee_amount: u64,
+            max_fee_rate: u64,
+        ) -> Result<PaymentResult, DomainError> {
+            self.inner
+                .buyer_send_payment(invoice, max_fee_amount, max_fee_rate)
+                .await
+        }
+        async fn buyer_get_payment(&self, payment_hash: &str) -> Result<PaymentResult, DomainError> {
+            self.inner.buyer_get_payment(payment_hash).await
+        }
+        async fn node_health(&self) -> Vec<NodeHealth> {
+            self.inner.node_health().await
+        }
+        async fn execute_reverse_rebalance(&self, amount_udt_base: u64) -> Result<(), DomainError> {
+            self.rebalance_active.store(true, Ordering::SeqCst);
+            self.rebalance_started.notify_one();
+            self.rebalance_release.notified().await;
+            let res = self.inner.execute_reverse_rebalance(amount_udt_base).await;
+            self.rebalance_active.store(false, Ordering::SeqCst);
+            res
+        }
+    }
+
+    let udt = default_udt();
+    let trio = MockFiberTrio::spawn(udt).await;
+    {
+        let mut st = trio.state.lock().unwrap();
+        st.ch_buyer_lsp.side_a_local = 400_000_000_000; // 20% (< 25%) triggers AutoRebalancer
+        st.ch_buyer_lsp.side_b_local = 1_600_000_000_000;
+    }
+
+    let temp = TempDirGuard::new("story52_contended_timeout");
+    let cfg = Arc::new(AppConfig::from_map(&base_env(temp.path(), &trio, "auto")).unwrap());
+    let repo: Arc<dyn DropRepository> =
+        Arc::new(SqliteDropRepository::connect(&cfg.database_url).await.unwrap());
+    let local_store = Arc::new(LocalBlobStore::new(&cfg.local_storage_dir));
+    local_store.ensure_root_dir().await.unwrap();
+    let store: Arc<dyn BlobStore> = local_store;
+    let vault: Arc<dyn PreimageVault> = Arc::new(RamPreimageVault::new());
+    let inner_gw: Arc<dyn FiberGateway> = Arc::new(FnnRpcClient::from_app_config(&cfg).unwrap());
+    let rebalance_active = Arc::new(AtomicBool::new(false));
+    let rebalance_started = Arc::new(Notify::new());
+    let rebalance_release = Arc::new(Notify::new());
+    let cancel_while_rebalancing = Arc::new(AtomicBool::new(false));
+    let gw: Arc<dyn FiberGateway> = Arc::new(GatedRebalanceGateway {
+        inner: inner_gw,
+        rebalance_active: Arc::clone(&rebalance_active),
+        rebalance_started: Arc::clone(&rebalance_started),
+        rebalance_release: Arc::clone(&rebalance_release),
+        cancel_while_rebalancing: Arc::clone(&cancel_while_rebalancing),
+    });
+
+    let rebalance_lock = Arc::new(RwLock::new(()));
+    let coordinator = Arc::new(
+        DropStateCoordinator::new(Arc::clone(&repo), Arc::clone(&vault), false)
+            .with_demo_registry(Arc::new(DemoDropRegistry::default())),
+    );
+    let drop_service = Arc::new(
+        DropService::new_with_coordinator(
+            Arc::clone(&cfg),
+            Arc::clone(&store),
+            Arc::clone(&repo),
+            Arc::clone(&gw),
+            Arc::clone(&vault),
+            Arc::clone(&coordinator),
+        )
+        .with_rebalance_lock(Arc::clone(&rebalance_lock))
+        .with_demo_timeout_hold_duration(Duration::from_millis(120))
+        .with_demo_timeout_overall_deadline(Duration::from_secs(10)),
+    );
+    let watcher = SettlementWatcher::new(
+        Arc::clone(&cfg),
+        Arc::clone(&repo),
+        Arc::clone(&gw),
+        Arc::clone(&vault),
+        Arc::clone(&coordinator),
+    );
+
+    let permit = drop_service.try_acquire_attestation_permit().unwrap();
+    let created = drop_service
+        .create_drop_with_permit(
+            permit,
+            CreateDropInput {
+                filename: "contended-demo.png".to_string(),
+                plaintext_buf: Zeroizing::new(make_sample_png_bytes()),
+                net_udt_base: 50_000_000,
+                is_demo: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut rebalancer = AutoRebalancer::new(
+        Arc::clone(&gw),
+        Arc::clone(&repo),
+        Arc::clone(&rebalance_lock),
+        Arc::clone(coordinator.transition_notifier()),
+        RebalancerMode::Auto,
+        shutdown_rx,
+    );
+
+    // 1. Trigger demo_timeout and promote drop Pending -> Held so simulation is holding rebalance_read
+    let out = drop_service.demo_timeout(created.drop_id.as_str()).await.unwrap();
+    assert_eq!(out.status, "SimulatingTimeout");
+    watcher.tick_once(current_unix_secs()).await.unwrap();
+    assert_eq!(
+        repo.get_drop(&created.drop_id).await.unwrap().unwrap().status,
+        DropStatus::Held
+    );
+
+    // 2. Contend lifecycle_lock briefly while spawning AutoRebalancer:
+    //    when simulation drops rebalance_read to wait for lifecycle_lock, AutoRebalancer acquires
+    //    rebalance_lock.write(). Holding rebalance_release past REBALANCE_READ_LOCK_TIMEOUT (2s)
+    //    must cause demo_timeout + compensation to fail closed WITHOUT calling seller_cancel_invoice unlocked.
+    let held_lifecycle = coordinator.acquire_lifecycle_lock(&created.drop_id).await;
+    let reb_handle = tokio::spawn(async move {
+        rebalancer.check_and_rebalance_once().await;
+    });
+    rebalance_started.notified().await;
+    drop(held_lifecycle);
+
+    // Wait until demo_timeout + compensation (2s + 2s REBALANCE_READ_LOCK_TIMEOUT) finish failing closed
+    // by observing K purged from PreimageVault while execute_reverse_rebalance is STILL active!
+    let vault_dl = tokio::time::Instant::now() + Duration::from_secs(6);
+    while vault.get(&created.drop_id).await.is_some()
+        || vault.is_withhold_settle(&created.drop_id).await
+    {
+        assert!(
+            tokio::time::Instant::now() < vault_dl,
+            "expected contended demo-timeout compensation to purge K and clear withhold without cancelling unlocked"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !cancel_while_rebalancing.load(Ordering::SeqCst),
+        "demo-timeout MUST NOT call seller_cancel_invoice unlocked while AutoRebalancer holds rebalance_lock.write()"
+    );
+    assert!(rebalance_active.load(Ordering::SeqCst));
+
+    // 3. Release AutoRebalancer and let SettlementWatcher cancel the orphaned Held drop cleanly
+    rebalance_release.notify_one();
+    reb_handle.await.unwrap();
+    watcher.tick_once(current_unix_secs()).await.unwrap();
+    let final_rec = repo.get_drop(&created.drop_id).await.unwrap().unwrap();
+    assert_eq!(final_rec.status, DropStatus::Cancelled);
+    assert_eq!(
+        repo.get_telemetry_counters().await.unwrap().auto_refunds_count,
+        1
+    );
 }

@@ -28,8 +28,14 @@ fn require_telemetry_service(state: &AppState) -> Result<&Arc<TelemetryService>,
     })
 }
 
-pub(super) async fn get_telemetry(State(state): State<AppState>) -> Result<Response, ApiError> {
+pub(super) async fn get_telemetry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<Response, ApiError> {
     let telemetry_service = require_telemetry_service(&state)?;
+    let client_ip = extract_client_ip(&headers, connect_info.map(|ext| ext.0.0));
+    state.telemetry_rate_limiter.check(client_ip).await?;
     let _permit = state
         .telemetry_semaphore
         .clone()

@@ -414,7 +414,15 @@ export async function runStress15Drops(options = {}) {
     );
   }
 
-  const envR2Origin = (options.r2PublicOrigin ?? process.env.R2_PUBLIC_ORIGIN ?? "").trim() || null;
+  const rawR2Origin = (options.r2PublicOrigin ?? process.env.R2_PUBLIC_ORIGIN ?? "").trim();
+  let envR2Origin = null;
+  if (rawR2Origin) {
+    try {
+      envR2Origin = new URL(rawR2Origin).origin;
+    } catch {
+      throw new Error(`Invalid R2_PUBLIC_ORIGIN '${rawR2Origin}': must be a valid URL`);
+    }
+  }
   const htmlCsps = await checkHtmlSecurityAndNonces(baseUrl, fetchImpl, envR2Origin);
   const baseOrigin = new URL(baseUrl).origin;
 
@@ -569,6 +577,19 @@ export async function runStress15Drops(options = {}) {
     },
     { timeoutMs: 5_000, intervalMs: 100, label: "post-stress AutoRebalancer healthy telemetry" },
   );
+  if (
+    !Array.isArray(postStressTel.nodes) ||
+    !Array.isArray(postStressTel.channels) ||
+    !Array.isArray(postStressTel.recent_drops)
+  ) {
+    throw new Error("Telemetry response missing nodes, channels, or recent_drops arrays");
+  }
+  const telLower = JSON.stringify(postStressTel).toLowerCase();
+  for (const forbiddenField of ["payment_preimage", "preimage_hex", "seller_token", "salt_b64url", "#s="]) {
+    if (telLower.includes(forbiddenField)) {
+      throw new Error(`SM-4 leak: telemetry payload unexpectedly contained '${forbiddenField}'`);
+    }
+  }
   if (/fail|error/i.test(String(postStressTel.rebalancer_status ?? ""))) {
     throw new Error(`AutoRebalancer reported failure status: '${postStressTel.rebalancer_status}'`);
   }
@@ -624,7 +645,20 @@ export async function runStress15Drops(options = {}) {
       const body = await timeoutRes.text();
       throw new Error(`POST /api/drops/${demoDrop.drop_id}/demo-timeout failed with HTTP ${timeoutRes.status}: ${body}`);
     }
-    await timeoutRes.text();
+    const timeoutText = await timeoutRes.text();
+    let timeoutJson;
+    try {
+      timeoutJson = JSON.parse(timeoutText);
+    } catch {
+      throw new Error(
+        `POST /api/drops/${demoDrop.drop_id}/demo-timeout returned invalid JSON: ${timeoutText}`,
+      );
+    }
+    if (timeoutJson?.status !== "SimulatingTimeout") {
+      throw new Error(
+        `POST /api/drops/${demoDrop.drop_id}/demo-timeout expected status 'SimulatingTimeout', got '${timeoutJson?.status}'`,
+      );
+    }
 
     let heldAtMs = initTimeoutEv.status === "Held" ? Date.now() : null;
     while (true) {
