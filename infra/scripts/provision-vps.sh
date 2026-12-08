@@ -7,6 +7,7 @@ set -euo pipefail
 # - Installs 500M journald cap drop-in (/etc/systemd/journald.conf.d/99-kagidrop.conf)
 # - Ensures external Docker bridge network `kagidrop_net` exists
 # - Verifies DNS-only A-record resolution for KAGIDROP_DOMAIN (no Cloudflare orange proxy)
+# - Supports SHARED_HOST=1 on multi-app hosts (skips /swapfile, ufw reset, and journald edits)
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 INFRA_DIR="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -25,11 +26,39 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+SHARED_HOST="${SHARED_HOST:-0}"
+FORCE_STANDALONE_PROVISION="${FORCE_STANDALONE_PROVISION:-0}"
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "Docker Engine is required before running provision-vps.sh" >&2
   exit 1
 fi
 
+if [ "${SHARED_HOST}" != "1" ] && [ "${FORCE_STANDALONE_PROVISION}" != "1" ]; then
+  CONFLICT_REASON=""
+  for proxy_svc in nginx apache2 traefik haproxy; do
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "${proxy_svc}"; then
+      CONFLICT_REASON="active host reverse proxy '${proxy_svc}'"
+      break
+    fi
+  done
+  if [ -z "${CONFLICT_REASON}" ]; then
+    NON_KAGIDROP_CONTAINERS="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -Ev '^(caddy|kagidrop-web|kagidrop-api|ckb-devnet|fnn-buyer|fnn-lsp|fnn-seller)$' | head -n 5 || true)"
+    if [ -n "${NON_KAGIDROP_CONTAINERS}" ]; then
+      CONFLICT_REASON="existing non-KagiDrop containers ($(printf '%s' "${NON_KAGIDROP_CONTAINERS}" | tr '\n' ' ' | sed 's/ *$//'))"
+    fi
+  fi
+  if [ -n "${CONFLICT_REASON}" ]; then
+    echo "ABORTING: detected ${CONFLICT_REASON} on this host." >&2
+    echo "Standalone provisioning runs 'ufw --force reset' and modifies /swapfile & journald." >&2
+    echo "Re-run safely for a shared VPS with: sudo SHARED_HOST=1 bash infra/scripts/provision-vps.sh" >&2
+    exit 1
+  fi
+fi
+
+if [ "${SHARED_HOST}" = "1" ]; then
+  echo "SHARED_HOST=1: preserving existing host swap, UFW firewall, and systemd-journald configuration."
+else
 # 1. Idempotent 2 GB swapfile (with dd fallback if fallocate fails swapon on XFS/Btrfs)
 if ! swapon --show=NAME --noheadings | grep -qx "/swapfile"; then
   if [ ! -f /swapfile ]; then
@@ -74,6 +103,7 @@ mkdir -p /etc/systemd/journald.conf.d
 cp "${JOURNALD_SRC}" "${JOURNALD_DST}"
 chmod 644 "${JOURNALD_DST}"
 systemctl restart systemd-journald
+fi
 
 # 4. External Docker bridge network for Fiber trio + Caddy/Web/API
 if ! docker network inspect kagidrop_net >/dev/null 2>&1; then
@@ -111,4 +141,8 @@ if [ "${SKIP_DNS_CHECK:-0}" != "1" ]; then
   echo "DNS-only A-record verified for ${DOMAIN}: ${RESOLVED_IPS}"
 fi
 
-echo "KagiDrop VPS provisioning complete (2 GB swapfile, UFW 22/80/443, journald 500M, kagidrop_net)."
+if [ "${SHARED_HOST}" = "1" ]; then
+  echo "KagiDrop shared-host provisioning complete (kagidrop_net ready; host swap/UFW/journald untouched)."
+else
+  echo "KagiDrop VPS provisioning complete (2 GB swapfile, UFW 22/80/443, journald 500M, kagidrop_net)."
+fi

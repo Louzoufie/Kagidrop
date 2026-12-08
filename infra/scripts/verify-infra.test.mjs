@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { EXPECTED_ENVELOPE_SUM_MIB, verifyInfraRepo } from "./verify-infra.mjs";
+import { renderNginxSite } from "./render-nginx-site.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
@@ -176,4 +177,66 @@ test("init-fiber-devnet.sh embedded Node YAML builder validates hex hashes and e
   });
   assert.notEqual(zeroRes.status, 0);
   assert.match(zeroRes.stderr, /must be a non-zero 0x \+ 64-hex hash/);
+});
+
+test("verifyInfraRepo rejects non-loopback shared-nginx ports and invalid nginx template directives", (t) => {
+  const tempRoot = cloneRepoSubsetToTemp(t);
+  const sharedComposePath = resolve(tempRoot, "infra/docker-compose.shared-nginx.yml");
+  const origShared = readFileSync(sharedComposePath, "utf8");
+
+  writeFileSync(
+    sharedComposePath,
+    origShared.replace('127.0.0.1:${KAGIDROP_WEB_HOST_PORT:-3020}:3000', "3020:3000"),
+    "utf8",
+  );
+  assert.throws(() => verifyInfraRepo(tempRoot), /must bind all published host ports strictly to 127\.0\.0\.1/);
+  writeFileSync(sharedComposePath, origShared, "utf8");
+
+  const nginxTplPath = resolve(tempRoot, "infra/nginx/kagidrop.conf.template");
+  const origNginx = readFileSync(nginxTplPath, "utf8");
+
+  writeFileSync(
+    nginxTplPath,
+    origNginx.replace("server_tokens off;", 'server_tokens off;\n  add_header Content-Security-Policy "default-src \'self\'" always;'),
+    "utf8",
+  );
+  assert.throws(() => verifyInfraRepo(tempRoot), /MUST NEVER set, override, strip, or hide Content-Security-Policy/);
+
+  writeFileSync(nginxTplPath, origNginx.replace("proxy_buffering off;", "proxy_buffering on;"), "utf8");
+  assert.throws(() => verifyInfraRepo(tempRoot), /SSE location missing proxy_buffering off;/);
+
+  writeFileSync(
+    nginxTplPath,
+    origNginx.replace("gzip on;", 'gzip on;\n    add_header X-Test "1";'),
+    "utf8",
+  );
+  assert.throws(() => verifyInfraRepo(tempRoot), /must NOT define add_header inside location blocks/);
+});
+
+test("renderNginxSite substitutes host domain/ports cleanly and rejects unsafe inputs", () => {
+  const template = readFileSync(resolve(REPO_ROOT, "infra/nginx/kagidrop.conf.template"), "utf8");
+  const rendered = renderNginxSite({
+    template,
+    domain: "kagidrop.example.com",
+    webPort: 3020,
+    apiPort: 8080,
+  });
+
+  assert.match(rendered, /server_name kagidrop\.example\.com;/);
+  assert.match(rendered, /proxy_pass http:\/\/127\.0\.0\.1:3020;/);
+  assert.match(rendered, /proxy_pass http:\/\/127\.0\.0\.1:8080;/);
+  assert.equal(/__KAGIDROP_/.test(rendered), false);
+
+  assert.throws(
+    () => renderNginxSite({ template, domain: "bad domain; evil", webPort: 3020, apiPort: 8080 }),
+    /Invalid domain/,
+  );
+  assert.throws(
+    () => renderNginxSite({ template, domain: "kagidrop.example.com", webPort: 80, apiPort: 8080 }),
+    /expected port 1024\.\.65535/,
+  );
+  assert.throws(
+    () => renderNginxSite({ template, domain: "kagidrop.example.com", webPort: 8080, apiPort: 8080 }),
+    /must be distinct/,
+  );
 });

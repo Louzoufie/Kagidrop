@@ -598,6 +598,9 @@ function checkSystemdAndScripts(repoRoot, errors) {
         errors.push(`infra/scripts/provision-vps.sh missing ${desc} (${needle})`);
       }
     }
+    if (!provisionSh.includes("SHARED_HOST")) {
+      errors.push("infra/scripts/provision-vps.sh missing shared-host non-destructive guard (SHARED_HOST)");
+    }
   }
 
   const initFiberSh = readRequiredUtf8(repoRoot, "infra/scripts/init-fiber-devnet.sh", errors, { requireLf: true });
@@ -620,6 +623,133 @@ function checkSystemdAndScripts(repoRoot, errors) {
   if (stressSh !== null && !stressSh.includes("stress-15-drops.mjs")) {
     errors.push("infra/scripts/stress-15-drops.sh must exec stress-15-drops.mjs");
   }
+
+  const renderSh = readRequiredUtf8(repoRoot, "infra/scripts/render-nginx-site.sh", errors, { requireLf: true });
+  if (renderSh !== null && !renderSh.includes("render-nginx-site.mjs")) {
+    errors.push("infra/scripts/render-nginx-site.sh must exec render-nginx-site.mjs");
+  }
+  readRequiredUtf8(repoRoot, "infra/scripts/render-nginx-site.mjs", errors, { requireLf: true });
+}
+
+function checkSharedNginxArtifacts(repoRoot, errors) {
+  const sharedComposeRaw = readRequiredUtf8(repoRoot, "infra/docker-compose.shared-nginx.yml", errors, { requireLf: true });
+  if (sharedComposeRaw !== null) {
+    const cleanShared = stripHashComments(sharedComposeRaw);
+    const services = extractComposeServices(cleanShared);
+    for (const forbiddenSvc of ["ckb-devnet", "fnn-buyer", "fnn-lsp", "fnn-seller"]) {
+      if (services.has(forbiddenSvc)) {
+        errors.push(`infra/docker-compose.shared-nginx.yml must not redefine or expose ${forbiddenSvc}`);
+      }
+    }
+    const caddyBlock = services.get("caddy") ?? "";
+    if (!caddyBlock.includes("profiles:") || !caddyBlock.includes("standalone-caddy")) {
+      errors.push("infra/docker-compose.shared-nginx.yml must isolate caddy under profiles: [standalone-caddy]");
+    }
+    for (const [svc, containerPort] of [
+      ["kagidrop-web", "3000"],
+      ["kagidrop-api", "8080"],
+    ]) {
+      const block = services.get(svc) ?? "";
+      if (!block) {
+        errors.push(`infra/docker-compose.shared-nginx.yml missing service '${svc}'`);
+        continue;
+      }
+      const portEntries = [...block.matchAll(/^\s*-\s*["']?([^"'\n]+?)["']?\s*$/gm)].map((m) => m[1].trim());
+      if (portEntries.length === 0) {
+        errors.push(`infra/docker-compose.shared-nginx.yml service '${svc}' must define loopback ports`);
+      }
+      for (const mapping of portEntries) {
+        if (!mapping.startsWith("127.0.0.1:")) {
+          errors.push(`infra/docker-compose.shared-nginx.yml must bind all published host ports strictly to 127.0.0.1 (found '${mapping}')`);
+        }
+      }
+      if (!portEntries.some((m) => m.endsWith(`:${containerPort}`))) {
+        errors.push(`infra/docker-compose.shared-nginx.yml service '${svc}' must map container port ${containerPort}`);
+      }
+    }
+    const webBlock = services.get("kagidrop-web") ?? "";
+    if (
+      webBlock.includes("WORKER_ED25519_PRIVKEY") ||
+      webBlock.includes("R2_ACCESS_KEY_ID") ||
+      webBlock.includes("R2_SECRET_ACCESS_KEY")
+    ) {
+      errors.push("infra/docker-compose.shared-nginx.yml kagidrop-web must never reference secrets");
+    }
+  }
+
+  const nginxTplRaw = readRequiredUtf8(repoRoot, "infra/nginx/kagidrop.conf.template", errors, { requireLf: true });
+  if (nginxTplRaw !== null) {
+    const cleanNginx = stripHashComments(nginxTplRaw);
+    if (/Content-Security-Policy/i.test(cleanNginx)) {
+      errors.push("infra/nginx/kagidrop.conf.template MUST NEVER set, override, strip, or hide Content-Security-Policy");
+    }
+    if (!cleanNginx.includes("server_tokens off;")) {
+      errors.push("infra/nginx/kagidrop.conf.template must set server_tokens off;");
+    }
+    for (const hdr of ["X-Powered-By", "X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy"]) {
+      if (!new RegExp(`proxy_hide_header\\s+${hdr};`).test(cleanNginx)) {
+        errors.push(`infra/nginx/kagidrop.conf.template missing proxy_hide_header ${hdr};`);
+      }
+    }
+    for (const [needle, desc] of [
+      ['add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;', "Strict-Transport-Security"],
+      ['add_header Referrer-Policy "no-referrer" always;', "Referrer-Policy"],
+      ['add_header X-Content-Type-Options "nosniff" always;', "X-Content-Type-Options"],
+      ['add_header X-Frame-Options "DENY" always;', "X-Frame-Options"],
+      ['add_header Permissions-Policy "camera=(), geolocation=(), microphone=()" always;', "Permissions-Policy"],
+    ]) {
+      if (!cleanNginx.includes(needle)) {
+        errors.push(`infra/nginx/kagidrop.conf.template missing server-level ${desc} always header`);
+      }
+    }
+
+    const sseIdx = cleanNginx.indexOf("location ~ ^/api/drops/[^/]+/events$");
+    const uploadIdx = cleanNginx.indexOf("location = /api/drops");
+    const apiIdx = cleanNginx.indexOf("location /api/");
+    const webIdx = cleanNginx.indexOf("location / {");
+    if (sseIdx < 0 || uploadIdx < 0 || apiIdx < 0 || webIdx < 0) {
+      errors.push("infra/nginx/kagidrop.conf.template missing required location blocks (SSE, upload, /api/, /)");
+    } else {
+      const firstLocIdx = Math.min(sseIdx, uploadIdx, apiIdx, webIdx);
+      if (/\badd_header\b/.test(cleanNginx.slice(firstLocIdx))) {
+        errors.push("infra/nginx/kagidrop.conf.template must NOT define add_header inside location blocks");
+      }
+      if (!(sseIdx < uploadIdx && uploadIdx < apiIdx && apiIdx < webIdx)) {
+        errors.push("infra/nginx/kagidrop.conf.template locations must stay ordered SSE, /api/drops, /api/, /");
+      }
+      const sseSlice = cleanNginx.slice(sseIdx, uploadIdx);
+      for (const req of [
+        "proxy_pass http://127.0.0.1:__KAGIDROP_API_PORT__;",
+        "proxy_buffering off;",
+        "gzip off;",
+        "proxy_set_header X-Forwarded-For $remote_addr;",
+      ]) {
+        if (!sseSlice.includes(req)) {
+          errors.push(`infra/nginx/kagidrop.conf.template SSE location missing ${req}`);
+        }
+      }
+      const uploadSlice = cleanNginx.slice(uploadIdx, apiIdx);
+      for (const req of [
+        "client_max_body_size 265m;",
+        "proxy_request_buffering off;",
+        "proxy_buffering off;",
+        "gzip off;",
+        "proxy_pass http://127.0.0.1:__KAGIDROP_API_PORT__;",
+      ]) {
+        if (!uploadSlice.includes(req)) {
+          errors.push(`infra/nginx/kagidrop.conf.template upload location missing ${req}`);
+        }
+      }
+      const apiSlice = cleanNginx.slice(apiIdx, webIdx);
+      if (!apiSlice.includes("gzip off;") || !apiSlice.includes("proxy_pass http://127.0.0.1:__KAGIDROP_API_PORT__;")) {
+        errors.push("infra/nginx/kagidrop.conf.template /api/ location must disable gzip and proxy to __KAGIDROP_API_PORT__");
+      }
+      const webSlice = cleanNginx.slice(webIdx);
+      if (!webSlice.includes("gzip on;") || !webSlice.includes("proxy_pass http://127.0.0.1:__KAGIDROP_WEB_PORT__;")) {
+        errors.push("infra/nginx/kagidrop.conf.template / location must enable gzip and proxy to __KAGIDROP_WEB_PORT__");
+      }
+    }
+  }
 }
 
 export function verifyInfraRepo(repoRoot) {
@@ -629,6 +759,7 @@ export function verifyInfraRepo(repoRoot) {
   checkDockerfiles(repoRoot, errors);
   checkCaddyfile(repoRoot, errors);
   const memoryEnvelopeMiB = checkComposeFiles(repoRoot, errors);
+  checkSharedNginxArtifacts(repoRoot, errors);
   checkSystemdAndScripts(repoRoot, errors);
 
   if (errors.length > 0) {

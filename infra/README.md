@@ -5,6 +5,8 @@ Container orchestration, systemd units, reverse proxy, and Fiber Forge verificat
 - `fiber-forge.yaml` — `@truthixify/fiber-forge@0.4.1` 3-node topology (`buyer`, `lsp`, `seller`)
 - `docker-compose.fiber.yml` — `AD-2` fallback pinning `nervos/ckb:v0.201.0` and uniform `nervos/fiber:0.11.0-rc2` (`sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec`) across `fnn-buyer`, `fnn-lsp`, and `fnn-seller` on private external network `kagidrop_net` (`FIBER_CHAIN=testnet`, `RPC_LISTENING_ADDR=0.0.0.0:8227`, `CKB_NODE_RPC_URL=http://ckb-devnet:8114`, `fnn-cli` healthcheck)
 - `docker-compose.yml` — Production VPS application stack (`caddy:2.11.9-alpine` `256m`, `kagidrop-web` `512m`, `kagidrop-api` `2560m`) sharing `kagidrop_net` within the `5,680 MiB` (`5.55 GiB` <= `5.58 GiB`) 8 GB VPS envelope
+- `docker-compose.shared-nginx.yml` — Override for shared hosts running system `nginx` on `80`/`443`: moves `caddy` to profile `standalone-caddy` and binds `kagidrop-web` (`127.0.0.1:${KAGIDROP_WEB_HOST_PORT:-3020}:3000`) and `kagidrop-api` (`127.0.0.1:${KAGIDROP_API_HOST_PORT:-8080}:8080`) strictly on loopback
+- `nginx/kagidrop.conf.template`, `scripts/render-nginx-site.mjs`, & `scripts/render-nginx-site.sh` — Host Nginx vhost renderer matching `Caddyfile` (`265m` unbuffered `/api/drops`, unbuffered/uncompressed SSE `/api/drops/*/events`, zero `Content-Security-Policy` override so Next.js per-request nonces remain intact)
 - `Caddyfile` — DNS-only TLS 1.2/1.3 reverse proxy, security headers (without overriding Next.js per-request nonce CSP), `265MiB` `/api/drops` upload ceiling, and unbuffered/uncompressed `/api/drops/*/events` SSE streaming
 - `systemd/fiber-forge.service` & `systemd/kagidrop-journald.conf` — `Option 3A` systemd unit managing `kagidrop_net`, container startup, `ExecStartPost` RAM/swap caps (`ckb-devnet` `1200m`/`1536m`, each `fnn` `384m`/`512m`), and `500M` journald disk cap
 - `scripts/provision-vps.sh` — Idempotent Ubuntu `24.04 LTS` host setup (`2 GB` `/swapfile`, `ufw` `22`/`80`/`443`, `journald` `500M` drop-in, `kagidrop_net`, DNS-only A-record verification)
@@ -144,7 +146,28 @@ docker save kagidrop-api:release kagidrop-web:release | gzip | ssh root@<VPS_IP>
    docker compose --env-file /opt/kagidrop/.env -f infra/docker-compose.yml up -d --force-recreate kagidrop-api
    ```
 
-### 7. Emergency Scope-Cut Toggles (`AD-12`)
+### 7. Shared Host / Oracle ARM64 (`aarch64` + Existing Host Nginx) Runbook
+
+When deploying onto an existing multi-service VPS (such as Oracle Cloud Ampere `VM.Standard.A1.Flex` `aarch64` already running host `nginx`, Certbot, other containers, and swap):
+
+1. **Native `linux/arm64` images (verified manifests):** `rust:1.100.1-bookworm`, `debian:bookworm-slim`, `node:22-bookworm-slim`, `node:22-alpine`, `nervos/ckb:v0.201.0`, and `nervos/fiber:0.11.0-rc2` all publish native `linux/arm64` digests. On an `aarch64` host, build `kagidrop-api:release` and `kagidrop-web:release` natively on the VPS (or via `docker buildx build --platform linux/arm64 ...`).
+2. **Non-destructive network & DNS provisioning:** `provision-vps.sh` automatically aborts if it detects an active host reverse proxy (`nginx`/`apache2`/`traefik`/`haproxy`) or non-KagiDrop Docker containers. Always run it in shared-host mode so it skips `/swapfile`, `ufw --force reset`, and `systemd-journald` edits:
+   ```bash
+   sudo SHARED_HOST=1 bash infra/scripts/provision-vps.sh
+   ```
+3. **Avoid port conflicts on loopback & `80`/`443`:** Set `KAGIDROP_WEB_HOST_PORT` (default `3020`, avoiding `127.0.0.1:3000` if occupied) and `KAGIDROP_API_HOST_PORT` (default `8080`) in `/opt/kagidrop/.env`, then launch the app stack using the shared override so `caddy` never starts:
+   ```bash
+   docker compose --env-file /opt/kagidrop/.env -f infra/docker-compose.yml -f infra/docker-compose.shared-nginx.yml up -d --wait
+   ```
+4. **Render host Nginx site & issue Certbot TLS:**
+   ```bash
+   sudo docker run --rm --env-file /opt/kagidrop/.env -v "$PWD:/work" -w /work node:22-alpine sh infra/scripts/render-nginx-site.sh --env-file /opt/kagidrop/.env --out /etc/nginx/sites-available/kagidrop.conf
+   sudo ln -sf /etc/nginx/sites-available/kagidrop.conf /etc/nginx/sites-enabled/kagidrop.conf
+   sudo nginx -t && sudo systemctl reload nginx
+   sudo certbot --nginx -d "$(awk -F= '/^KAGIDROP_DOMAIN=/{print $2}' /opt/kagidrop/.env)" --redirect
+   ```
+
+### 8. Emergency Scope-Cut Toggles (`AD-12`)
 
 - **Cut #1 — R2 Outage (Local Disk Blob Fallback):** Set `STORAGE_BACKEND=local` in `/opt/kagidrop/.env` and run `docker compose --env-file /opt/kagidrop/.env -f infra/docker-compose.yml up -d --force-recreate kagidrop-api`. Caddy `/api/*` streams previews and ciphertexts directly from `/app/data/blobs` (`kagidrop_blobs` volume).
 - **Cut #2 — AutoRebalancer Lag (Manual Reset):** Set `REBALANCER_MODE=manual` in `/opt/kagidrop/.env`, recreate `kagidrop-api` (`--env-file /opt/kagidrop/.env`), and use `/dashboard` (`POST /api/dashboard/reset-channels`) to trigger manual 60% restoration.
