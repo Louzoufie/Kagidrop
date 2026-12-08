@@ -55,7 +55,7 @@ export function TopNav() {
                   className="group inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] md:min-h-0 md:min-w-0"
                 >
                   <span
-                    className={`inline-flex h-7 items-center justify-center rounded-[6px] border px-2 text-[12px] font-medium whitespace-nowrap transition-colors sm:px-3 sm:text-[13px] md:h-8 ${
+                    className={`inline-flex h-7 items-center justify-center rounded-[6px] border px-2 text-[12px] font-medium whitespace-nowrap transition-colors motion-reduce:transition-none sm:px-3 sm:text-[13px] md:h-8 ${
                       isActive
                         ? "border-border-hairline bg-bg-raised text-text-primary"
                         : "border-transparent text-text-secondary group-hover:bg-bg-surface group-hover:text-text-primary"

@@ -46,7 +46,7 @@ export function NetPriceInput({
       </div>
 
       <div
-        className={`flex h-12 items-center justify-between gap-3 rounded-[8px] border bg-bg-surface px-4 transition-colors focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus-ring ${
+        className={`flex h-12 items-center justify-between gap-3 rounded-[8px] border bg-bg-surface px-4 transition-colors motion-reduce:transition-none focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus-ring ${
           showError
             ? "border-status-destructive"
             : "border-border-strong"

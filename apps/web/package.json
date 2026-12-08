@@ -9,6 +9,7 @@
     "postbuild": "node scripts/prepare-standalone.mjs",
     "start": "node .next/standalone/server.js",
     "verify:csp": "node scripts/verify-ssr-csp.mjs",
+    "test:e2e": "playwright test",
     "typecheck": "tsc --noEmit",
     "test": "node --test src/lib/env.test.ts src/lib/csp.test.ts src/proxy.test.ts src/lib/pricing.test.ts src/lib/file-validation.test.ts src/lib/seller-session.test.ts src/lib/seller-confirmation.test.ts src/lib/salt.test.ts src/lib/manifest.test.ts src/lib/zip-filter.test.ts src/lib/clipboard.test.ts src/lib/api-client.test.ts src/lib/demo-drops.test.ts src/lib/sse.test.ts src/lib/webcrypto.test.ts src/lib/buyer-vault-state.test.ts src/lib/dashboard-telemetry.test.ts"
   },
@@ -24,6 +25,8 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/postcss": "4.3.5",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",

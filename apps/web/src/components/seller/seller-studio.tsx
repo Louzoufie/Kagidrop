@@ -137,6 +137,7 @@ export function SellerStudio() {
     }
 
     let cancelled = false;
+    let pausedByPageHide = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let activeController: AbortController | null = null;
     let inFlight = false;
@@ -150,7 +151,7 @@ export function SellerStudio() {
 
     const scheduleNext = (delayMs: number) => {
       clearTimer();
-      if (cancelled) return;
+      if (cancelled || pausedByPageHide) return;
       if (
         typeof document !== "undefined" &&
         document.visibilityState === "hidden"
@@ -202,7 +203,7 @@ export function SellerStudio() {
         if (activeController === controller) {
           activeController = null;
         }
-        if (!cancelled) {
+        if (!cancelled && !pausedByPageHide) {
           setDemoDropsLoaded(true);
           scheduleNext(getDemoDropsPollDelayMs(count, hadError, retryAfterSecs));
         }
@@ -223,18 +224,50 @@ export function SellerStudio() {
       }
     };
 
+    const handlePageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        pausedByPageHide = true;
+        clearTimer();
+        activeController?.abort();
+        activeController = null;
+        return;
+      }
+      stopOnUnload();
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!cancelled && pausedByPageHide && event.persisted) {
+        pausedByPageHide = false;
+        clearTimer();
+        void pollOnce();
+      }
+    };
+
+    const stopOnUnload = () => {
+      cancelled = true;
+      pausedByPageHide = false;
+      clearTimer();
+      activeController?.abort();
+      activeController = null;
+    };
+
     void pollOnce();
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", handleVisibilityChange);
     }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", handlePageHide);
+      window.addEventListener("pageshow", handlePageShow);
+    }
 
     return () => {
-      cancelled = true;
-      clearTimer();
-      activeController?.abort();
-      activeController = null;
+      stopOnUnload();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", handlePageHide);
+        window.removeEventListener("pageshow", handlePageShow);
       }
     };
   }, [hasConfirmedDrop]);
@@ -460,14 +493,20 @@ export function SellerStudio() {
         </StatusBanner>
       ) : null}
 
-      <div className="grid grid-cols-1 overflow-hidden rounded-[12px] border border-border-hairline bg-bg-canvas lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
+      <div
+        data-testid="seller-studio-workbench"
+        className="grid grid-cols-1 overflow-hidden rounded-[12px] border border-border-hairline bg-bg-canvas lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]"
+      >
         {/* Left Creation Column */}
         {!configLoaded ? (
           <div
+            data-testid="seller-creation-skeleton"
             aria-busy="true"
             className="flex flex-col gap-5 border-b border-border-hairline p-5 sm:p-6 lg:border-r lg:border-b-0"
           >
-            <Skeleton className="h-6 w-40" />
+            <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
+              Package &amp; pricing
+            </h2>
             <Skeleton className="h-44 w-full" />
             <Skeleton className="h-11 w-full" />
             <Skeleton className="h-28 w-full" />
@@ -559,7 +598,9 @@ export function SellerStudio() {
           <div className="flex flex-col gap-4 border-t border-border-hairline pt-5">
             {!configLoaded ? (
               <>
-                <Skeleton className="h-6 w-44" />
+                <h2 className="text-[16px] font-medium leading-[1.35] tracking-[-0.01em] text-text-primary">
+                  How atomic delivery works
+                </h2>
                 <Skeleton className="h-[348px] w-full" />
               </>
             ) : (

@@ -38,7 +38,7 @@ export function ManifestDrawer({
         aria-expanded={isOpen}
         aria-controls={contentId}
         onClick={() => setIsOpen((prev) => !prev)}
-        className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-[8px] px-4 py-3 text-left text-[13px] transition-colors hover:bg-bg-raised"
+        className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-[8px] px-4 py-3 text-left text-[13px] transition-colors motion-reduce:transition-none hover:bg-bg-raised"
       >
         <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-1">
           <span className="font-medium text-text-primary">
@@ -63,7 +63,7 @@ export function ManifestDrawer({
             size={16}
             strokeWidth={1.5}
             aria-hidden="true"
-            className={`text-text-secondary transition-transform duration-200 ${
+            className={`text-text-secondary transition-transform duration-200 motion-reduce:transition-none ${
               isOpen ? "rotate-180" : ""
             }`}
           />
@@ -114,7 +114,12 @@ export function ManifestDrawer({
           <p className="font-mono text-[12px] text-text-secondary">
             Canonical RFC 8785 JCS signed payload
           </p>
-          <pre className="max-h-60 overflow-auto rounded-[6px] border border-border-hairline bg-bg-deep p-3 font-mono text-[12px] leading-[1.45] break-all whitespace-pre-wrap text-text-secondary">
+          <pre
+            tabIndex={0}
+            role="region"
+            aria-label="Canonical RFC 8785 JCS signed payload"
+            className="max-h-60 overflow-auto rounded-[6px] border border-border-hairline bg-bg-deep p-3 font-mono text-[12px] leading-[1.45] break-all whitespace-pre-wrap text-text-secondary focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus-ring"
+          >
             {verification.canonicalJson ??
               "Canonical payload unavailable due to malformed manifest."}
           </pre>

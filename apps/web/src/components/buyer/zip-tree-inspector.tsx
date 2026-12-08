@@ -153,7 +153,7 @@ export function ZipTreeInspector({
               visibleEntries.map((entry, index) => (
                 <tr
                   key={`${entry.path}-${index}`}
-                  className="transition-colors hover:bg-bg-surface/60"
+                  className="transition-colors motion-reduce:transition-none hover:bg-bg-surface/60"
                 >
                   <td className="border-b border-border-hairline px-4 py-2 font-mono text-[13px] whitespace-nowrap text-text-primary">
                     {entry.path}

@@ -6,13 +6,13 @@ type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
 };
 
 export const PRIMARY_BUTTON_CLASSES =
-  "inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-[8px] border border-transparent bg-cta-primary px-4 py-2 text-[14px] font-medium leading-[1.25] text-cta-primary-ink shadow-[inset_0_1px_0_rgba(255,255,255,0.22)] transition-colors enabled:hover:bg-cta-primary-hover disabled:cursor-not-allowed disabled:border-border-hairline disabled:bg-bg-raised disabled:text-text-muted disabled:shadow-none";
+  "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-2 rounded-[8px] border border-transparent bg-cta-primary px-4 py-2 text-[14px] font-medium leading-[1.25] text-cta-primary-ink shadow-[inset_0_1px_0_rgba(255,255,255,0.22)] transition-colors motion-reduce:transition-none enabled:hover:bg-cta-primary-hover disabled:cursor-not-allowed disabled:border-border-hairline disabled:bg-bg-raised disabled:text-text-muted disabled:shadow-none md:min-w-0";
 
 export const SECONDARY_BUTTON_CLASSES =
-  "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-2 rounded-[6px] border border-border-strong bg-bg-raised px-4 py-2 text-[13px] font-medium leading-[1.25] text-text-primary transition-colors enabled:hover:bg-border-hairline disabled:cursor-not-allowed disabled:border-border-hairline disabled:text-text-muted md:min-h-[36px] md:min-w-0 md:py-2";
+  "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-2 rounded-[6px] border border-border-strong bg-bg-raised px-4 py-2 text-[13px] font-medium leading-[1.25] text-text-primary transition-colors motion-reduce:transition-none enabled:hover:bg-border-hairline disabled:cursor-not-allowed disabled:border-border-hairline disabled:text-text-muted md:min-h-[36px] md:min-w-0 md:py-2";
 
 export const DESTRUCTIVE_OUTLINE_BUTTON_CLASSES =
-  "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-2 rounded-[8px] border border-status-destructive bg-status-destructive-subtle px-4 py-2 text-[13px] font-medium leading-[1.25] text-status-destructive-ink transition-colors enabled:hover:bg-status-destructive-hover disabled:cursor-not-allowed disabled:border-border-hairline disabled:bg-bg-raised disabled:text-text-muted md:min-h-[36px] md:min-w-0 md:py-2";
+  "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-2 rounded-[8px] border border-status-destructive bg-status-destructive-subtle px-4 py-2 text-[13px] font-medium leading-[1.25] text-status-destructive-ink transition-colors motion-reduce:transition-none enabled:hover:bg-status-destructive-hover disabled:cursor-not-allowed disabled:border-border-hairline disabled:bg-bg-raised disabled:text-text-muted md:min-h-[36px] md:min-w-0 md:py-2";
 
 function joinClasses(...parts: Array<string | undefined | false>): string {
   return parts.filter(Boolean).join(" ");

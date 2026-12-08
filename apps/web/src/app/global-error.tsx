@@ -1,5 +1,22 @@
 "use client";
 
+import { IBM_Plex_Sans, JetBrains_Mono } from "next/font/google";
+import "./globals.css";
+
+const ibmPlexSans = IBM_Plex_Sans({
+  subsets: ["latin"],
+  weight: ["400", "500"],
+  display: "swap",
+  variable: "--font-ibm-plex-sans",
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  weight: ["400", "500"],
+  display: "swap",
+  variable: "--font-jetbrains-mono",
+});
+
 export default function GlobalError({
   reset,
 }: {
@@ -7,8 +24,14 @@ export default function GlobalError({
   reset: () => void;
 }) {
   return (
-    <html lang="en">
+    <html
+      lang="en"
+      className={`${ibmPlexSans.variable} ${jetbrainsMono.variable}`}
+    >
       <body className="min-h-screen bg-bg-canvas font-sans text-text-primary antialiased">
+        <a href="#main-content" data-testid="skip-to-main" className="skip-link">
+          Skip to main content
+        </a>
         <main
           id="main-content"
           tabIndex={-1}
@@ -25,7 +48,7 @@ export default function GlobalError({
               <button
                 type="button"
                 onClick={reset}
-                className="inline-flex min-h-[44px] cursor-pointer items-center justify-center rounded-[8px] border border-transparent bg-cta-primary px-4 py-2 text-[14px] font-medium leading-[1.25] text-cta-primary-ink transition-colors hover:bg-cta-primary-hover"
+                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-[8px] border border-transparent bg-cta-primary px-4 py-2 text-[14px] font-medium leading-[1.25] text-cta-primary-ink transition-colors motion-reduce:transition-none hover:bg-cta-primary-hover md:min-w-0"
               >
                 Reload application
               </button>

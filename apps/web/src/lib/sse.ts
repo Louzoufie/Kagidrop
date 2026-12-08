@@ -121,6 +121,7 @@ export function subscribeDropEvents({
   }
 
   let closed = false;
+  let pausedByPageHide = false;
   let source: SseEventSourceLike | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let pollAbort: AbortController | null = null;
@@ -168,7 +169,7 @@ export function subscribeDropEvents({
   };
 
   const scheduleReconnect = () => {
-    if (closed) {
+    if (closed || pausedByPageHide) {
       return;
     }
     clearRetryTimer();
@@ -326,12 +327,58 @@ export function subscribeDropEvents({
 
   connect();
 
-  return () => {
-    closed = true;
+  const pauseForBfcache = () => {
+    pausedByPageHide = true;
     clearRetryTimer();
     pollAbort?.abort();
     pollAbort = null;
     source?.close();
     source = null;
+  };
+
+  const stopOnUnload = () => {
+    closed = true;
+    pausedByPageHide = false;
+    clearRetryTimer();
+    pollAbort?.abort();
+    pollAbort = null;
+    source?.close();
+    source = null;
+  };
+
+  const handlePageHide = (event?: { persisted?: boolean }) => {
+    if (event?.persisted) {
+      pauseForBfcache();
+      return;
+    }
+    stopOnUnload();
+  };
+
+  const handlePageShow = (event?: { persisted?: boolean }) => {
+    if (!closed && pausedByPageHide && event?.persisted) {
+      pausedByPageHide = false;
+      connect();
+    }
+  };
+
+  if (
+    typeof globalThis.window !== "undefined" &&
+    typeof globalThis.window.addEventListener === "function"
+  ) {
+    globalThis.window.addEventListener("pagehide", handlePageHide);
+    globalThis.window.addEventListener("pageshow", handlePageShow);
+    globalThis.window.addEventListener("beforeunload", stopOnUnload);
+  }
+
+  return () => {
+    stopOnUnload();
+    if (
+      typeof globalThis.window !== "undefined" &&
+      typeof globalThis.window.removeEventListener === "function"
+    ) {
+      globalThis.window.removeEventListener("pagehide", handlePageHide);
+      globalThis.window.removeEventListener("pageshow", handlePageShow);
+      globalThis.window.removeEventListener("beforeunload", stopOnUnload);
+    }
   };
 }

@@ -182,7 +182,7 @@ export function DropsTelemetryTable({
                 return (
                   <tr
                     key={drop.drop_id}
-                    className="transition-colors hover:bg-bg-surface"
+                    className="transition-colors motion-reduce:transition-none hover:bg-bg-surface"
                   >
                     <td
                       className={`${cellBorderClass} px-3 py-3 font-mono text-[12px] whitespace-nowrap text-text-primary`}

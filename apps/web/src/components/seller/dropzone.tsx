@@ -112,7 +112,7 @@ export function Dropzone({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`flex flex-col items-center gap-3 rounded-[12px] border border-dashed p-6 text-center transition-[border-color,background-color] duration-150 ${
+      className={`flex flex-col items-center gap-3 rounded-[12px] border border-dashed p-6 text-center transition-[border-color,background-color] duration-150 motion-reduce:transition-none ${
         isDragActive
           ? "border-accent-brass bg-accent-brass-subtle/40"
           : "border-border-strong bg-bg-surface"

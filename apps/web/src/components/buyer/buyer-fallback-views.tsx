@@ -20,6 +20,7 @@ export function BuyerLoadingView() {
       />
       <main
         id="main-content"
+        data-testid="buyer-loading-view"
         tabIndex={-1}
         aria-busy="true"
         className="mx-auto max-w-[1360px] px-4 py-8 md:px-6"

@@ -38,19 +38,39 @@
     color-scheme: dark;
   }
 
+  main :is(a, button, input, select, textarea, [tabindex]),
+  footer :is(a, button) {
+    scroll-margin-top: 72px;
+  }
+
   html:has([data-route-scroll-padding="buyer"]) {
     scroll-padding-top: 216px;
+  }
+
+  html:has([data-route-scroll-padding="buyer"]) main :is(a, button, input, select, textarea, [tabindex]),
+  html:has([data-route-scroll-padding="buyer"]) footer :is(a, button) {
+    scroll-margin-top: 216px;
   }
 
   @media (min-width: 820px) {
     html:has([data-route-scroll-padding="buyer"]) {
       scroll-padding-top: 160px;
     }
+
+    html:has([data-route-scroll-padding="buyer"]) main :is(a, button, input, select, textarea, [tabindex]),
+    html:has([data-route-scroll-padding="buyer"]) footer :is(a, button) {
+      scroll-margin-top: 160px;
+    }
   }
 
   @media (min-width: 980px) {
     html:has([data-route-scroll-padding="buyer"]) {
       scroll-padding-top: 136px;
+    }
+
+    html:has([data-route-scroll-padding="buyer"]) main :is(a, button, input, select, textarea, [tabindex]),
+    html:has([data-route-scroll-padding="buyer"]) footer :is(a, button) {
+      scroll-margin-top: 136px;
     }
   }
 

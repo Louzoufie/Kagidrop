@@ -1,9 +1,56 @@
 import assert from "node:assert/strict";
 
+const EXAMPLE_WORKER_PUBKEY_HEX =
+  "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+const HEX_64_RE = /^[0-9a-f]{64}$/;
+
 const baseUrl = (process.env.VERIFY_BASE_URL ?? "http://127.0.0.1:13001").replace(
   /\/+$/,
   ""
 );
+
+function verifyWorkerPubkeyConfig() {
+  const kagidropEnv = (process.env.KAGIDROP_ENV ?? "").trim().toLowerCase();
+  const nextPublic = (process.env.NEXT_PUBLIC_WORKER_PUBKEY_ED25519 ?? "").trim();
+  const expectedBackend = (process.env.EXPECTED_WORKER_PUBKEY_ED25519 ?? "").trim();
+
+  if (nextPublic.length > 0) {
+    assert.match(
+      nextPublic,
+      HEX_64_RE,
+      "NEXT_PUBLIC_WORKER_PUBKEY_ED25519 must be 64-char lowercase hex"
+    );
+  }
+  if (expectedBackend.length > 0) {
+    assert.match(
+      expectedBackend,
+      HEX_64_RE,
+      "EXPECTED_WORKER_PUBKEY_ED25519 must be 64-char lowercase hex"
+    );
+    if (nextPublic.length > 0) {
+      assert.equal(
+        nextPublic,
+        expectedBackend,
+        "NEXT_PUBLIC_WORKER_PUBKEY_ED25519 must match EXPECTED_WORKER_PUBKEY_ED25519"
+      );
+    }
+  }
+  if (kagidropEnv === "production") {
+    assert.ok(
+      nextPublic.length === 64,
+      "KAGIDROP_ENV=production requires NEXT_PUBLIC_WORKER_PUBKEY_ED25519"
+    );
+    assert.notEqual(
+      nextPublic,
+      EXAMPLE_WORKER_PUBKEY_HEX,
+      "KAGIDROP_ENV=production forbids EXAMPLE_WORKER_PUBKEY_HEX"
+    );
+    assert.ok(
+      expectedBackend.length === 64,
+      "KAGIDROP_ENV=production requires EXPECTED_WORKER_PUBKEY_ED25519"
+    );
+  }
+}
 
 async function waitUntilReady(timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
@@ -70,6 +117,7 @@ async function fetchHtmlCheck(path, expectedStatus, headers = {}) {
   return { path, nonce, body };
 }
 
+verifyWorkerPubkeyConfig();
 await waitUntilReady();
 
 const home1 = await fetchHtmlCheck("/", 200);
@@ -82,6 +130,31 @@ assert.ok(
 assert.ok(
   home1.body.includes("Seller Studio"),
   "/ missing Seller Studio SSR heading"
+);
+assert.ok(
+  home1.body.includes("Deliver files with instant UDT settlement"),
+  "/ missing primary h1 headline"
+);
+assert.ok(
+  home1.body.includes('data-testid="seller-studio-workbench"'),
+  "/ missing data-testid=seller-studio-workbench"
+);
+assert.ok(
+  home1.body.includes('data-testid="seller-creation-skeleton"'),
+  "/ missing data-testid=seller-creation-skeleton"
+);
+assert.ok(
+  home1.body.includes("Package &amp; pricing"),
+  "/ missing Package & pricing SSR section heading"
+);
+assert.ok(
+  home1.body.includes("How atomic delivery works"),
+  "/ missing How atomic delivery works SSR section heading"
+);
+assert.equal(
+  home1.body.includes('data-testid="dropzone"'),
+  false,
+  "/ SSR must keep Dropzone gated behind /api/config so Cut #3 limit never flashes"
 );
 assert.ok(
   home1.body.includes('data-testid="demo-drop-cards"'),
@@ -97,6 +170,18 @@ const buyer = await fetchHtmlCheck("/d/demo-drop", 200);
 assert.ok(
   buyer.body.includes('data-route-scroll-padding="buyer"'),
   "/d/[id] missing data-route-scroll-padding=buyer"
+);
+assert.ok(
+  buyer.body.includes('data-testid="buyer-loading-view"'),
+  "/d/[id] missing data-testid=buyer-loading-view"
+);
+assert.ok(
+  buyer.body.includes('aria-busy="true"'),
+  "/d/[id] missing aria-busy=true on BuyerLoadingView"
+);
+assert.ok(
+  buyer.body.includes("Loading Atomic Drop delivery"),
+  "/d/[id] missing visually-hidden h1 on BuyerLoadingView"
 );
 assert.ok(
   buyer.body.includes('data-testid="viral-footer-cta"'),

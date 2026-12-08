@@ -23,7 +23,7 @@ export default function RouteError({
       <div className="max-w-xl rounded-[12px] border border-border-hairline bg-bg-surface p-6">
         <div className="flex items-center gap-2 text-[12px] font-medium text-text-secondary">
           <AlertCircle
-            size={16}
+            size={18}
             strokeWidth={1.5}
             className="text-status-destructive"
             aria-hidden="true"

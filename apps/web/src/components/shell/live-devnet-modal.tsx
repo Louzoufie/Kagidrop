@@ -102,7 +102,7 @@ export function LiveDevnetMatrixModal({
             type="button"
             aria-label="Close disclosure modal"
             onClick={onClose}
-            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-border-strong bg-bg-raised text-text-primary transition-colors hover:bg-border-hairline md:min-h-[36px] md:min-w-[36px]"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-border-strong bg-bg-raised text-text-primary transition-colors motion-reduce:transition-none hover:bg-border-hairline md:min-h-[36px] md:min-w-[36px]"
           >
             <X size={16} strokeWidth={1.5} aria-hidden="true" />
           </button>

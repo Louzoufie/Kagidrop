@@ -14,7 +14,7 @@ export function ViralFooter() {
         <Link
           href="/"
           data-testid="viral-footer-cta"
-          className="inline-flex min-h-[44px] shrink-0 items-center gap-2 font-mono text-[13px] font-medium text-accent-brass underline-offset-4 transition-colors hover:underline md:min-h-[36px]"
+          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center gap-2 font-mono text-[13px] font-medium text-accent-brass underline-offset-4 transition-colors motion-reduce:transition-none hover:underline md:min-h-[36px] md:min-w-0"
         >
           <span>Create a Drop</span>
           <ArrowRight size={14} strokeWidth={1.5} aria-hidden="true" />

@@ -33,3 +33,9 @@ blobs/
 *.log
 .DS_Store
 Thumbs.db
+
+# Playwright test artifacts
+playwright-report/
+test-results/
+apps/web/playwright-report/
+apps/web/test-results/

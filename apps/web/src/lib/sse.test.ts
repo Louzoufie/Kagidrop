@@ -504,3 +504,68 @@ test("subscribeDropEvents Seller mode (requireSettledPreimage: false) reconciles
   assert.equal(sources[0].closed, true);
   unsub();
 });
+
+test("subscribeDropEvents pauses cleanly on bfcache pagehide, resumes on pageshow, and closes permanently on non-persisted pagehide", () => {
+  const listeners = new Map<string, Set<(ev: { persisted?: boolean }) => void>>();
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      addEventListener(type: string, cb: (ev: { persisted?: boolean }) => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: (ev: { persisted?: boolean }) => void) {
+        listeners.get(type)?.delete(cb);
+      },
+    },
+  });
+
+  const sources: MockEventSource[] = [];
+  let unsub: (() => void) | null = null;
+  try {
+    unsub = subscribeDropEvents({
+      dropId: "kd_01JE0ABC1234567890PAGEHIDE",
+      onStatus: () => {},
+      eventSourceFactory: (url) => {
+        const es = new MockEventSource(url);
+        sources.push(es);
+        return es;
+      },
+    });
+
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0].closed, false);
+
+    for (const cb of listeners.get("pagehide") ?? []) {
+      cb({ persisted: true });
+    }
+    assert.equal(sources[0].closed, true);
+
+    for (const cb of listeners.get("pageshow") ?? []) {
+      cb({ persisted: true });
+    }
+    assert.equal(sources.length, 2);
+    assert.equal(sources[1].closed, false);
+
+    for (const cb of listeners.get("pagehide") ?? []) {
+      cb({ persisted: false });
+    }
+    assert.equal(sources[1].closed, true);
+
+    for (const cb of listeners.get("pageshow") ?? []) {
+      cb({ persisted: true });
+    }
+    assert.equal(sources.length, 2);
+  } finally {
+    unsub?.();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: previousWindow,
+    });
+  }
+});

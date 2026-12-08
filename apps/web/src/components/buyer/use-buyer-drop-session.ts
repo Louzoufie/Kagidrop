@@ -52,6 +52,8 @@ export function useBuyerDropSession({
   const mountedRef = useRef(true);
   const activeDropIdRef = useRef(dropId);
   activeDropIdRef.current = dropId;
+  const onManifestInvalidatedRef = useRef(onManifestInvalidated);
+  onManifestInvalidatedRef.current = onManifestInvalidated;
   const dropMutationSeqRef = useRef(0);
   const payingRef = useRef(false);
   const payAbortRef = useRef<AbortController | null>(null);
@@ -234,7 +236,7 @@ export function useBuyerDropSession({
         payAbortRef.current = null;
         payingRef.current = false;
         latestDropRef.current = reconciledDrop!;
-        onManifestInvalidated?.();
+        onManifestInvalidatedRef.current?.();
         setIsPaying(false);
         setPayError(null);
         setPayNotice(null);
@@ -324,7 +326,7 @@ export function useBuyerDropSession({
       });
       return true;
     },
-    [dropId, announce, verifyDropPayload, onManifestInvalidated]
+    [dropId, announce, verifyDropPayload]
   );
 
   const isManifestVerified =

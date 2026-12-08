@@ -1,7 +1,7 @@
 # KagiDrop — Product Brief, Market Research & Go-To-Market Plan
 
 > **Hackathon Track**: *Show Me the Use Case: Fiber Network Product Hackathon* (Nervos CKB / CKBoost)  
-> **Compliance Status**: Pre-Build Preparation Document (Created prior to Dec 4 Build Window — **Zero Application Code**)  
+> **Build Status**: Pre-Build Spec (Pre-Dec 4 Zero-Code Baseline) · **Epics 1–5 MVP Implemented & Reconciled (Dec 4–18 Build Window)**  
 > **Builder Mode**: Solo Builder (Product, Rust/Axum, Next.js, Fiber Ops, Video & GTM)
 
 ---
@@ -40,7 +40,7 @@ Instead of trusting centralized platforms that extract **10%–20%** in fees and
 
 ### 3.2 MVP vs. V2 Scope Boundary (14-Day Solo Discipline)
 - **MVP (Dec 4–18)**: HD watermarked images + ZIP archive trees; Fiber Hold Invoices (`sha256`); 3-node `Fiber Forge` hosted topology (`Buyer -> KagiDrop LSP -> Seller`); instant WebCrypto browser decryption; `cancel_invoice` / expiry auto-refund; simple routing-fee & drop status dashboard.
-- **V2 Roadmap (Post-Hackathon)**: PDF first-page previews & CSV/JSON dataset schema previews; Fiber **Cross-Chain Hub (CCH)** for Bitcoin Lightning payers; **Mode A** self-sovereign settlement aligned with Fiber's **Hosted LSP** architecture (`v0.11.0-rc1` track), where sellers retain signing keys and fund control while KagiDrop LSP manages connectivity, inbound UDT liquidity, and LSP-addressed hosted invoices (`v0.11+` payers; single-path until MPP lands); client-side **RISC-V / SP1 ZK proof** verified on **CKB-VM** (removing even the RAM attestation worker); custom domains; B2B SDK; OJK-licensed fiat off-ramp integrations.
+- **V2 Roadmap (Post-Hackathon)**: PDF first-page previews & CSV/JSON dataset schema previews; Fiber **Cross-Chain Hub (CCH)** for Bitcoin Lightning payers; **Mode A** self-sovereign settlement aligned with Fiber's **Hosted LSP** architecture (`v0.11.0-rc1` track), where sellers retain signing keys and fund control while KagiDrop LSP manages connectivity, inbound UDT liquidity, and trampoline-hinted hosted invoices to the public LSP (`v0.11+` payers; LSP handles the private last hop; single-path until MPP lands); client-side **RISC-V / SP1 ZK proof** verified on **CKB-VM** (removing even the RAM attestation worker); custom domains; B2B SDK; OJK-licensed fiat off-ramp integrations.
 
 ---
 
@@ -62,9 +62,10 @@ Instead of trusting centralized platforms that extract **10%–20%** in fees and
 | **SAM** *(Bottom-Up Cross-Border Digital Deliverable Exports)* | ~**250,000** active cross-border creative/dev micro-studios & indie digital sellers (SEA export hubs + global Web3/indie creators) delivering **$12,000–$25,000/yr** in direct off-platform milestones (`$150–$2,500` per drop). | **$3.0B–$6.0B** annual GMV (**$30M–$90M/yr** fee pool at `1.0%–1.5%`) |
 | **SOM** *(12–24 Month Obtainable Wedge)* | Year-1 target (`M12`) of **1,800 active sellers** + **10 B2B API partners** scaling post-CCH in Year 2. | **$10.2M** annualized GMV (`$850k/mo`) / **~$168k ARR** (`~$14k MRR`) at M12 |
 
-### 4.3 Indonesian Regulatory Positioning (Critical for BRI Ventures & MDI Ventures)
-Indonesia represents a massive freelance export hub, but operates under strict dual financial regulation that KagiDrop respects by design:
-- **OJK Oversight (*POJK No. 27/2024*)**: Crypto oversight transitioned from Bappebti to the Financial Services Authority (**OJK**), classifying crypto assets as regulated *Digital Financial Assets*.
+### 4.3 Regulatory Positioning — Japan FSA & Indonesian OJK / BI (`NFR-10`, Critical for BRI Ventures & MDI Ventures)
+KagiDrop enforces strict dual-jurisdiction compliance by design:
+- **Japan FSA (*Payment Services Act / FIEA*)**: Hosted hackathon Mode B (`1-click Demo Buyer Wallet`) is strictly locked at startup to **Fiber Forge devnet (`FIBER_NETWORK_CURRENCY="Fibt"`)** and aborts if configured for mainnet (`"Fibb"`), avoiding custodial crypto-exchange/money-transmission classification. Production Mode A routes self-sovereign settlement keys solely on Seller wallets.
+- **Indonesia OJK Oversight (*POJK No. 27/2024*)**: Crypto oversight transitioned from Bappebti to the Financial Services Authority (**OJK**), classifying crypto assets as regulated *Digital Financial Assets*.
 - **Bank Indonesia (BI) Currency Law**: Bank Indonesia strictly **prohibits using crypto or stablecoins (USDT/USDC) for domestic Indonesian payments**; the Indonesian Rupiah (IDR) is the sole legal tender within Indonesia.
 - **KagiDrop's Compliant Design**:
   - KagiDrop is **non-custodial cryptographic escrow software** (never takes custody of funds, never operates as a payment processor or fiat-to-crypto exchange).
@@ -101,7 +102,7 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
 1. **Non-Custodial LSP Routing + Attestation Fee (`1.0%–1.5%`)**:
    - KagiDrop acts as the seller's **Liquidity Service Provider (LSP)**, opening inbound UDT channels and issuing **Hosted LSP** invoices addressed directly to the LSP (`Buyer -> KagiDrop LSP -> Seller`, requiring `v0.11+` payers). Freelancers get instant ability to receive UDT without managing channel liquidity; KagiDrop earns `0.5%–1.0%` LSP routing fee (plus `0.5%` optional Zero-Retention attestation/CDN hosting fee where applicable) without ever holding user funds.
 2. **Pro / Studio Plan (`$19/month`, payable on Fiber or card)**:
-   - Max file size **10 GB** (vs 500 MB free), fee reduced to **0.5%**, custom domain (`deliver.mystudio.com`), custom studio watermarks, 30-day R2 retention, and automated downloadable PDF tax/export receipts.
+   - Max file size **10 GB** (vs `<= 250 MB` MVP cap; `50 MB` Emergency Cut #3 safety cap), fee reduced to **0.5%**, custom domain (`deliver.mystudio.com`), custom studio watermarks, 30-day R2 retention, and automated downloadable PDF tax/export receipts.
 3. **B2B API — "Atomic Paywall-as-a-Service" (`0.5%–1.0%`)**:
    - 3-line embeddable widget/API for boutique design marketplaces, AI dataset/LoRA storefronts, and digital publishers wanting instant Pay-for-Preimage delivery without building Fiber infrastructure.
 
@@ -123,7 +124,7 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
 - **Retention & Recurring Revenue**: Digital export studios ship **3–8 milestone deliverables per month** (repeat HTLC flow fees), compounded by the **$19/month Pro Studio** subscription (10 GB cap, custom domains/watermarks, export receipts) and **B2B Atomic Paywall SDK** integrations that embed KagiDrop into partner storefronts.
 - **Illustrative LTV / CAC**: At an average active seller sending `$1,500/mo` across `6` months (`~$112` flow revenue at `1.25%`) or upgrading to Pro (`$19/mo` + flow fees = `~$225+`), LTV/CAC targets **> 7x–15x** (`> 4x` conservative floor) with minimal support overhead.
 - **Four-Layer Defensibility (Moat)**:
-  1. **Hosted LSP Inbound UDT Liquidity & LSP-Addressed Routing**: Unlike naive UI clones, reliable `< 1s` atomic settlement requires funded, balanced Fiber UDT channels (`Buyer -> LSP -> Seller`), LSP-addressed Hosted LSP invoices (`v0.11+`), and automated circular rebalancing (especially since MPP is not yet supported on hosted invoices).
+  1. **Hosted LSP Inbound UDT Liquidity & Trampoline Routing**: Unlike naive UI clones, reliable `< 1s` atomic settlement requires funded, balanced Fiber UDT channels (`Buyer -> LSP -> Seller`), trampoline-hinted Hosted LSP invoices (`v0.11+`; LSP handles the private last hop), and automated circular rebalancing (especially since MPP is not yet supported on hosted invoices).
   2. **Viral Buyer-to-Seller Loop**: Every delivery link showcases zero-signup inspection + instant decryption to high-intent creative buyers and agencies.
   3. **SEA Cross-Border Compliance & Workflow Tooling**: Purpose-built non-custodial export framing (OJK/BI compliant) and V2 automated export/tax receipts tailored to Indonesian and SEA agencies.
   4. **Cross-Chain Reach (V2 Fiber CCH)**: Bridging Bitcoin Lightning payers directly into Fiber UDT seller settlement locks in two-sided liquidity network effects.
@@ -157,8 +158,8 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
 | **1. Project Summary** | Section 1 (`01-product-brief-gtm.md`) | Polish final copy on CKBoost form Dec 17 |
 | **2. Target Audience, Market, PMF & Acquisition** | Sections 4–7 (`01-product-brief-gtm.md`) | Refine after Nov 30–Dec 4 mentor feedback |
 | **3. Team Information** | Solo Builder Profile (`Louzoufie` — Full-stack Rust/TypeScript/Web3) | Add bio, GitHub, X/Discord handle on CKBoost |
-| **4. Hosted Product Interface** | `02-fiber-architecture-spec.md` §5 | Deploy live VPS URL by Dec 15 |
-| **5. Video Demonstration (2–3 min)** | `04-14-day-build-plan.md` §3 | Record & upload Dec 16–17 |
-| **6. Technical Breakdown (Live vs Simulated)** | `02-fiber-architecture-spec.md` §5 | Include exact table in README + CKBoost |
-| **7. Future Roadmap & GTM** | Sections 3.2, 4.4, 6 (`01-product-brief-gtm.md`) & ZK §6 (`02`) | Highlight CCH + RISC-V/CKB-VM ZK |
-| **8. AI Tooling Allowance Claim (up to $20)** | Track AI IDE/API receipts incurred Dec 4–18 | Attach invoice/receipts in CKBoost submission |
+| **4. Hosted Product Interface** | `02-fiber-architecture-spec.md` §5 & `06-ckboost-submission-checklist-and-ai-receipts.md` | Deploy live VPS URL (`https://demo.kagidrop.app`) prior to Dec 18 UTC |
+| **5. Video Demonstration (2–3 min)** | `05-demo-video-script-and-shotlist.md` & `04-14-day-build-plan.md` §3 | Record 1080p captioned screencast & upload Dec 16–17 |
+| **6. Technical Breakdown (Live vs Simulated)** | `02-fiber-architecture-spec.md` §5 & `README.md` | Include exact Live vs. Devnet vs. Demo-Assisted table in README + CKBoost |
+| **7. Future Roadmap & GTM** | Sections 3.2, 4.4, 6 (`01-product-brief-gtm.md`) & ZK §6 (`02`) | Highlight Mode A Hosted LSP (`v0.11+`), CCH + RISC-V/CKB-VM ZK |
+| **8. AI Tooling Allowance Claim (up to $20)** | `06-ckboost-submission-checklist-and-ai-receipts.md` | Attach Dec 4–18 AI IDE/API invoice/receipts in CKBoost submission |

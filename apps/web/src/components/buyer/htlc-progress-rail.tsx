@@ -142,7 +142,7 @@ export function HtlcProgressRail(props: HtlcProgressRailProps) {
               key={label}
               data-testid={`htlc-step-${index + 1}`}
               aria-current={isCurrent ? "step" : undefined}
-              className={`relative flex min-h-10 items-center gap-2 rounded-[6px] border px-3 py-2 transition-colors ${containerClasses}`}
+              className={`relative flex min-h-10 items-center gap-2 rounded-[6px] border px-3 py-2 transition-colors motion-reduce:transition-none ${containerClasses}`}
             >
               {isCurrent ? (
                 <motion.span

@@ -237,7 +237,7 @@ export function ManualOfflineDecryptDrawer({
         aria-controls={panelId}
         disabled={!manifestVerified}
         onClick={() => setIsOpen((prev) => !prev)}
-        className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-[8px] px-4 py-3 text-left text-[13px] transition-colors hover:bg-bg-raised disabled:cursor-not-allowed disabled:text-text-muted disabled:hover:bg-transparent"
+        className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-[8px] px-4 py-3 text-left text-[13px] transition-colors motion-reduce:transition-none hover:bg-bg-raised disabled:cursor-not-allowed disabled:text-text-muted disabled:hover:bg-transparent"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <KeyRound
@@ -262,7 +262,7 @@ export function ManualOfflineDecryptDrawer({
           size={16}
           strokeWidth={1.5}
           aria-hidden="true"
-          className={`shrink-0 text-text-secondary transition-transform duration-200 ${
+          className={`shrink-0 text-text-secondary transition-transform duration-200 motion-reduce:transition-none ${
             isOpen ? "rotate-180" : ""
           }`}
         />
