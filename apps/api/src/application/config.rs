@@ -1,6 +1,7 @@
 //! Startup configuration loader enforcing Mode B devnet and Ed25519 key invariants (`AD-1`, `AD-2`, `AD-5`).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -37,6 +38,40 @@ pub const EXAMPLE_WORKER_PRIVKEY_HEX: &str =
     "0101010101010101010101010101010101010101010101010101010101010101";
 pub const EXAMPLE_R2_ACCESS_KEY_ID: &str = "replace-with-r2-access-key-id";
 pub const EXAMPLE_R2_SECRET_ACCESS_KEY: &str = "replace-with-r2-secret-access-key";
+
+const KNOWN_ENV_KEYS: &[&str] = &[
+    "KAGIDROP_ENV",
+    "FIBER_NETWORK_CURRENCY",
+    "WORKER_ED25519_PRIVKEY",
+    "EXPECTED_WORKER_PUBKEY_ED25519",
+    "STORAGE_BACKEND",
+    "REBALANCER_MODE",
+    "BIND_ADDR",
+    "MAX_UPLOAD_BYTES",
+    "DEFAULT_INVOICE_EXPIRY_SECS",
+    "SETTLE_SAFETY_MARGIN_SECS",
+    "BLOB_TTL_SECS",
+    "RATE_LIMIT_DROPS_PER_MIN",
+    "RATE_LIMIT_DROPS_BURST",
+    "RATE_LIMIT_DEMO_PAY_PER_MIN",
+    "RATE_LIMIT_DEMO_PAY_BURST",
+    "FNN_BUYER_RPC_URL",
+    "FNN_LSP_RPC_URL",
+    "FNN_SELLER_RPC_URL",
+    "CKB_DEVNET_RPC_URL",
+    "UDT_TYPE_SCRIPT_JSON",
+    "DATABASE_URL",
+    "LOCAL_STORAGE_DIR",
+    "R2_BUCKET",
+    "R2_ENDPOINT",
+    "R2_PUBLIC_ORIGIN",
+    "R2_ACCESS_KEY_ID",
+    "AWS_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "DEMO_BOOTSTRAPPER_ENABLED",
+    "ENABLE_HOLD_INVOICE_REISSUE",
+];
 
 /// Public non-secret runtime flags exposed via `GET /api/config` (`AD-1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -152,9 +187,34 @@ impl fmt::Debug for AppConfig {
 impl AppConfig {
     /// Loads configuration from process environment variables before HTTP bind.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let mut env_map: HashMap<String, String> = std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect();
+        Self::from_os_vars(std::env::vars_os())
+    }
+
+    /// Loads configuration from an explicit OS-string iterator, failing closed on non-UTF-8 known KagiDrop keys.
+    pub fn from_os_vars<I>(vars: I) -> Result<Self, ConfigError>
+    where
+        I: IntoIterator<Item = (OsString, OsString)>,
+    {
+        let mut env_map: HashMap<String, String> = HashMap::new();
+        for (raw_k, raw_v) in vars {
+            let Some(key_str) = raw_k.to_str() else {
+                continue;
+            };
+            let Some(&known_key) = KNOWN_ENV_KEYS.iter().find(|&&candidate| candidate == key_str)
+            else {
+                continue;
+            };
+            let Ok(val_str) = raw_v.into_string() else {
+                for val in env_map.values_mut() {
+                    val.zeroize();
+                }
+                return Err(ConfigError::Invalid {
+                    key: known_key,
+                    reason: "environment variable value is not valid UTF-8".to_string(),
+                });
+            };
+            env_map.insert(known_key.to_string(), val_str);
+        }
         let res = Self::from_map(&env_map);
         for val in env_map.values_mut() {
             val.zeroize();
@@ -703,5 +763,85 @@ fn parse_bool(
             key,
             reason: format!("expected true/false, got '{other}'"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn non_utf8_os_string() -> OsString {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xD800])
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xFF])
+        }
+    }
+
+    fn base_valid_os_vars() -> Vec<(OsString, OsString)> {
+        let priv_bytes = hex::decode(EXAMPLE_WORKER_PRIVKEY_HEX).expect("valid hex fixture");
+        let priv_arr: [u8; 32] = priv_bytes.try_into().expect("32-byte fixture");
+        let pubkey_hex = hex::encode(SigningKey::from_bytes(&priv_arr).verifying_key().to_bytes());
+        vec![
+            (
+                OsString::from("FIBER_NETWORK_CURRENCY"),
+                OsString::from("Fibt"),
+            ),
+            (
+                OsString::from("WORKER_ED25519_PRIVKEY"),
+                OsString::from(EXAMPLE_WORKER_PRIVKEY_HEX),
+            ),
+            (
+                OsString::from("EXPECTED_WORKER_PUBKEY_ED25519"),
+                OsString::from(pubkey_hex),
+            ),
+        ]
+    }
+
+    #[test]
+    fn from_os_vars_rejects_non_utf8_known_kagidrop_key() {
+        let mut vars_with_bad_db = base_valid_os_vars();
+        vars_with_bad_db.push((OsString::from("DATABASE_URL"), non_utf8_os_string()));
+        let err_db = AppConfig::from_os_vars(vars_with_bad_db)
+            .expect_err("non-UTF-8 DATABASE_URL must fail closed");
+        match err_db {
+            ConfigError::Invalid { key, reason } => {
+                assert_eq!(key, "DATABASE_URL");
+                assert!(reason.contains("UTF-8"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        let mut vars_with_bad_secret = vec![(
+            OsString::from("FIBER_NETWORK_CURRENCY"),
+            OsString::from("Fibt"),
+        )];
+        vars_with_bad_secret.push((OsString::from("WORKER_ED25519_PRIVKEY"), non_utf8_os_string()));
+        let err_secret = AppConfig::from_os_vars(vars_with_bad_secret)
+            .expect_err("non-UTF-8 WORKER_ED25519_PRIVKEY must fail closed");
+        match err_secret {
+            ConfigError::Invalid { key, reason } => {
+                assert_eq!(key, "WORKER_ED25519_PRIVKEY");
+                assert!(reason.contains("UTF-8"));
+                assert!(!reason.contains("D800"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_os_vars_ignores_unrelated_non_utf8_os_var() {
+        let mut vars = base_valid_os_vars();
+        vars.push((OsString::from("UNRELATED_SHELL_VAR"), non_utf8_os_string()));
+        vars.push((non_utf8_os_string(), non_utf8_os_string()));
+
+        let cfg = AppConfig::from_os_vars(vars)
+            .expect("unrelated non-UTF-8 OS vars must not abort KagiDrop startup");
+        assert_eq!(cfg.network_currency, "Fibt");
     }
 }
