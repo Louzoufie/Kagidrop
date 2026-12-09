@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     environment:
-      name: production
+      name: Kagidrop
       url: https://kagidrop.duckdns.org
     steps:
       - name: Checkout exact verified commit
