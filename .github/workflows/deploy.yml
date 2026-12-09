@@ -138,7 +138,7 @@ jobs:
           done
           scp "${SSH_OPTS[@]}" "${upload_files[@]}" "$VPS_USER@$VPS_HOST:$REMOTE_DIR/"
 
-          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" "DEPLOY_DIR='$REMOTE_DIR' TARGET_COMPONENT='$TARGET_COMPONENT' bash -s" <<'REMOTE_SCRIPT'
+          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" "cat > '$REMOTE_DIR/deploy.sh'" <<'REMOTE_SCRIPT'
           set -euo pipefail
           trap 'rm -rf "$DEPLOY_DIR"' EXIT
 
@@ -206,6 +206,8 @@ jobs:
 
           docker image prune -f >/dev/null || true
           REMOTE_SCRIPT
+
+          ssh -n "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" "DEPLOY_DIR='$REMOTE_DIR' TARGET_COMPONENT='$TARGET_COMPONENT' bash '$REMOTE_DIR/deploy.sh'"
 
       - name: Verify live HTTPS security headers, CSP nonces & API health
         run: |
