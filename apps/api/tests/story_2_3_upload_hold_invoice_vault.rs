@@ -2132,10 +2132,9 @@ async fn ram_vault_fnn_rpc_client_and_udt_hex_validation_work_end_to_end() {
             .unwrap();
         let reb_preimage_hex = reb_inv["params"][0]["payment_preimage"].as_str().unwrap();
         let reb_preimage_bytes = hex::decode(reb_preimage_hex.strip_prefix("0x").unwrap()).unwrap();
-        assert_eq!(
-            reb_inv["params"][0]["payment_hash"],
-            format!("0x{}", sha256_hex(&reb_preimage_bytes))
-        );
+        assert_eq!(reb_preimage_bytes.len(), 32);
+        assert!(reb_inv["params"][0].get("payment_hash").is_none());
+        assert_eq!(reb_inv["params"][0]["allow_mpp"], true);
         assert_eq!(reb_inv["params"][0]["amount"], "0xf4240");
     }
 
