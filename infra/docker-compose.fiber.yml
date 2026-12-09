@@ -25,7 +25,7 @@ x-fnn-common: &fnn_common
     - "8227"
     - "8228"
   healthcheck:
-    test: ["CMD", "fnn-cli", "-u", "http://127.0.0.1:8227", "info"]
+    test: ["CMD-SHELL", 'fnn-cli -u "http://$${RPC_LISTENING_ADDR}" info']
     interval: 5s
     timeout: 3s
     retries: 15
@@ -61,7 +61,7 @@ services:
         MINER_PID=""
         trap 'kill -TERM "$$MINER_PID" "$$CKB_PID" 2>/dev/null || true; wait "$$CKB_PID" 2>/dev/null || true' TERM INT
         i=0
-        until curl -sf -H 'Content-Type: application/json' -d '{"id":1,"jsonrpc":"2.0","method":"get_tip_block_number","params":[]}' http://127.0.0.1:8114 >/dev/null 2>&1; do
+        until /usr/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/8114 && printf '\''POST / HTTP/1.1\r\nHost: 127.0.0.1:8114\r\nContent-Type: application/json\r\nContent-Length: 68\r\nConnection: close\r\n\r\n{"id":1,"jsonrpc":"2.0","method":"get_tip_block_number","params":[]}'\'' >&3 && grep -q '\''"result"'\'' <&3' >/dev/null 2>&1; do
           i=$$((i + 1))
           [ "$$i" -lt 60 ] || { kill "$$CKB_PID" 2>/dev/null || true; exit 1; }
           sleep 1
@@ -72,8 +72,10 @@ services:
     healthcheck:
       test:
         [
-          "CMD-SHELL",
-          "curl -sf -H 'Content-Type: application/json' -d '{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"get_tip_block_number\",\"params\":[]}' http://127.0.0.1:8114 >/dev/null || exit 1",
+          "CMD",
+          "/usr/bin/bash",
+          "-c",
+          'exec 3<>/dev/tcp/127.0.0.1/8114 && printf "POST / HTTP/1.1\r\nHost: 127.0.0.1:8114\r\nContent-Type: application/json\r\nContent-Length: 68\r\nConnection: close\r\n\r\n{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"get_tip_block_number\",\"params\":[]}" >&3 && grep -q "\"result\"" <&3',
         ]
       interval: 5s
       timeout: 3s
@@ -85,12 +87,11 @@ services:
     container_name: fnn-buyer
     environment:
       FIBER_CHAIN: testnet
-      FIBER_BOOTNODE_ADDRS: ""
       FIBER_SECRET_KEY_PASSWORD: ${FIBER_BUYER_PASSWORD:-kagidrop-devnet-buyer}
       FIBER_LISTENING_ADDR: /ip4/0.0.0.0/tcp/8228
       FIBER_ANNOUNCE_LISTENING_ADDR: "true"
       FIBER_ANNOUNCE_PRIVATE_ADDR: "true"
-      RPC_LISTENING_ADDR: 0.0.0.0:8227
+      RPC_LISTENING_ADDR: fnn-buyer:8227
       CKB_NODE_RPC_URL: http://ckb-devnet:8114
       RUST_LOG: info
     volumes:
@@ -101,12 +102,11 @@ services:
     container_name: fnn-lsp
     environment:
       FIBER_CHAIN: testnet
-      FIBER_BOOTNODE_ADDRS: ""
       FIBER_SECRET_KEY_PASSWORD: ${FIBER_LSP_PASSWORD:-kagidrop-devnet-lsp}
       FIBER_LISTENING_ADDR: /ip4/0.0.0.0/tcp/8228
       FIBER_ANNOUNCE_LISTENING_ADDR: "true"
       FIBER_ANNOUNCE_PRIVATE_ADDR: "true"
-      RPC_LISTENING_ADDR: 0.0.0.0:8227
+      RPC_LISTENING_ADDR: fnn-lsp:8227
       CKB_NODE_RPC_URL: http://ckb-devnet:8114
       RUST_LOG: info
     volumes:
@@ -117,12 +117,11 @@ services:
     container_name: fnn-seller
     environment:
       FIBER_CHAIN: testnet
-      FIBER_BOOTNODE_ADDRS: ""
       FIBER_SECRET_KEY_PASSWORD: ${FIBER_SELLER_PASSWORD:-kagidrop-devnet-seller}
       FIBER_LISTENING_ADDR: /ip4/0.0.0.0/tcp/8228
       FIBER_ANNOUNCE_LISTENING_ADDR: "true"
       FIBER_ANNOUNCE_PRIVATE_ADDR: "true"
-      RPC_LISTENING_ADDR: 0.0.0.0:8227
+      RPC_LISTENING_ADDR: fnn-seller:8227
       CKB_NODE_RPC_URL: http://ckb-devnet:8114
       RUST_LOG: info
     volumes:

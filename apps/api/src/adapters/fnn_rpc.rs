@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -33,6 +34,8 @@ const REBALANCE_INVOICE_EXPIRY_SECS: u64 = 300;
 const REBALANCE_FEE_HEADROOM_BASE: u64 = 1_000;
 const REBALANCE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 const REBALANCE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MIN_REBALANCE_TRANCHE_UDT_BASE: u64 = 1_000_000;
+const MAX_REBALANCE_TRANCHE_ATTEMPTS: usize = 12;
 const MS_TO_SECS_THRESHOLD: u64 = 10_000_000_000;
 
 /// Typed JSON-RPC client communicating with `fnn-buyer`, `fnn-lsp`, and `fnn-seller` (`v0.10.1`).
@@ -44,6 +47,7 @@ pub struct FnnRpcClient {
     network_currency: String,
     udt_type_script: UdtTypeScript,
     request_seq: AtomicU64,
+    lsp_pubkey_cache: OnceCell<String>,
 }
 
 impl fmt::Debug for FnnRpcClient {
@@ -120,6 +124,7 @@ impl FnnRpcClient {
             network_currency,
             udt_type_script,
             request_seq: AtomicU64::new(1),
+            lsp_pubkey_cache: OnceCell::new(),
         })
     }
 
@@ -376,6 +381,49 @@ impl FnnRpcClient {
         }
     }
 
+    async fn resolve_lsp_pubkey(&self) -> Option<String> {
+        if let Some(cached) = self.lsp_pubkey_cache.get() {
+            return Some(cached.clone());
+        }
+        match self
+            .call_rpc::<Value, Value>(
+                "fnn-lsp",
+                &self.lsp_rpc_url,
+                "node_info",
+                Vec::new(),
+                HEALTH_RPC_TIMEOUT,
+            )
+            .await
+        {
+            Ok(val) => {
+                let raw = val
+                    .get("pubkey")
+                    .or_else(|| val.get("node_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(pk) = raw {
+                    let owned = pk.to_string();
+                    let _ = self.lsp_pubkey_cache.set(owned.clone());
+                    Some(owned)
+                } else {
+                    tracing::debug!(
+                        "fnn-lsp node_info omitted pubkey/node_id; omitting trampoline_hops"
+                    );
+                    None
+                }
+            }
+            Err(err) => {
+                let detail = redact_sensitive_text(&err.to_string());
+                tracing::debug!(
+                    error = %detail,
+                    "best-effort fnn-lsp node_info lookup failed; omitting trampoline_hops"
+                );
+                None
+            }
+        }
+    }
+
     async fn cancel_and_reconcile_rebalance_payment(&self, payment_hash: &str) -> bool {
         let _ = self
             .cancel_invoice_on_node_with_timeout(
@@ -401,6 +449,185 @@ impl FnnRpcClient {
         }
         false
     }
+
+    async fn execute_reverse_rebalance_leg(
+        &self,
+        amount_udt_base: u64,
+        trampoline_hops: Option<&[String]>,
+    ) -> Result<(), DomainError> {
+        let preimage = generate_random_bytes::<32>()?;
+        let payment_hash = format!("0x{}", sha256_hex(&*preimage));
+        let payment_preimage = Zeroizing::new(format!("0x{}", hex::encode(*preimage)));
+
+        let inv_req = NewRegularInvoiceRequest {
+            amount: to_hex_u64(amount_udt_base),
+            currency: &self.network_currency,
+            description: "KagiDrop circular reverse rebalance",
+            payment_preimage: payment_preimage.as_str(),
+            hash_algorithm: "sha256",
+            expiry: to_hex_u64(REBALANCE_INVOICE_EXPIRY_SECS),
+            final_expiry_delta: to_hex_u64(DEFAULT_FINAL_EXPIRY_DELTA_MS),
+            allow_mpp: true,
+            udt_type_script: &self.udt_type_script,
+        };
+
+        let inv_resp: NewInvoiceResponse = self
+            .call_rpc(
+                "fnn-buyer",
+                &self.buyer_rpc_url,
+                "new_invoice",
+                vec![inv_req],
+                DEFAULT_RPC_REQUEST_TIMEOUT,
+            )
+            .await?;
+
+        let invoice_addr = inv_resp.invoice_address.trim();
+        if invoice_addr.is_empty() {
+            return Err(DomainError::UpstreamRpc(
+                "[fnn-buyer] rebalance new_invoice returned empty invoice_address".to_string(),
+            ));
+        }
+
+        let fee_u128 = (u128::from(amount_udt_base) * u128::from(LSP_FEE_PPM))
+            .div_ceil(u128::from(PPM_DENOMINATOR));
+        let max_fee_amount = u64::try_from(fee_u128)
+            .unwrap_or(u64::MAX)
+            .saturating_add(REBALANCE_FEE_HEADROOM_BASE);
+        let max_fee_amount_hex = to_hex_u64(max_fee_amount);
+        let max_fee_rate_hex = to_hex_u64(DEFAULT_MAX_FEE_RATE_PPM);
+
+        let pay_req = SendPaymentRequest {
+            invoice: invoice_addr,
+            max_fee_amount: &max_fee_amount_hex,
+            max_fee_rate: &max_fee_rate_hex,
+            trampoline_hops,
+        };
+
+        let mut last_resp: Value = match self
+            .call_rpc(
+                "fnn-seller",
+                &self.seller_rpc_url,
+                "send_payment",
+                vec![pay_req],
+                DEFAULT_RPC_REQUEST_TIMEOUT,
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let _ = self
+                    .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let mut parsed = match parse_payment_result(&last_resp) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = self
+                    .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let deadline = Instant::now() + REBALANCE_POLL_TIMEOUT;
+        while parsed.status == FiberPaymentStatus::Inflight {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if self
+                    .cancel_and_reconcile_rebalance_payment(&payment_hash)
+                    .await
+                {
+                    return Ok(());
+                }
+                return Err(DomainError::UpstreamRpc(
+                    "[fnn-seller] circular reverse rebalance timed out while payment still inflight"
+                        .to_string(),
+                ));
+            }
+            tokio::time::sleep(REBALANCE_POLL_INTERVAL.min(remaining)).await;
+            let poll_budget = deadline.saturating_duration_since(Instant::now());
+            if poll_budget.is_zero() {
+                continue;
+            }
+            last_resp = match self
+                .call_rpc(
+                    "fnn-seller",
+                    &self.seller_rpc_url,
+                    "get_payment",
+                    vec![PaymentHashRequest {
+                        payment_hash: &payment_hash,
+                    }],
+                    poll_budget,
+                )
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if self
+                        .cancel_and_reconcile_rebalance_payment(&payment_hash)
+                        .await
+                    {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+            };
+            parsed = match parse_payment_result(&last_resp) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = self
+                        .cancel_invoice_on_node_with_timeout(
+                            "fnn-buyer",
+                            &self.buyer_rpc_url,
+                            &payment_hash,
+                            HEALTH_RPC_TIMEOUT,
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
+        }
+
+        if parsed.status == FiberPaymentStatus::Failed {
+            let _ = self
+                .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
+                .await;
+            let reason = last_resp
+                .get("failed_error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(redact_sensitive_text);
+            return Err(DomainError::UpstreamRpc(match reason {
+                Some(detail) => {
+                    format!("[fnn-seller] circular reverse rebalance payment failed: {detail}")
+                }
+                None => "[fnn-seller] circular reverse rebalance payment failed".to_string(),
+            }));
+        }
+
+        Ok(())
+    }
+}
+
+fn is_splittable_rebalance_route_error(err: &DomainError) -> bool {
+    let DomainError::UpstreamRpc(msg) = err else {
+        return false;
+    };
+    const SPLITTABLE_MARKERS: [&str; 6] = [
+        "PathFind error",
+        "Failed to build route",
+        "Insufficient balance",
+        "TlcAmountExceedLimit",
+        "TemporaryChannelFailure",
+        "TrampolineFailed",
+    ];
+    SPLITTABLE_MARKERS
+        .iter()
+        .any(|marker| msg.contains(marker))
 }
 
 #[async_trait]
@@ -523,12 +750,14 @@ impl FiberGateway for FnnRpcClient {
             ));
         }
 
+        let trampoline_hops = self.resolve_lsp_pubkey().await.map(|pk| vec![pk]);
         let max_fee_amount_hex = to_hex_u64(max_fee_amount);
         let max_fee_rate_hex = to_hex_u64(max_fee_rate);
         let req = SendPaymentRequest {
             invoice,
             max_fee_amount: &max_fee_amount_hex,
             max_fee_rate: &max_fee_rate_hex,
+            trampoline_hops: trampoline_hops.as_deref(),
         };
 
         let resp: Value = self
@@ -582,148 +811,56 @@ impl FiberGateway for FnnRpcClient {
             ));
         }
 
-        let preimage = generate_random_bytes::<32>()?;
-        let payment_hash = format!("0x{}", sha256_hex(&*preimage));
-        let payment_preimage = Zeroizing::new(format!("0x{}", hex::encode(*preimage)));
-
-        let inv_req = NewRegularInvoiceRequest {
-            amount: to_hex_u64(amount_udt_base),
-            currency: &self.network_currency,
-            description: "KagiDrop circular reverse rebalance",
-            payment_hash: &payment_hash,
-            payment_preimage: payment_preimage.as_str(),
-            hash_algorithm: "sha256",
-            expiry: to_hex_u64(REBALANCE_INVOICE_EXPIRY_SECS),
-            final_expiry_delta: to_hex_u64(DEFAULT_FINAL_EXPIRY_DELTA_MS),
-            udt_type_script: &self.udt_type_script,
-        };
-
-        let inv_resp: NewInvoiceResponse = self
-            .call_rpc(
-                "fnn-buyer",
-                &self.buyer_rpc_url,
-                "new_invoice",
-                vec![inv_req],
-                DEFAULT_RPC_REQUEST_TIMEOUT,
-            )
-            .await?;
-
-        let invoice_addr = inv_resp.invoice_address.trim();
-        if invoice_addr.is_empty() {
-            return Err(DomainError::UpstreamRpc(
-                "[fnn-buyer] rebalance new_invoice returned empty invoice_address".to_string(),
-            ));
-        }
-
-        let fee_u128 = (u128::from(amount_udt_base) * u128::from(LSP_FEE_PPM))
-            .div_ceil(u128::from(PPM_DENOMINATOR));
-        let max_fee_amount = u64::try_from(fee_u128)
-            .unwrap_or(u64::MAX)
-            .saturating_add(REBALANCE_FEE_HEADROOM_BASE);
-        let max_fee_amount_hex = to_hex_u64(max_fee_amount);
-        let max_fee_rate_hex = to_hex_u64(DEFAULT_MAX_FEE_RATE_PPM);
-
-        let pay_req = SendPaymentRequest {
-            invoice: invoice_addr,
-            max_fee_amount: &max_fee_amount_hex,
-            max_fee_rate: &max_fee_rate_hex,
-        };
-
-        let pay_resp: Value = match self
-            .call_rpc(
-                "fnn-seller",
-                &self.seller_rpc_url,
-                "send_payment",
-                vec![pay_req],
-                DEFAULT_RPC_REQUEST_TIMEOUT,
-            )
+        let trampoline_hops = self.resolve_lsp_pubkey().await.map(|pk| vec![pk]);
+        match self
+            .execute_reverse_rebalance_leg(amount_udt_base, trampoline_hops.as_deref())
             .await
         {
-            Ok(resp) => resp,
-            Err(err) => {
-                let _ = self
-                    .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
-                    .await;
-                return Err(err);
-            }
-        };
-
-        let mut parsed = match parse_payment_result(&pay_resp) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = self
-                    .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
-                    .await;
-                return Err(err);
-            }
-        };
-
-        let deadline = Instant::now() + REBALANCE_POLL_TIMEOUT;
-        while parsed.status == FiberPaymentStatus::Inflight {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                if self
-                    .cancel_and_reconcile_rebalance_payment(&payment_hash)
-                    .await
-                {
-                    return Ok(());
-                }
-                return Err(DomainError::UpstreamRpc(
-                    "[fnn-seller] circular reverse rebalance timed out while payment still inflight"
-                        .to_string(),
-                ));
-            }
-            tokio::time::sleep(REBALANCE_POLL_INTERVAL.min(remaining)).await;
-            let poll_budget = deadline.saturating_duration_since(Instant::now());
-            if poll_budget.is_zero() {
-                continue;
-            }
-            let poll_resp: Value = match self
-                .call_rpc(
-                    "fnn-seller",
-                    &self.seller_rpc_url,
-                    "get_payment",
-                    vec![PaymentHashRequest {
-                        payment_hash: &payment_hash,
-                    }],
-                    poll_budget,
-                )
-                .await
+            Ok(()) => return Ok(()),
+            Err(err)
+                if trampoline_hops.is_none()
+                    || !is_splittable_rebalance_route_error(&err)
+                    || amount_udt_base < 2 * MIN_REBALANCE_TRANCHE_UDT_BASE =>
             {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if self
-                        .cancel_and_reconcile_rebalance_payment(&payment_hash)
-                        .await
-                    {
-                        return Ok(());
-                    }
-                    return Err(err);
-                }
-            };
-            parsed = match parse_payment_result(&poll_resp) {
-                Ok(p) => p,
-                Err(err) => {
-                    let _ = self
-                        .cancel_invoice_on_node_with_timeout(
-                            "fnn-buyer",
-                            &self.buyer_rpc_url,
-                            &payment_hash,
-                            HEALTH_RPC_TIMEOUT,
-                        )
-                        .await;
-                    return Err(err);
-                }
-            };
+                return Err(err);
+            }
+            Err(err) => {
+                let detail = redact_sensitive_text(&err.to_string());
+                tracing::debug!(
+                    amount_udt_base,
+                    error = %detail,
+                    "single-shot trampoline reverse rebalance exceeded single-channel liquidity; splitting into tranches"
+                );
+            }
         }
 
-        if parsed.status == FiberPaymentStatus::Failed {
-            let _ = self
-                .cancel_invoice_on_node("fnn-buyer", &self.buyer_rpc_url, &payment_hash)
-                .await;
-            return Err(DomainError::UpstreamRpc(
-                "[fnn-seller] circular reverse rebalance payment failed".to_string(),
-            ));
+        let mut remaining = amount_udt_base;
+        let mut max_chunk = (amount_udt_base / 2).max(MIN_REBALANCE_TRANCHE_UDT_BASE);
+        let mut attempts = 0usize;
+
+        while remaining > 0 {
+            if attempts >= MAX_REBALANCE_TRANCHE_ATTEMPTS {
+                return Err(DomainError::UpstreamRpc(format!(
+                    "[fnn-seller] circular reverse rebalance exceeded {MAX_REBALANCE_TRANCHE_ATTEMPTS} tranche attempts with {remaining} base UDT remaining"
+                )));
+            }
+            attempts += 1;
+            let tranche = remaining.min(max_chunk);
+            match self
+                .execute_reverse_rebalance_leg(tranche, trampoline_hops.as_deref())
+                .await
+            {
+                Ok(()) => {
+                    remaining -= tranche;
+                }
+                Err(err)
+                    if is_splittable_rebalance_route_error(&err)
+                        && tranche >= 2 * MIN_REBALANCE_TRANCHE_UDT_BASE =>
+                {
+                    max_chunk = (tranche / 2).max(MIN_REBALANCE_TRANCHE_UDT_BASE);
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         Ok(())
@@ -755,11 +892,11 @@ struct NewRegularInvoiceRequest<'a> {
     amount: String,
     currency: &'a str,
     description: &'a str,
-    payment_hash: &'a str,
     payment_preimage: &'a str,
     hash_algorithm: &'a str,
     expiry: String,
     final_expiry_delta: String,
+    allow_mpp: bool,
     udt_type_script: &'a UdtTypeScript,
 }
 
@@ -784,6 +921,8 @@ struct SendPaymentRequest<'a> {
     invoice: &'a str,
     max_fee_amount: &'a str,
     max_fee_rate: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trampoline_hops: Option<&'a [String]>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1421,5 +1560,333 @@ mod tests {
             .strip_suffix("...[truncated]")
             .unwrap();
         assert!(detail_part.len() <= MAX_RPC_ERROR_BODY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn trampoline_hops_resolved_cached_and_hold_invoice_omits_allow_mpp() {
+        let udt = test_udt();
+        let lsp_info_calls = Arc::new(AtomicUsize::new(0));
+        let captured_buyer_pays = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured_hold_reqs = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+
+        let lsp_pk = "030fd8bf0df12f66723b8735029caba666ebae58f4185631ae69b277d3a6dad31a";
+
+        // 1. Mock LSP returning pubkey on node_info
+        let lsp_calls_clone = Arc::clone(&lsp_info_calls);
+        let lsp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lsp_addr = lsp_listener.local_addr().unwrap();
+        let lsp_app = Router::new().route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let lsp_calls_clone = Arc::clone(&lsp_calls_clone);
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "node_info" {
+                        lsp_calls_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "pubkey": lsp_pk }
+                        }));
+                    }
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "unsupported" }
+                    }))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(lsp_listener, lsp_app).await;
+        });
+
+        // 2. Mock Buyer capturing send_payment params
+        let pays_clone = Arc::clone(&captured_buyer_pays);
+        let buyer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let buyer_addr = buyer_listener.local_addr().unwrap();
+        let buyer_app = Router::new().route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let pays_clone = Arc::clone(&pays_clone);
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let params = req.pointer("/params/0").cloned().unwrap_or(Value::Null);
+                    pays_clone.lock().unwrap().push(params);
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "status": "Inflight" }
+                    }))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(buyer_listener, buyer_app).await;
+        });
+
+        // 3. Mock Seller capturing new_invoice params
+        let hold_clone = Arc::clone(&captured_hold_reqs);
+        let seller_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seller_addr = seller_listener.local_addr().unwrap();
+        let seller_app = Router::new().route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let hold_clone = Arc::clone(&hold_clone);
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let params = req.pointer("/params/0").cloned().unwrap_or(Value::Null);
+                    hold_clone.lock().unwrap().push(params);
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "invoice_address": "fibt1test_hold" }
+                    }))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(seller_listener, seller_app).await;
+        });
+
+        let client = FnnRpcClient::new(
+            format!("http://{buyer_addr}"),
+            format!("http://{lsp_addr}"),
+            format!("http://{seller_addr}"),
+            "Fibt",
+            udt.clone(),
+        )
+        .unwrap();
+
+        // Repeated buyer_send_payment calls include trampoline_hops and cache LSP node_info after 1 call
+        client
+            .buyer_send_payment("fibt1inv1", 10_000, 16)
+            .await
+            .unwrap();
+        client
+            .buyer_send_payment("fibt1inv2", 10_000, 16)
+            .await
+            .unwrap();
+        assert_eq!(lsp_info_calls.load(AtomicOrdering::SeqCst), 1);
+
+        {
+            let pays = captured_buyer_pays.lock().unwrap();
+            assert_eq!(pays.len(), 2);
+            for p in pays.iter() {
+                assert_eq!(p.get("trampoline_hops"), Some(&serde_json::json!([lsp_pk])));
+            }
+        }
+
+        // Hold Invoice creation omits allow_mpp and payment_preimage
+        client
+            .seller_new_hold_invoice(HoldInvoiceParams {
+                amount_udt_base: 95_000_000_000,
+                description: "test hold".to_string(),
+                payment_hash_hex: format!("0x{}", "ab".repeat(32)),
+                expiry_secs: 86_400,
+                final_expiry_delta_ms: DEFAULT_FINAL_EXPIRY_DELTA_MS,
+                udt_type_script: udt.clone(),
+            })
+            .await
+            .unwrap();
+        {
+            let holds = captured_hold_reqs.lock().unwrap();
+            assert_eq!(holds.len(), 1);
+            assert!(holds[0].get("allow_mpp").is_none());
+            assert!(holds[0].get("payment_preimage").is_none());
+        }
+
+        // When LSP returns -32601 on node_info, send_payment omits trampoline_hops
+        let unsupported_lsp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unsupported_addr = unsupported_lsp.local_addr().unwrap();
+        let unsupported_app = Router::new().route(
+            "/",
+            post(|axum::Json(req): axum::Json<Value>| async move {
+                let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "method not found" }
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(unsupported_lsp, unsupported_app).await;
+        });
+
+        let fallback_client = FnnRpcClient::new(
+            format!("http://{buyer_addr}"),
+            format!("http://{unsupported_addr}"),
+            format!("http://{seller_addr}"),
+            "Fibt",
+            udt,
+        )
+        .unwrap();
+        fallback_client
+            .buyer_send_payment("fibt1inv3", 10_000, 16)
+            .await
+            .unwrap();
+        let pays = captured_buyer_pays.lock().unwrap();
+        assert_eq!(pays.len(), 3);
+        assert!(pays[2].get("trampoline_hops").is_none());
+    }
+
+    #[tokio::test]
+    async fn trampoline_rebalance_splits_into_tranches_when_single_shot_exceeds_channel_liquidity() {
+        let udt = test_udt();
+        let lsp_pk = "030fd8bf0df12f66723b8735029caba666ebae58f4185631ae69b277d3a6dad31a";
+        let invoice_amounts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<String, u64>::new()));
+        let succeeded_amounts = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let cancelled_count = Arc::new(AtomicUsize::new(0));
+        let inv_seq = Arc::new(AtomicUsize::new(0));
+
+        // 1. Mock LSP returning pubkey
+        let lsp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lsp_addr = lsp_listener.local_addr().unwrap();
+        let lsp_app = Router::new().route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| async move {
+                let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "node_info" {
+                    return axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "pubkey": lsp_pk }
+                    }));
+                }
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "unsupported" }
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(lsp_listener, lsp_app).await;
+        });
+
+        // 2. Mock Buyer issuing regular invoices and tracking cancels
+        let buyer_amounts = Arc::clone(&invoice_amounts);
+        let buyer_cancels = Arc::clone(&cancelled_count);
+        let buyer_seq = Arc::clone(&inv_seq);
+        let buyer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let buyer_addr = buyer_listener.local_addr().unwrap();
+        let buyer_app = Router::new().route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let buyer_amounts = Arc::clone(&buyer_amounts);
+                let buyer_cancels = Arc::clone(&buyer_cancels);
+                let buyer_seq = Arc::clone(&buyer_seq);
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "new_invoice" => {
+                            let amt = req
+                                .pointer("/params/0/amount")
+                                .and_then(parse_value_u64)
+                                .unwrap();
+                            let n = buyer_seq.fetch_add(1, AtomicOrdering::SeqCst);
+                            let addr = format!("fibt1rev_{n}");
+                            buyer_amounts.lock().unwrap().insert(addr.clone(), amt);
+                            axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "invoice_address": addr }
+                            }))
+                        }
+                        "cancel_invoice" => {
+                            buyer_cancels.fetch_add(1, AtomicOrdering::SeqCst);
+                            axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            }))
+                        }
+                        _ => axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "unsupported" }
+                        })),
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(buyer_listener, buyer_app).await;
+        });
+
+        // 3. Mock Seller failing > 500_000_000 with PathFind error and succeeding <= 500_000_000
+        let seller_amounts = Arc::clone(&invoice_amounts);
+        let seller_paid = Arc::clone(&succeeded_amounts);
+        let seller_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seller_addr = seller_listener.local_addr().unwrap();
+        let seller_app = Router::new().route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let seller_amounts = Arc::clone(&seller_amounts);
+                let seller_paid = Arc::clone(&seller_paid);
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "send_payment" {
+                        let inv = req
+                            .pointer("/params/0/invoice")
+                            .and_then(Value::as_str)
+                            .unwrap();
+                        let hops = req.pointer("/params/0/trampoline_hops").cloned();
+                        assert_eq!(hops, Some(serde_json::json!([lsp_pk])));
+                        let amt = *seller_amounts.lock().unwrap().get(inv).unwrap();
+                        if amt > 500_000_000 {
+                            return axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Build payment route error: Failed to build route, PathFind error: no path found"
+                                }
+                            }));
+                        }
+                        seller_paid.lock().unwrap().push(amt);
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "payment_hash": format!("0x{}", "cd".repeat(32)),
+                                "status": "Success",
+                                "fee": "0x1",
+                                "payment_preimage": format!("0x{}", "ef".repeat(32)),
+                            }
+                        }));
+                    }
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "unsupported" }
+                    }))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(seller_listener, seller_app).await;
+        });
+
+        let client = FnnRpcClient::new(
+            format!("http://{buyer_addr}"),
+            format!("http://{lsp_addr}"),
+            format!("http://{seller_addr}"),
+            "Fibt",
+            udt,
+        )
+        .unwrap();
+
+        client.execute_reverse_rebalance(800_000_000).await.unwrap();
+
+        let paid = succeeded_amounts.lock().unwrap().clone();
+        assert_eq!(paid, vec![400_000_000, 400_000_000]);
+        assert_eq!(paid.iter().sum::<u64>(), 800_000_000);
+        assert_eq!(cancelled_count.load(AtomicOrdering::SeqCst), 1);
     }
 }

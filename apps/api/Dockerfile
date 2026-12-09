@@ -17,7 +17,10 @@ RUN mkdir -p src \
 
 COPY apps/api/migrations ./migrations
 COPY apps/api/src ./src
-RUN cargo build --release --locked --bin kagidrop-api
+RUN rm -rf target/release/kagidrop-api* target/release/deps/kagidrop-api* target/release/deps/kagidrop_api* target/release/deps/libkagidrop_api* target/release/.fingerprint/kagidrop-api-* target/release/.fingerprint/kagidrop_api-* \
+    && touch src/lib.rs src/main.rs \
+    && cargo build --release --locked --bin kagidrop-api \
+    && test "$(wc -c < target/release/kagidrop-api)" -gt 2000000
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 

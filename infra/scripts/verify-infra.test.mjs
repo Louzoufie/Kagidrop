@@ -170,6 +170,24 @@ test("init-fiber-devnet.sh embedded Node YAML builder validates hex hashes and e
   assert.match(okRes.stdout, /out_point:/);
   assert.match(okRes.stdout, /udt_whitelist:/);
 
+  const devnetRes = spawnSync(process.execPath, ["--input-type=module", "-e", scriptSrc], {
+    env: {
+      ...process.env,
+      UDT_TYPE_SCRIPT_JSON: "",
+      FIBER_SCRIPTS_HASH_TYPE: "data2",
+      FIBER_AUTH_TX_HASH: "0x" + "77".repeat(32),
+      FIBER_AUTH_INDEX: "0x5",
+      CKB_SECP256K1_DEP_GROUP_TX_HASH: "0x" + "88".repeat(32),
+      CKB_SECP256K1_DEP_GROUP_INDEX: "0x0",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(devnetRes.status, 0, `Expected devnet overrides exit 0, stderr: ${devnetRes.stderr}`);
+  assert.match(devnetRes.stdout, /hash_type:\s*"data2"/);
+  assert.match(devnetRes.stdout, /- name:\s*Secp256k1Lock/);
+  assert.match(devnetRes.stdout, /dep_type:\s*dep_group/);
+  assert.match(devnetRes.stdout, new RegExp("0x" + "77".repeat(32)));
+
   writeFileSync(tempEnvPath, validEnv.replace("0x" + "22".repeat(32), "0x" + "00".repeat(32)), "utf8");
   const zeroRes = spawnSync(process.execPath, ["--input-type=module", "-e", scriptSrc], {
     env: { ...process.env, FIBER_FUNDING_LOCK_CODE_HASH: "" },

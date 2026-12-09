@@ -399,6 +399,19 @@ export function sumLocalBalance(channels, udtTypeScript = null) {
   return total;
 }
 
+export function sumAvailableLocalBalance(channels, udtTypeScript = null) {
+  let total = 0n;
+  for (const ch of filterReadyUdtChannels(channels, udtTypeScript)) {
+    const local = parseHexBigInt(ch.local_balance ?? "0x0", `channel ${ch.channel_id} local_balance`);
+    const offeredTlc = parseHexBigInt(
+      ch.offered_tlc_balance ?? "0x0",
+      `channel ${ch.channel_id} offered_tlc_balance`,
+    );
+    total += local - offeredTlc;
+  }
+  return total;
+}
+
 export async function pollUntil(checkFn, { timeoutMs, intervalMs, label }) {
   const deadline = Date.now() + timeoutMs;
   let lastError = null;
@@ -777,7 +790,7 @@ export async function runDay1RpcGate(env = process.env) {
   // Check #6: Cancel auto-refund (verify debit while Inflight/Received BEFORE cancel, then 100% restoration)
   const rawBuyerChannelsBefore = await listChannels("fnn-buyer", config.buyerRpcUrl, config.rpcTimeoutMs);
   const buyerChannelsBefore = filterReadyUdtChannels(rawBuyerChannelsBefore, config.udtTypeScript);
-  const buyerBeforeTotal = sumLocalBalance(buyerChannelsBefore, config.udtTypeScript);
+  const buyerBeforeTotal = sumAvailableLocalBalance(buyerChannelsBefore, config.udtTypeScript);
   const expectedDebitBase = config.testAmountBase + expectedFeeBase;
 
   const secret2 = generateSecretPair();
@@ -829,7 +842,7 @@ export async function runDay1RpcGate(env = process.env) {
       async () => {
         const rawInflight = await listChannels("fnn-buyer", config.buyerRpcUrl, config.rpcTimeoutMs);
         lastBuyerChannelsInflight = filterReadyUdtChannels(rawInflight, config.udtTypeScript);
-        buyerInflightTotal = sumLocalBalance(lastBuyerChannelsInflight, config.udtTypeScript);
+        buyerInflightTotal = sumAvailableLocalBalance(lastBuyerChannelsInflight, config.udtTypeScript);
         return buyerInflightTotal === buyerBeforeTotal - expectedDebitBase
           ? { done: true, value: true }
           : { done: false };
@@ -841,6 +854,13 @@ export async function runDay1RpcGate(env = process.env) {
       },
     );
   } catch (err) {
+    await callRpc(
+      "fnn-seller",
+      config.sellerRpcUrl,
+      "cancel_invoice",
+      [{ payment_hash: secret2.paymentHashHex }],
+      config.rpcTimeoutMs,
+    ).catch(() => {});
     if (err instanceof UnreachableRpcError) {
       throw err;
     }
@@ -867,7 +887,7 @@ export async function runDay1RpcGate(env = process.env) {
       async () => {
         const rawAfter = await listChannels("fnn-buyer", config.buyerRpcUrl, config.rpcTimeoutMs);
         lastBuyerChannelsAfter = filterReadyUdtChannels(rawAfter, config.udtTypeScript);
-        buyerAfterTotal = sumLocalBalance(lastBuyerChannelsAfter, config.udtTypeScript);
+        buyerAfterTotal = sumAvailableLocalBalance(lastBuyerChannelsAfter, config.udtTypeScript);
         return buyerAfterTotal === buyerBeforeTotal ? { done: true, value: true } : { done: false };
       },
       {

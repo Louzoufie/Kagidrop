@@ -449,14 +449,19 @@ function checkComposeFiles(repoRoot, errors) {
     if (!clean.includes("FIBER_CHAIN: testnet")) {
       errors.push("infra/docker-compose.fiber.yml must hard-pin FIBER_CHAIN: testnet");
     }
-    if (!clean.includes("RPC_LISTENING_ADDR: 0.0.0.0:8227")) {
-      errors.push("infra/docker-compose.fiber.yml must set RPC_LISTENING_ADDR: 0.0.0.0:8227");
+    for (const node of ["fnn-buyer", "fnn-lsp", "fnn-seller"]) {
+      if (!clean.includes(`RPC_LISTENING_ADDR: ${node}:8227`)) {
+        errors.push(`infra/docker-compose.fiber.yml must set RPC_LISTENING_ADDR: ${node}:8227`);
+      }
+    }
+    if (clean.includes("RPC_LISTENING_ADDR: 0.0.0.0:8227")) {
+      errors.push("infra/docker-compose.fiber.yml must not set RPC_LISTENING_ADDR: 0.0.0.0:8227 without biscuit_public_key");
     }
     if (!clean.includes("CKB_NODE_RPC_URL: http://ckb-devnet:8114")) {
       errors.push("infra/docker-compose.fiber.yml must set CKB_NODE_RPC_URL: http://ckb-devnet:8114");
     }
-    if (!/FIBER_BOOTNODE_ADDRS:\s*""/.test(clean)) {
-      errors.push('infra/docker-compose.fiber.yml must set FIBER_BOOTNODE_ADDRS: ""');
+    if (/FIBER_BOOTNODE_ADDRS:\s*""/.test(clean)) {
+      errors.push('infra/docker-compose.fiber.yml must not pass empty FIBER_BOOTNODE_ADDRS: ""');
     }
     if (clean.includes("FIBER_RPC_LISTENING_ADDR") || /\bCKB_RPC_URL\b/.test(clean)) {
       errors.push("infra/docker-compose.fiber.yml must not use obsolete FIBER_RPC_LISTENING_ADDR / CKB_RPC_URL env vars");
@@ -464,12 +469,15 @@ function checkComposeFiles(repoRoot, errors) {
     if (/^\s*ports\s*:/m.test(clean)) {
       errors.push("infra/docker-compose.fiber.yml must NOT expose any host ports on ckb-devnet or fnn-*");
     }
-    if (!clean.includes("fnn-cli") || !clean.includes("http://127.0.0.1:8227")) {
-      errors.push("infra/docker-compose.fiber.yml fnn-* healthcheck must use fnn-cli -u http://127.0.0.1:8227 info");
+    if (!clean.includes("fnn-cli") || !clean.includes("RPC_LISTENING_ADDR")) {
+      errors.push("infra/docker-compose.fiber.yml fnn-* healthcheck must use fnn-cli against RPC_LISTENING_ADDR");
     }
     const fnnCommonMatch = clean.match(/x-fnn-common:[\s\S]*?(?=\nservices:)/);
     if (!fnnCommonMatch || fnnCommonMatch[0].includes("curl")) {
       errors.push("infra/docker-compose.fiber.yml fnn-* healthcheck must not invoke absent curl binary");
+    }
+    if (/\bcurl\b/.test(clean)) {
+      errors.push("infra/docker-compose.fiber.yml must not invoke absent curl binary in ckb-devnet or fnn-*");
     }
     if (!clean.includes("kagidrop_net") || !/external:\s*true/.test(clean)) {
       errors.push("infra/docker-compose.fiber.yml must use external kagidrop_net");

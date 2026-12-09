@@ -594,10 +594,9 @@ async fn handle_trio_rpc(
                 Ok(v) if v > 0 => v,
                 _ => return rpc_err(id, -32602, "invalid amount"),
             };
-            let ph = match normalize_0x_hash32(params.get("payment_hash")) {
-                Ok(v) => v,
-                Err(e) => return rpc_err(id, -32602, e),
-            };
+            if params.get("payment_hash").is_some() && params.get("payment_preimage").is_some() {
+                return rpc_err(id, -32000, "Both payment_hash and payment_preimage are set");
+            }
             let preimage_hex = match normalize_0x_hash32(params.get("payment_preimage")) {
                 Ok(v) => v,
                 Err(e) => return rpc_err(id, -32602, e),
@@ -605,9 +604,7 @@ async fn handle_trio_rpc(
             let Ok(preimage_bytes) = hex::decode(&preimage_hex) else {
                 return rpc_err(id, -32602, "invalid payment_preimage hex");
             };
-            if sha256_hex(&preimage_bytes) != ph {
-                return rpc_err(id, -32602, "payment_preimage SHA-256 mismatch");
-            }
+            let ph = sha256_hex(&preimage_bytes);
             let invoice_address = format!("fib1rev_{}", &ph[..16]);
             guard
                 .buyer_hash_by_invoice

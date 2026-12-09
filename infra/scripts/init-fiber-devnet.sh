@@ -46,6 +46,12 @@ CONFIG_YAML="$(docker run --rm \
   -e "FIBER_COMMITMENT_LOCK_CODE_HASH=${FIBER_COMMITMENT_LOCK_CODE_HASH:-}" \
   -e "UDT_CELL_DEP_TX_HASH=${UDT_CELL_DEP_TX_HASH:-}" \
   -e "UDT_CELL_DEP_INDEX=${UDT_CELL_DEP_INDEX:-}" \
+  -e "FIBER_SCRIPTS_HASH_TYPE=${FIBER_SCRIPTS_HASH_TYPE:-}" \
+  -e "FIBER_AUTH_TX_HASH=${FIBER_AUTH_TX_HASH:-}" \
+  -e "FIBER_AUTH_INDEX=${FIBER_AUTH_INDEX:-}" \
+  -e "CKB_SECP256K1_DEP_GROUP_TX_HASH=${CKB_SECP256K1_DEP_GROUP_TX_HASH:-}" \
+  -e "CKB_SECP256K1_DEP_GROUP_INDEX=${CKB_SECP256K1_DEP_GROUP_INDEX:-}" \
+  -e "CKB_SECP256K1_CODE_HASH=${CKB_SECP256K1_CODE_HASH:-}" \
   "${NODE_ALPINE_IMAGE}" \
   node --input-type=module -e '
     import { readFileSync } from "node:fs";
@@ -84,8 +90,17 @@ CONFIG_YAML="$(docker run --rm \
       return val.toLowerCase();
     };
 
-    const requireHexIndex = (key) => {
-      const val = pick(key) || "0x0";
+    const requireOptionalNonZeroHash = (key) => {
+      const val = pick(key);
+      if (!val) return "";
+      if (!HEX64_RE.test(val) || val.toLowerCase() === ZERO_HASH) {
+        throw new Error(`${key} must be a non-zero 0x + 64-hex hash in ${"/tmp/kagidrop.env"}`);
+      }
+      return val.toLowerCase();
+    };
+
+    const requireHexIndex = (key, fallback = "0x0") => {
+      const val = pick(key) || fallback;
       if (!HEX_U32_RE.test(val)) {
         throw new Error(`${key} must be 0x-prefixed hex integer, got "${val}"`);
       }
@@ -122,7 +137,34 @@ CONFIG_YAML="$(docker run --rm \
     const udtCellDepTxHash = requireNonZeroHash("UDT_CELL_DEP_TX_HASH");
     const udtCellDepIdx = requireHexIndex("UDT_CELL_DEP_INDEX");
 
+    const scriptsHashType = (pick("FIBER_SCRIPTS_HASH_TYPE") || "type").toLowerCase();
+    if (!["type", "data", "data1", "data2"].includes(scriptsHashType)) {
+      throw new Error(`Invalid FIBER_SCRIPTS_HASH_TYPE "${scriptsHashType}"`);
+    }
+    const authTxHash = requireOptionalNonZeroHash("FIBER_AUTH_TX_HASH");
+    const authIdx = requireHexIndex("FIBER_AUTH_INDEX", "0x5");
+    const secpDepGroupTxHash = requireOptionalNonZeroHash("CKB_SECP256K1_DEP_GROUP_TX_HASH");
+    const secpDepGroupIdx = requireHexIndex("CKB_SECP256K1_DEP_GROUP_INDEX", "0x0");
+    const secpCodeHash = (
+      pick("CKB_SECP256K1_CODE_HASH") ||
+      "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8"
+    ).toLowerCase();
+    if (!HEX64_RE.test(secpCodeHash) || secpCodeHash === ZERO_HASH) {
+      throw new Error("CKB_SECP256K1_CODE_HASH must be a non-zero 0x + 64-hex hash");
+    }
+
     const q = (v) => JSON.stringify(v);
+    const pushAuthDep = (lines) => {
+      if (!authTxHash) return;
+      lines.push(
+        "        - cell_dep:",
+        "            out_point:",
+        `              tx_hash: ${q(authTxHash)}`,
+        `              index: ${q(authIdx)}`,
+        "            dep_type: code",
+      );
+    };
+
     const lines = [
       "fiber:",
       `  listening_addr: ${q("/ip4/0.0.0.0/tcp/8228")}`,
@@ -134,7 +176,7 @@ CONFIG_YAML="$(docker run --rm \
       "    - name: FundingLock",
       "      script:",
       `        code_hash: ${q(fundingCodeHash)}`,
-      `        hash_type: ${q("type")}`,
+      `        hash_type: ${q(scriptsHashType)}`,
       `        args: ${q("0x")}`,
       "      cell_deps:",
       "        - cell_dep:",
@@ -142,10 +184,13 @@ CONFIG_YAML="$(docker run --rm \
       `              tx_hash: ${q(fundingTxHash)}`,
       `              index: ${q(fundingIdx)}`,
       "            dep_type: code",
+    ];
+    pushAuthDep(lines);
+    lines.push(
       "    - name: CommitmentLock",
       "      script:",
       `        code_hash: ${q(commitmentCodeHash)}`,
-      `        hash_type: ${q("type")}`,
+      `        hash_type: ${q(scriptsHashType)}`,
       `        args: ${q("0x")}`,
       "      cell_deps:",
       "        - cell_dep:",
@@ -153,8 +198,26 @@ CONFIG_YAML="$(docker run --rm \
       `              tx_hash: ${q(commitmentTxHash)}`,
       `              index: ${q(commitmentIdx)}`,
       "            dep_type: code",
+    );
+    pushAuthDep(lines);
+    if (secpDepGroupTxHash) {
+      lines.push(
+        "    - name: Secp256k1Lock",
+        "      script:",
+        `        code_hash: ${q(secpCodeHash)}`,
+        `        hash_type: ${q("type")}`,
+        `        args: ${q("0x")}`,
+        "      cell_deps:",
+        "        - cell_dep:",
+        "            out_point:",
+        `              tx_hash: ${q(secpDepGroupTxHash)}`,
+        `              index: ${q(secpDepGroupIdx)}`,
+        "            dep_type: dep_group",
+      );
+    }
+    lines.push(
       "rpc:",
-      `  listening_addr: ${q("0.0.0.0:8227")}`,
+      `  listening_addr: ${q("127.0.0.1:8227")}`,
       "ckb:",
       `  rpc_url: ${q("http://ckb-devnet:8114")}`,
       "  udt_whitelist:",
@@ -175,7 +238,7 @@ CONFIG_YAML="$(docker run --rm \
       "  - rpc",
       "  - ckb",
       "",
-    ];
+    );
     process.stdout.write(lines.join("\n"));
 ')"
 
