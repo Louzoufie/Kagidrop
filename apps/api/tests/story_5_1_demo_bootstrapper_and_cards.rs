@@ -51,6 +51,17 @@ use kagidrop_api::workers::demo_bootstrapper::{
 use kagidrop_api::workers::settlement_watcher::SettlementWatcher;
 use kagidrop_api::workers::ttl_sweeper::TtlSweeper;
 
+fn try_decrement_nonzero(counter: &AtomicUsize) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
 fn base_env() -> HashMap<String, String> {
     let key = test_signing_key();
     let pubkey = hex::encode(key.verifying_key().to_bytes());
@@ -450,11 +461,7 @@ async fn task2_bundled_fixtures_pass_anti_bomb_preview_and_bootstrapper_reconcil
             &self,
             params: HoldInvoiceParams,
         ) -> Result<HoldInvoiceCreated, DomainError> {
-            if self
-                .fail_first_n
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-                .is_ok()
-            {
+            if try_decrement_nonzero(&self.fail_first_n) {
                 return Err(DomainError::UpstreamRpc("transient fnn error".to_string()));
             }
             self.inner.seller_new_hold_invoice(params).await
@@ -1668,11 +1675,7 @@ async fn patch_demo_bootstrapper_contention_partial_cap_shutdown_and_spawn_retry
     #[async_trait::async_trait]
     impl FiberGateway for FailFirstGateway {
         async fn seller_new_hold_invoice(&self, params: HoldInvoiceParams) -> Result<HoldInvoiceCreated, DomainError> {
-            if self
-                .fail_first_n
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-                .is_ok()
-            {
+            if try_decrement_nonzero(&self.fail_first_n) {
                 return Err(DomainError::UpstreamRpc("transient slot 0 fail".to_string()));
             }
             self.inner.seller_new_hold_invoice(params).await
