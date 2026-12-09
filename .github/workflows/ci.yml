@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  infra-checks:
+    name: Infra & Fiber Script Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify infra & 8 GB envelope contracts
+        run: node infra/scripts/verify-infra.mjs
+
+      - name: Run infra unit test suite
+        run: >
+          node --test
+          infra/scripts/verify-infra.test.mjs
+          infra/scripts/day1-rpc-gate.test.mjs
+          infra/scripts/stress-15-drops.test.mjs
+
+  web-checks:
+    name: Web Typecheck, Unit Tests & CSP Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci --no-audit --no-fund
+
+      - name: TypeScript check
+        working-directory: apps/web
+        run: npm run typecheck
+
+      - name: Run web unit tests
+        working-directory: apps/web
+        run: npm test
+
+      - name: Production Next.js build
+        working-directory: apps/web
+        env:
+          KAGIDROP_ENV: production
+          NEXT_PUBLIC_WORKER_PUBKEY_ED25519: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          EXPECTED_WORKER_PUBKEY_ED25519: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        run: npm run build
+
+      - name: Verify standalone SSR & per-request CSP nonces
+        working-directory: apps/web
+        env:
+          KAGIDROP_ENV: production
+          NEXT_PUBLIC_WORKER_PUBKEY_ED25519: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          EXPECTED_WORKER_PUBKEY_ED25519: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          VERIFY_BASE_URL: http://127.0.0.1:13001
+        run: |
+          set -euo pipefail
+          PORT=13001 HOSTNAME=127.0.0.1 node scripts/start-playwright-web.mjs >/tmp/web-csp-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true' EXIT
+          npm run verify:csp
+
+  api-checks:
+    name: Rust Clippy & API Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake build-essential pkg-config
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/api -> target
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --manifest-path apps/api/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path apps/api/Cargo.toml --lib
+
+      - name: Run Rust integration tests
+        run: cargo test --manifest-path apps/api/Cargo.toml --tests -- --test-threads=1
+
+  e2e-chromium:
+    name: Playwright E2E (Chromium Desktop & Mobile)
+    runs-on: ubuntu-latest
+    needs: [web-checks]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Playwright Chromium & OS deps
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+
+      - name: Build Next.js standalone for Playwright
+        working-directory: apps/web
+        env:
+          KAGIDROP_ENV: development
+          NEXT_PUBLIC_WORKER_PUBKEY_ED25519: 8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c
+        run: npm run build
+
+      - name: Run Chromium Desktop & Mobile E2E suite
+        working-directory: apps/web
+        run: >
+          npx playwright test
+          --project=chromium-desktop
+          --project=chromium-mobile
+          e2e/global-shell.spec.ts
+          e2e/seller-studio.spec.ts
+          e2e/buyer-vault.spec.ts
+          e2e/dashboard.spec.ts
+          e2e/a11y-mobile-polish.spec.ts
+          e2e/webcrypto-benchmark.spec.ts
+
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-artifacts
+          path: |
+            apps/web/playwright-report
+            apps/web/test-results
+          retention-days: 7

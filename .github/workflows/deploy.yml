@@ -1,0 +1,284 @@
+name: Deploy Production
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      component:
+        description: Which component(s) to build and roll out
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - api
+          - web
+          - infra
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Hermes Production VPS
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    environment:
+      name: production
+      url: https://kagidrop.duckdns.org
+    steps:
+      - name: Checkout exact verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
+
+      - name: Validate required deployment secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for var_name in VPS_HOST VPS_USER VPS_SSH_KEY VPS_SSH_KNOWN_HOSTS; do
+            if [ -z "${!var_name:-}" ]; then
+              echo "::error::Missing required GitHub Actions secret: $var_name"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Pre-deploy infra contract gate
+        run: node infra/scripts/verify-infra.mjs
+
+      - name: Configure pinned SSH key & known_hosts
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$VPS_SSH_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Package strict allowlist artifacts (zero secrets / zero BMAD / zero tests)
+        env:
+          TARGET_COMPONENT: ${{ inputs.component || 'all' }}
+        run: |
+          set -euo pipefail
+          rm -f /tmp/infra.tar.gz /tmp/api.tar.gz /tmp/web.tar.gz
+          if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "infra" ]; then
+            tar -czf /tmp/infra.tar.gz \
+              --exclude='*.test.mjs' \
+              infra/docker-compose.yml \
+              infra/docker-compose.shared-nginx.yml \
+              infra/docker-compose.fiber.yml \
+              infra/nginx/kagidrop.conf.template \
+              infra/systemd \
+              infra/scripts
+          fi
+          if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "api" ]; then
+            tar -czf /tmp/api.tar.gz \
+              apps/api/Cargo.toml \
+              apps/api/Cargo.lock \
+              apps/api/Dockerfile \
+              apps/api/src \
+              apps/api/migrations
+          fi
+          if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "web" ]; then
+            tar -czf /tmp/web.tar.gz \
+              --exclude='*.test.ts' \
+              --exclude='*.test.tsx' \
+              apps/web/Dockerfile \
+              apps/web/package.json \
+              apps/web/package-lock.json \
+              apps/web/next.config.ts \
+              apps/web/next-env.d.ts \
+              apps/web/postcss.config.mjs \
+              apps/web/tsconfig.json \
+              apps/web/public \
+              apps/web/scripts \
+              apps/web/src
+          fi
+
+      - name: Upload allowlist tarballs and roll out on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          TARGET_COMPONENT: ${{ inputs.component || 'all' }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -i "$HOME/.ssh/deploy_key")
+          REMOTE_DIR="$(ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" 'mktemp -d /tmp/kagidrop-ci-deploy-XXXXXX')"
+          upload_files=()
+          for f in /tmp/infra.tar.gz /tmp/api.tar.gz /tmp/web.tar.gz; do
+            if [ -f "$f" ]; then
+              upload_files+=("$f")
+            fi
+          done
+          scp "${SSH_OPTS[@]}" "${upload_files[@]}" "$VPS_USER@$VPS_HOST:$REMOTE_DIR/"
+
+          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" "DEPLOY_DIR='$REMOTE_DIR' TARGET_COMPONENT='$TARGET_COMPONENT' bash -s" <<'REMOTE_SCRIPT'
+          set -euo pipefail
+          trap 'rm -rf "$DEPLOY_DIR"' EXIT
+
+          services=()
+
+          if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "infra" ]; then
+            tar -xzf "$DEPLOY_DIR/infra.tar.gz" -C /opt/kagidrop
+            chmod +x /opt/kagidrop/infra/scripts/*.sh
+            chmod 600 /opt/kagidrop/.env
+            services=(kagidrop-api kagidrop-web)
+          fi
+
+          if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "api" ]; then
+            mkdir -p "$DEPLOY_DIR/api"
+            tar -xzf "$DEPLOY_DIR/api.tar.gz" -C "$DEPLOY_DIR/api"
+            cd "$DEPLOY_DIR/api"
+            DOCKER_BUILDKIT=0 docker build -f apps/api/Dockerfile -t kagidrop-api:release .
+            services+=(kagidrop-api)
+          fi
+
+          if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "web" ]; then
+            mkdir -p "$DEPLOY_DIR/web"
+            tar -xzf "$DEPLOY_DIR/web.tar.gz" -C "$DEPLOY_DIR/web"
+            PUBKEY_NEXT="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          val = ""
+          for line in Path("/opt/kagidrop/.env").read_text(encoding="utf-8").splitlines():
+              if line.startswith("NEXT_PUBLIC_WORKER_PUBKEY_ED25519="):
+                  val = line.split("=", 1)[1].strip()
+                  break
+          assert re.fullmatch(r"[0-9a-f]{64}", val), "Invalid NEXT_PUBLIC_WORKER_PUBKEY_ED25519 in .env"
+          print(val)
+          PY
+          )"
+            PUBKEY_EXPECTED="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          val = ""
+          for line in Path("/opt/kagidrop/.env").read_text(encoding="utf-8").splitlines():
+              if line.startswith("EXPECTED_WORKER_PUBKEY_ED25519="):
+                  val = line.split("=", 1)[1].strip()
+                  break
+          assert re.fullmatch(r"[0-9a-f]{64}", val), "Invalid EXPECTED_WORKER_PUBKEY_ED25519 in .env"
+          print(val)
+          PY
+          )"
+            cd "$DEPLOY_DIR/web"
+            DOCKER_BUILDKIT=0 docker build -f apps/web/Dockerfile \
+              --build-arg NEXT_PUBLIC_WORKER_PUBKEY_ED25519="$PUBKEY_NEXT" \
+              --build-arg EXPECTED_WORKER_PUBKEY_ED25519="$PUBKEY_EXPECTED" \
+              --build-arg KAGIDROP_ENV=production \
+              -t kagidrop-web:release .
+            services+=(kagidrop-web)
+          fi
+
+          unique_services=($(printf '%s\n' "${services[@]}" | awk '!seen[$0]++'))
+          if [ "${#unique_services[@]}" -gt 0 ]; then
+            cd /opt/kagidrop
+            docker compose --env-file /opt/kagidrop/.env \
+              -f infra/docker-compose.yml \
+              -f infra/docker-compose.shared-nginx.yml \
+              up -d --no-build --force-recreate --wait "${unique_services[@]}"
+          fi
+
+          docker image prune -f >/dev/null || true
+          REMOTE_SCRIPT
+
+      - name: Verify live HTTPS security headers, CSP nonces & API health
+        run: |
+          node --input-type=module - <<'NODE'
+          import assert from "node:assert/strict";
+
+          const base = "https://kagidrop.duckdns.org";
+
+          async function checkHome() {
+            const res = await fetch(`${base}/`);
+            assert.equal(res.status, 200, `GET / returned ${res.status}`);
+            assert.equal(res.headers.get("server"), null, "Server header leaked");
+            assert.equal(res.headers.get("x-powered-by"), null, "X-Powered-By header leaked");
+            assert.ok(
+              (res.headers.get("strict-transport-security") || "").includes("max-age="),
+              "Missing HSTS header"
+            );
+            assert.equal(res.headers.get("x-frame-options"), "DENY");
+            assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+            const csp = res.headers.get("content-security-policy") || "";
+            const m = csp.match(/'nonce-([^']+)'/);
+            assert.ok(m && m[1].length >= 16, `Invalid CSP nonce header: ${csp}`);
+            return m[1];
+          }
+
+          const n1 = await checkHome();
+          const n2 = await checkHome();
+          assert.notEqual(n1, n2, "Consecutive requests reused CSP nonce");
+
+          const cfgRes = await fetch(`${base}/api/config`);
+          assert.equal(cfgRes.status, 200, `GET /api/config returned ${cfgRes.status}`);
+          const cfg = await cfgRes.json();
+          assert.equal(cfg.network_currency, "Fibt");
+
+          let tel = null;
+          for (let attempt = 1; attempt <= 6; attempt += 1) {
+            const telRes = await fetch(`${base}/api/dashboard/telemetry`);
+            if (telRes.status === 200) {
+              const raw = await telRes.text();
+              const lower = raw.toLowerCase();
+              for (const leak of ["payment_preimage", "preimage_hex", "seller_token", "salt_b64url", "#s="]) {
+                assert.equal(lower.includes(leak), false, `Secret marker ${leak} leaked in telemetry`);
+              }
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed.nodes) && parsed.nodes.length === 3 && parsed.nodes.every((n) => n.online === true)) {
+                tel = parsed;
+                break;
+              }
+            }
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+          assert.ok(tel, "Telemetry did not report all 3 Fiber nodes online");
+          console.log(JSON.stringify({ ok: true, noncesDistinct: true, nodesOnline: 3 }));
+          NODE
+
+      - name: Verify VPS hygiene & zero BMAD/test artifacts
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -i "$HOME/.ssh/deploy_key")
+          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" bash -s <<'HYGIENE'
+          set -euo pipefail
+          test "$(stat -c '%a' /opt/kagidrop/.env)" = "600"
+          forbidden="$(find /opt/kagidrop -maxdepth 4 \( -name '_bmad*' -o -name '.agent' -o -name '.git' -o -name 'docs' -o -name 'tests' -o -name 'e2e' -o -name '*.test.*' -o -name '.env.example' \))"
+          test -z "$forbidden"
+          leftover="$(find /tmp -maxdepth 1 -name 'kagidrop-ci-deploy-*')"
+          test -z "$leftover"
+          echo "HYGIENE_OK"
+          HYGIENE
+
+      - name: Cleanup runner SSH credentials & build tarballs
+        if: always()
+        run: |
+          rm -f "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts" /tmp/infra.tar.gz /tmp/api.tar.gz /tmp/web.tar.gz
