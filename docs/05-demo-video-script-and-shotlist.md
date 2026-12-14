@@ -1,14 +1,14 @@
 # KagiDrop — 1080p Captioned Demo Video Script & Shot List (CKBoost Deliverable #5)
 
 > **Target Runtime:** `2:30` (`2:00–2:45 min` hard window) · **Resolution:** `1920x1080` (`1080p`, 30/60 fps) · **Captions:** Burned-in English SRT + clean narration  
-> **Primary Target URL:** `https://demo.kagidrop.app` (live 3-node `nervos/fiber:0.11.0-rc2` Fiber Forge trio behind Caddy HTTPS)  
+> **Primary Target URL:** `https://kagidrop.duckdns.org/` (live 3-node `nervos/fiber:0.11.0-rc2` Fiber Forge trio behind HTTPS reverse proxy)  
 > **Pacing Anchor (`SM-1`):** Core Judge trade (`UJ-2` + `UJ-4`) shown uncut in `< 45 seconds`.
 
 ---
 
 ## Pre-Recording Operator Checklist
 
-1. Confirm live VPS health (`https://demo.kagidrop.app/` and `https://demo.kagidrop.app/dashboard` show all 3 `fnn` nodes `Online`, `Fibt` currency, and `DemoDropCards` populated).
+1. Confirm live VPS health (`https://kagidrop.duckdns.org/` and `https://kagidrop.duckdns.org/dashboard` show all 3 `fnn` nodes `Online`, `Fibt` currency, and `DemoDropCards` populated).
 2. Prepare two test files locally on desktop:
    - `bali-brand-kit.zip` (~15 MB creative studio ZIP archive with clean directory structure)
    - `archviz-render.png` (HD illustration for optional visual cut or pre-seeded demo drop)
@@ -36,7 +36,7 @@
 
 | Time | Visual / Camera / Overlay | Spoken Narration & On-Screen Captions |
 | :--- | :--- | :--- |
-| **0:25 – 0:40** | Live screen recording on `https://demo.kagidrop.app/`: cursor clicks `Live fnn · Devnet` badge briefly to show the **Live vs. Devnet Component Disclosure** modal, closes it, then drags `bali-brand-kit.zip` into the `Dropzone`. | "Here is our live Seller Studio running against 3 real `nervos/fiber:0.11.0-rc2` nodes on devnet. I drop a studio ZIP archive—no login, no account." |
+| **0:25 – 0:40** | Live screen recording on `https://kagidrop.duckdns.org/`: cursor clicks `Live fnn · Devnet` badge briefly to show the **Live vs. Devnet Component Disclosure** modal, closes it, then drags `bali-brand-kit.zip` into the `Dropzone`. | "Here is our live Seller Studio running against 3 real `nervos/fiber:0.11.0-rc2` nodes on devnet. I drop a studio ZIP archive—no login, no account." |
 | **0:40 – 0:50** | Enter `150` in `Net payout price (UDT)`. Zoom callout on `FeeLedger`: `150.00 UDT` Seller net + `+ 2.25 UDT` additive `1.5%` LSP fee = `152.25 UDT` Buyer total. Click **Create Atomic Drop**. | "I set a 150 UDT payout. Our additive fee ledger shows the 1.5% Hosted LSP routing fee paid by the buyer. In RAM, our Rust worker inspects the ZIP, generates a signed Ed25519 manifest, encrypts with `HKDF(K, #s)`, issues a Hold Invoice, and zeroizes memory." |
 | **0:50 – 0:58** | `SellerConfirmation` view appears (`Pending`). Highlight `ZeroKnowledgeBanner` and the amber `#s=...` suffix in `DeliveryLinkBox`. Click **Copy Delivery Link**. | "Notice the amber `#s=` fragment at the end of the shareable link. That salt never touches our backend or SQLite database." |
 
@@ -65,7 +65,7 @@
 
 | Time | Visual / Camera / Overlay | Spoken Narration & On-Screen Captions |
 | :--- | :--- | :--- |
-| **2:12 – 2:30** | Clean Studio Graphite summary slide: **Live vs. Devnet Matrix** · **Real-Yield Economics** (`1.5%` Hosted LSP + `$19/mo` Pro, no extraneous token) · **Compliance (`NFR-10`):** `Fibt` devnet-only & OJK/BI cross-border digital exports · **V2 Roadmap:** Mode A Hosted LSP (`v0.11+` trampoline routing), Fiber CCH (BTC Lightning), and RISC-V / CKB-VM ZK proofs. | "Everything ran live across 3 real `fnn` nodes on devnet, with no extraneous token and strict cross-border export compliance. Next up: self-sovereign Mode A Hosted LSP, Bitcoin Lightning via Fiber CCH, and RISC-V ZK proofs on CKB-VM. Try it now at `demo.kagidrop.app`." |
+| **2:12 – 2:30** | Clean Studio Graphite summary slide: **Live vs. Devnet Matrix** · **Real-Yield Economics** (`1.5%` Hosted LSP + `$19/mo` Pro, no extraneous token) · **Compliance (`NFR-10`):** `Fibt` devnet-only & OJK/BI cross-border digital exports · **V2 Roadmap:** Mode A Hosted LSP (`v0.11+` trampoline routing), Fiber CCH (BTC Lightning), and RISC-V / CKB-VM ZK proofs. | "Everything ran live across 3 real `fnn` nodes on devnet, with no extraneous token and strict cross-border export compliance. Next up: self-sovereign Mode A Hosted LSP, Bitcoin Lightning via Fiber CCH, and RISC-V ZK proofs on CKB-VM. Try it now at `kagidrop.duckdns.org`." |
 
 ---
 

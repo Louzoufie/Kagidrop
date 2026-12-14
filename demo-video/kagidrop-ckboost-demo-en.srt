@@ -1,0 +1,152 @@
+1
+00:00:00,350 --> 00:00:05,346
+Cross-border freelancers lose 10–20% on
+marketplaces and wait weeks for payouts,
+
+2
+00:00:05,346 --> 00:00:07,590
+or risk getting ghosted off-platform.
+
+3
+00:00:07,590 --> 00:00:13,166
+KagiDrop turns any digital file into
+instant, non-custodial escrow on Nervos
+Fiber.
+
+4
+00:00:13,466 --> 00:00:18,874
+Instead of custodial escrow, KagiDrop
+binds an AES-256-GCM decryption key
+
+5
+00:00:18,874 --> 00:00:22,158
+directly to a SHA-256 Fiber Hold Invoice,
+
+6
+00:00:22,158 --> 00:00:27,489
+while keeping the #s= decryption salt
+strictly in the browser URL fragment—never
+on the server.
+
+7
+00:00:27,839 --> 00:00:33,663
+Live Seller Studio running against 3 real
+nervos/fiber:0.11.0-rc2 nodes on devnet.
+
+8
+00:00:33,663 --> 00:00:36,835
+Every screen discloses what runs
+live vs. devnet and demo-assisted.
+
+9
+00:00:36,835 --> 00:00:39,803
+I drop a studio ZIP archive—zero
+sign-up, no account.
+
+10
+00:00:40,003 --> 00:00:47,182
+I set a 150 UDT net payout. The additive
+ledger shows the 1.5% buyer-paid LSP fee.
+
+11
+00:00:47,182 --> 00:00:52,188
+In RAM, our Rust worker inspects
+the ZIP, signs an Ed25519 manifest,
+
+12
+00:00:52,188 --> 00:00:57,204
+encrypts with HKDF(K, #s), issues a
+Hold Invoice, and zeroizes memory.
+
+13
+00:00:57,204 --> 00:01:02,045
+Notice the amber #s= fragment on the
+link—it never leaves the browser.
+
+14
+00:01:02,395 --> 00:01:06,970
+Opening the link in a fresh incognito
+browser requires zero login.
+
+15
+00:01:06,970 --> 00:01:11,613
+My browser verifies the
+Ed25519 signature client-side,
+
+16
+00:01:11,613 --> 00:01:17,010
+lets me search every file in the archive
+before paying, and shows the Fiber Hold
+Invoice.
+
+17
+00:01:17,210 --> 00:01:23,254
+One click triggers Demo Buyer Wallet across
+Buyer fnn → KagiDrop_LSP → Seller fnn.
+
+18
+00:01:23,254 --> 00:01:27,012
+Settling atomically reveals
+preimage K over live SSE.
+
+19
+00:01:27,012 --> 00:01:34,667
+Within a second, browser WebCrypto derives
+the key locally, decrypts, and verifies
+SHA-256.
+
+20
+00:01:34,867 --> 00:01:41,032
+Live protocol telemetry from this exact
+trade: Hold Invoice settled & preimage K
+revealed.
+
+21
+00:01:41,032 --> 00:01:44,678
+#s= never touches our server or routing LSP.
+
+22
+00:01:44,678 --> 00:01:48,605
+Every delivery footer invites the buyer
+to send their next drop in 30 seconds.
+
+23
+00:01:48,955 --> 00:01:56,127
+Live LSP Operations Dashboard: real
+UDT liquidity across all 3 Fiber nodes,
+
+24
+00:01:56,127 --> 00:02:01,649
+cumulative 1.5% LSP fees earned,
+and our circular auto-rebalancer.
+
+25
+00:02:01,649 --> 00:02:07,203
+What if a seller goes offline? Simulate
+Seller Timeout locks a real TLC on-channel,
+
+26
+00:02:07,203 --> 00:02:14,399
+then invokes Fiber cancel_invoice—returning
+100% of locked UDT automatically.
+
+27
+00:02:14,749 --> 00:02:19,881
+All live across 3 real
+nervos/fiber:0.11.0-rc2 nodes on CKB devnet
+(Fibt),
+
+28
+00:02:19,881 --> 00:02:26,262
+with a demo-assisted 1-click buyer trigger,
+zero token, and cross-border compliance.
+
+29
+00:02:26,262 --> 00:02:35,370
+Next: Mode A Hosted LSP (trampoline), Fiber
+CCH (BTC Lightning), & RISC-V ZK on CKB-VM.
+
+30
+00:02:35,370 --> 00:02:38,498
+Try it live now at
+https://kagidrop.duckdns.org/

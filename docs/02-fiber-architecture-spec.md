@@ -247,7 +247,7 @@ Per `AD-2`, `infra/docker-compose.fiber.yml` (`nervos/ckb:v0.201.0` + 3 `nervos/
 Single Ubuntu `24.04 LTS` VPS (`4 vCPU / 8 GB RAM`) running `infra/docker-compose.fiber.yml` + `infra/docker-compose.yml`:
 - `ckb-devnet` (`nervos/ckb:v0.201.0`, `<= 1200 MB`) + 3 real `fnn` containers (`nervos/fiber:0.11.0-rc2`, `<= 384 MB` each: `Buyer`, `KagiDrop_LSP`, `Seller`, pre-funded with UDT channels on private `kagidrop_net`).
 - `kagidrop-api` (Rust/Axum backend `<= 2560 MB` + Cloudflare R2 or local disk `/app/data/blobs` fallback).
-- `kagidrop-web` (Next.js standalone frontend `<= 512 MB`) behind `caddy:2.11.9-alpine` (`<= 256 MB`) TLS + unbuffered SSE (`https://demo.kagidrop.app`).
+- `kagidrop-web` (Next.js standalone frontend `<= 512 MB`) behind `caddy:2.11.9-alpine` (`<= 256 MB`) TLS + unbuffered SSE (`https://kagidrop.duckdns.org/`, also supporting shared-host Nginx TLS via `infra/docker-compose.shared-nginx.yml`).
 
 ### 5.2 Liquidity Protection for Consecutive Judges
 If 20 judges test the demo sequentially, `Buyer -> KagiDrop -> Seller` outbound liquidity would deplete.

@@ -2,6 +2,8 @@
 
 **"WeTransfer + Instant Cryptographic Escrow"** built on the **Nervos Fiber Network**.
 
+**Live Hosted Demo:** https://kagidrop.duckdns.org/ · **Live 3-Node LSP Dashboard:** https://kagidrop.duckdns.org/dashboard
+
 Every paid deliverable becomes a self-contained **Atomic Drop**: the seller drops an HD image (`PNG`, `JPEG`, `WebP`) or `ZIP` archive (`<= 250 MB` MVP cap; `50 MB` Cut #3 safety cap), sets a net price in stablecoin **UDT**, and shares a single `/d/[id]#s=...` link. The buyer inspects a verifiable preview without signing up, settles a Fiber **Hold Invoice** (`hash_algorithm = "sha256"`) with an additive `1.5%` (`15,000 ppm`) **LSP** routing fee, and decrypts the file locally in-browser via WebCrypto (`HKDF-SHA256(K, #s)` + `AES-256-GCM` + `SHA-256`).
 
 > **Regulatory & Demo Boundary (`NFR-10`):** KagiDrop MVP runs strictly on **Fiber Forge** devnet (`FIBER_NETWORK_CURRENCY="Fibt"`). It never runs **Mode B (Hosted Hackathon Demo)** on mainnet (`Fibb`), complying with Japan FSA (`PSA`/`FIEA`) devnet-only guardrails and positioning strictly as non-custodial cross-border digital-export software (never a domestic Indonesian retail payment service under OJK `POJK 27/2024` and Bank Indonesia Currency Law).
@@ -111,7 +113,7 @@ sudo systemctl enable --now fiber-forge.service
 docker run --rm --network kagidrop_net --env-file /opt/kagidrop/.env -v "$PWD:/work" -w /work node:22-alpine sh infra/scripts/bootstrap-fiber-trio.sh
 docker run --rm --network kagidrop_net --env-file /opt/kagidrop/.env -v "$PWD:/work" -w /work node:22-alpine sh infra/scripts/day1-rpc-gate.sh
 docker compose --env-file /opt/kagidrop/.env -f infra/docker-compose.yml up -d --wait
-docker run --rm --network kagidrop_net --env-file /opt/kagidrop/.env -e BASE_URL=https://demo.kagidrop.app -v "$PWD:/work" -w /work node:22-alpine sh infra/scripts/stress-15-drops.sh
+docker run --rm --network kagidrop_net --env-file /opt/kagidrop/.env -e BASE_URL=https://kagidrop.duckdns.org -v "$PWD:/work" -w /work node:22-alpine sh infra/scripts/stress-15-drops.sh
 ```
 
 ## Documentation & CKBoost Submission Dossier
@@ -122,3 +124,4 @@ docker run --rm --network kagidrop_net --env-file /opt/kagidrop/.env -e BASE_URL
 - [docs/04-14-day-build-plan.md](docs/04-14-day-build-plan.md) — 14-day build schedule, emergency scope-cut playbook, and jury readiness baseline
 - [docs/05-demo-video-script-and-shotlist.md](docs/05-demo-video-script-and-shotlist.md) — Timed `2:00–2:45 min` 1080p captioned 5-scene demo video script and shot list
 - [docs/06-ckboost-submission-checklist-and-ai-receipts.md](docs/06-ckboost-submission-checklist-and-ai-receipts.md) — `<= $20` AI tooling receipts register, 8-deliverable & 8-jury matrix, and **Executed Locally on Windows** vs. **Manual Pre-Dec-18 UTC Remaining** ledger
+- [docs/07-ckboost-final-submission-packet.md](docs/07-ckboost-final-submission-packet.md) — Copy-paste-ready CKBoost final submission answers (4 subtasks), live test instructions, and 10-minute user-testing script
