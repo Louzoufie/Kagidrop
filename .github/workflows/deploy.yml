@@ -39,7 +39,7 @@ jobs:
       url: https://kagidrop.duckdns.org
     steps:
       - name: Checkout exact verified commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
 
@@ -63,7 +63,7 @@ jobs:
           fi
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
