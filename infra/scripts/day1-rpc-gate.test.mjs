@@ -1217,7 +1217,7 @@ test("Static infra contracts enforce v0.11.0-rc2 pins, RAM/swap caps, Fibt-only,
   assert.match(bootSh, /exec node "\$\{SCRIPT_DIR\}\/bootstrap-fiber-trio\.mjs"/);
 
   const deferred = readFileSync(
-    resolve(REPO_ROOT, "_bmad-output/implementation-artifacts/deferred-work.md"),
+    resolve(REPO_ROOT, "_bmad-output/initiative-kagidrop/deferred-work.md"),
     "utf8",
   );
   assert.match(deferred, /day1-rpc-gate\.sh/);
