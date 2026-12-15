@@ -106,19 +106,23 @@ jobs:
               apps/api/migrations
           fi
           if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "web" ]; then
+            web_paths=(
+              apps/web/Dockerfile
+              apps/web/package.json
+              apps/web/package-lock.json
+              apps/web/next.config.ts
+              apps/web/postcss.config.mjs
+              apps/web/tsconfig.json
+              apps/web/scripts
+              apps/web/src
+            )
+            if [ -d apps/web/public ]; then
+              web_paths+=(apps/web/public)
+            fi
             tar -czf /tmp/web.tar.gz \
               --exclude='*.test.ts' \
               --exclude='*.test.tsx' \
-              apps/web/Dockerfile \
-              apps/web/package.json \
-              apps/web/package-lock.json \
-              apps/web/next.config.ts \
-              apps/web/next-env.d.ts \
-              apps/web/postcss.config.mjs \
-              apps/web/tsconfig.json \
-              apps/web/public \
-              apps/web/scripts \
-              apps/web/src
+              "${web_paths[@]}"
           fi
 
       - name: Upload allowlist tarballs and roll out on VPS
