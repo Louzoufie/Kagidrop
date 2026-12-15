@@ -758,12 +758,13 @@ async fn cancel_endpoint_enforces_auth_pending_only_conflicts_sla_and_zero_auto_
     let entered = Arc::new(Notify::new());
     let never = Arc::new(Notify::new());
     gw.set_cancel_gate(Arc::clone(&entered), Arc::clone(&never));
-    tokio::time::pause();
     let svc_to = Arc::clone(&drop_service);
     let to_id = rec_to.drop_id.to_string();
     let tok_to_clone = tok_to.clone();
     let cancel_fut = tokio::spawn(async move { svc_to.cancel_drop(&to_id, &tok_to_clone).await });
     entered.notified().await;
+    // Pause only after live sqlx::SqlitePool reads finish so acquire_timeout never trips virtually.
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(4)).await;
     let to_res = cancel_fut.await.unwrap();
     tokio::time::resume();
@@ -778,11 +779,11 @@ async fn cancel_endpoint_enforces_auth_pending_only_conflicts_sla_and_zero_auto_
     let entered_gi = Arc::new(Notify::new());
     let never_gi = Arc::new(Notify::new());
     gw.set_get_invoice_gate(Arc::clone(&entered_gi), Arc::clone(&never_gi));
-    tokio::time::pause();
     let svc_gi = Arc::clone(&drop_service);
     let gi_id = rec_to.drop_id.to_string();
     let gi_fut = tokio::spawn(async move { svc_gi.cancel_drop(&gi_id, &tok_to).await });
     entered_gi.notified().await;
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(4)).await;
     let gi_res = gi_fut.await.unwrap();
     tokio::time::resume();
@@ -1923,12 +1924,13 @@ async fn cancel_edge_cases_shared_sla_and_real_log_scrubbing() {
     let entered_c = Arc::new(Notify::new());
     let never_c = Arc::new(Notify::new());
     gw.set_cancel_gate(Arc::clone(&entered_c), Arc::clone(&never_c));
-    tokio::time::pause();
     let svc_sla = Arc::clone(&drop_service);
     let sla_id = rec_sla.drop_id.to_string();
     let tok_sla_clone = tok_sla.clone();
     let sla_fut = tokio::spawn(async move { svc_sla.cancel_drop(&sla_id, &tok_sla_clone).await });
     entered_gi.notified().await;
+    // Pause only after live sqlx::SqlitePool reads finish so acquire_timeout never trips virtually.
+    tokio::time::pause();
     tokio::time::advance(Duration::from_millis(1_800)).await;
     proceed_gi.notify_one();
     entered_c.notified().await;
@@ -2598,12 +2600,13 @@ async fn reissue_edge_cases_withhold_clear_commit_rollback_and_post_reissue_canc
     let entered_ni = Arc::new(Notify::new());
     let never_ni = Arc::new(Notify::new());
     gw.set_new_invoice_gate(Arc::clone(&entered_ni), Arc::clone(&never_ni));
-    tokio::time::pause();
     let svc_ni = Arc::clone(&svc);
     let ni_id = rec_exp.drop_id.to_string();
     let tok_ni = tok_exp.clone();
     let ni_fut = tokio::spawn(async move { svc_ni.reissue_drop(&ni_id, &tok_ni).await });
     entered_ni.notified().await;
+    // Pause only after live sqlx::SqlitePool reads finish so acquire_timeout never trips virtually.
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(4)).await;
     let ni_res = ni_fut.await.unwrap();
     tokio::time::resume();

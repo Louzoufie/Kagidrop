@@ -2260,15 +2260,8 @@ async fn settlement_watcher_enforces_3s_sla_timeout_on_settle_and_cancel() {
     let never_proceed_settle = Arc::new(Notify::new());
     gw.set_settle_gate(Arc::clone(&entered_settle), Arc::clone(&never_proceed_settle));
 
-    tokio::time::pause();
-    let tick_fut = tokio::spawn({
-        let w = watcher.clone();
-        async move { w.tick_once(now).await }
-    });
-    entered_settle.notified().await;
-    tokio::time::advance(Duration::from_secs(4)).await;
-    tick_fut.await.unwrap().unwrap();
-    tokio::time::resume();
+    // Do not use tokio::time::pause() with a live sqlx::SqlitePool; let the 3s SLA time out on wall clock.
+    watcher.tick_once(now).await.unwrap();
 
     assert_eq!(
         repo.get_drop(&rec_settle_to.drop_id).await.unwrap().unwrap().status,
@@ -2300,15 +2293,8 @@ async fn settlement_watcher_enforces_3s_sla_timeout_on_settle_and_cancel() {
     let never_proceed_cancel = Arc::new(Notify::new());
     gw.set_cancel_gate(Arc::clone(&entered_cancel), Arc::clone(&never_proceed_cancel));
 
-    tokio::time::pause();
-    let tick_fut2 = tokio::spawn({
-        let w = watcher.clone();
-        async move { w.tick_once(now).await }
-    });
-    entered_cancel.notified().await;
-    tokio::time::advance(Duration::from_secs(4)).await;
-    tick_fut2.await.unwrap().unwrap();
-    tokio::time::resume();
+    // Do not use tokio::time::pause() with a live sqlx::SqlitePool; let the 3s SLA time out on wall clock.
+    watcher.tick_once(now).await.unwrap();
 
     assert_eq!(
         repo.get_drop(&rec_cancel_to.drop_id).await.unwrap().unwrap().status,
@@ -2843,15 +2829,8 @@ async fn settlement_watcher_and_ttl_sweeper_recovery_timeouts_and_preimage_verif
     let never_gp = Arc::new(Notify::new());
     gw.set_get_payment_gate(Arc::clone(&entered_gp), Arc::clone(&never_gp));
 
-    tokio::time::pause();
-    let gp_tick = tokio::spawn({
-        let w = watcher.clone();
-        async move { w.tick_once(now).await }
-    });
-    entered_gp.notified().await;
-    tokio::time::advance(Duration::from_secs(4)).await;
-    let gp_res = gp_tick.await.unwrap();
-    tokio::time::resume();
+    // Do not use tokio::time::pause() with a live sqlx::SqlitePool; let the 3s SLA time out on wall clock.
+    let gp_res = watcher.tick_once(now).await;
     assert!(gp_res.is_err(), "hanging buyer_get_payment must time out at 3s SLA");
     gw.clear_get_payment_gate();
     coordinator
@@ -2880,15 +2859,8 @@ async fn settlement_watcher_and_ttl_sweeper_recovery_timeouts_and_preimage_verif
     let never_ec = Arc::new(Notify::new());
     gw.set_cancel_gate(Arc::clone(&entered_ec), Arc::clone(&never_ec));
 
-    tokio::time::pause();
-    let ec_tick = tokio::spawn({
-        let w = watcher.clone();
-        async move { w.tick_once(now).await }
-    });
-    entered_ec.notified().await;
-    tokio::time::advance(Duration::from_secs(4)).await;
-    ec_tick.await.unwrap().unwrap();
-    tokio::time::resume();
+    // Do not use tokio::time::pause() with a live sqlx::SqlitePool; let the 3s SLA time out on wall clock.
+    watcher.tick_once(now).await.unwrap();
     gw.clear_cancel_gate();
     assert_eq!(
         repo.get_drop(&rec_exp_cancel_to.drop_id).await.unwrap().unwrap().status,

@@ -20,6 +20,7 @@ jobs:
   infra-checks:
     name: Infra & Fiber Script Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,6 +43,7 @@ jobs:
   web-checks:
     name: Web Typecheck, Unit Tests & CSP Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,6 +92,7 @@ jobs:
   api-checks:
     name: Rust Clippy & API Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -122,6 +125,7 @@ jobs:
   e2e-chromium:
     name: Playwright E2E (Chromium Desktop & Mobile)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [web-checks]
     steps:
       - name: Checkout repository
