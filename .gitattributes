@@ -1,0 +1,12 @@
+# Enforce LF line endings for Linux VPS, Docker, systemd, Caddy, nginx, and shell scripts
+.dockerignore text eol=lf
+Dockerfile text eol=lf
+**/Dockerfile text eol=lf
+Caddyfile text eol=lf
+**/Caddyfile text eol=lf
+*.sh text eol=lf
+infra/**/*.yml text eol=lf
+infra/**/*.yaml text eol=lf
+infra/systemd/* text eol=lf
+infra/nginx/* text eol=lf
+infra/scripts/*.mjs text eol=lf
