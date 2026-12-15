@@ -4,6 +4,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sha2::{Digest, Sha384};
+use sqlx::migrate::Migrator;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
@@ -57,7 +59,9 @@ impl SqliteDropRepository {
             .await
             .map_err(|err| DomainError::Internal(format!("failed to open SQLite pool: {err}")))?;
 
-        sqlx::migrate!("./migrations")
+        let migrator = sqlx::migrate!("./migrations");
+        reconcile_eol_migration_checksums(&pool, &migrator).await?;
+        migrator
             .run(&pool)
             .await
             .map_err(|err| DomainError::Internal(format!("SQLite migration failed: {err}")))?;
@@ -496,4 +500,189 @@ fn map_insert_error(err: sqlx::Error) -> DomainError {
         ));
     }
     DomainError::Internal(format!("failed to insert drop row: {err}"))
+}
+
+/// Normalizes `_sqlx_migrations` checksums ONLY when the stored SHA-384 digest differs
+/// strictly by CRLF vs LF line endings from the compiled migration SQL.
+/// Dirty rows (`success = 0`) and content mismatches are left untouched so `sqlx` fails closed.
+async fn reconcile_eol_migration_checksums(
+    pool: &SqlitePool,
+    migrator: &Migrator,
+) -> Result<(), DomainError> {
+    let table_exists: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| {
+        DomainError::Internal(format!("failed to inspect _sqlx_migrations table: {err}"))
+    })?;
+    if table_exists.is_none() {
+        return Ok(());
+    }
+
+    let applied: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, checksum FROM _sqlx_migrations WHERE success != 0 ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|err| {
+        DomainError::Internal(format!("failed to read applied _sqlx_migrations: {err}"))
+    })?;
+
+    for (version, stored_checksum) in applied {
+        let Some(migration) = migrator
+            .iter()
+            .find(|m| m.version == version && !m.migration_type.is_down_migration())
+        else {
+            continue;
+        };
+
+        if stored_checksum.as_slice() == migration.checksum.as_ref() {
+            continue;
+        }
+
+        let lf_sql = migration.sql.as_str().replace("\r\n", "\n");
+        let crlf_sql = lf_sql.replace('\n', "\r\n");
+        let lf_digest = Sha384::digest(lf_sql.as_bytes());
+        let crlf_digest = Sha384::digest(crlf_sql.as_bytes());
+
+        if stored_checksum.as_slice() == lf_digest.as_slice()
+            || stored_checksum.as_slice() == crlf_digest.as_slice()
+        {
+            tracing::warn!(
+                version,
+                description = %migration.description,
+                "normalizing _sqlx_migrations line-ending-only checksum difference (CRLF/LF)"
+            );
+            sqlx::query(
+                "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?",
+            )
+            .bind(migration.checksum.as_ref())
+            .bind(version)
+            .bind(&stored_checksum)
+            .execute(pool)
+            .await
+            .map_err(|err| {
+                DomainError::Internal(format!(
+                    "failed to normalize _sqlx_migrations checksum for version {version}: {err}"
+                ))
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDbDir(PathBuf);
+
+    impl TempDbDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "kagidrop_sqlite_{label}_{}_{}",
+                std::process::id(),
+                nanos
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp db dir");
+            Self(dir)
+        }
+
+        fn db_url(&self) -> String {
+            let db_path = self.0.join("test.db");
+            format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"))
+        }
+    }
+
+    impl Drop for TempDbDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_normalizes_crlf_migration_checksum_and_preserves_data() {
+        let dir = TempDbDir::new("eol_ok");
+        let db_url = dir.db_url();
+
+        let repo = SqliteDropRepository::connect(&db_url)
+            .await
+            .expect("initial connect");
+        sqlx::query("UPDATE telemetry_counters SET settled_drops_count = 42 WHERE id = 1")
+            .execute(repo.pool())
+            .await
+            .expect("seed sentinel counter");
+
+        let migrator = sqlx::migrate!("./migrations");
+        let m2 = migrator
+            .iter()
+            .find(|m| m.version == 2 && !m.migration_type.is_down_migration())
+            .expect("migration 2 present");
+        let lf_sql = m2.sql.as_str().replace("\r\n", "\n");
+        let crlf_sql = lf_sql.replace('\n', "\r\n");
+        let crlf_checksum = Sha384::digest(crlf_sql.as_bytes()).to_vec();
+
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 2")
+            .bind(&crlf_checksum)
+            .execute(repo.pool())
+            .await
+            .expect("simulate legacy CRLF checksum");
+        repo.pool().close().await;
+
+        let reconnected = SqliteDropRepository::connect(&db_url)
+            .await
+            .expect("reconnect should normalize CRLF/LF checksum");
+
+        let counters = reconnected
+            .get_telemetry_counters()
+            .await
+            .expect("read telemetry counters");
+        assert_eq!(counters.settled_drops_count, 42);
+
+        let (stored_checksum,): (Vec<u8>,) =
+            sqlx::query_as("SELECT checksum FROM _sqlx_migrations WHERE version = 2")
+                .fetch_one(reconnected.pool())
+                .await
+                .expect("read normalized checksum");
+        assert_eq!(stored_checksum.as_slice(), m2.checksum.as_ref());
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_tampered_migration_checksum() {
+        let dir = TempDbDir::new("tampered");
+        let db_url = dir.db_url();
+
+        let repo = SqliteDropRepository::connect(&db_url)
+            .await
+            .expect("initial connect");
+        let tampered = vec![0xAAu8; 48];
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 2")
+            .bind(&tampered)
+            .execute(repo.pool())
+            .await
+            .expect("tamper checksum");
+        repo.pool().close().await;
+
+        let err = SqliteDropRepository::connect(&db_url)
+            .await
+            .expect_err("tampered checksum must fail closed");
+        match err {
+            DomainError::Internal(msg) => {
+                assert!(
+                    msg.contains("SQLite migration failed"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected DomainError::Internal, got {other:?}"),
+        }
+    }
 }

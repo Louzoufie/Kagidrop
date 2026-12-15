@@ -639,6 +639,22 @@ function checkSystemdAndScripts(repoRoot, errors) {
   readRequiredUtf8(repoRoot, "infra/scripts/render-nginx-site.mjs", errors, { requireLf: true });
 }
 
+function checkApiMigrations(repoRoot, errors) {
+  const migrationsDir = resolve(repoRoot, "apps/api/migrations");
+  if (!existsSync(migrationsDir)) {
+    errors.push("Missing required directory: apps/api/migrations");
+    return;
+  }
+  const sqlFiles = readdirSync(migrationsDir).filter((file) => file.endsWith(".sql"));
+  if (sqlFiles.length === 0) {
+    errors.push("apps/api/migrations must contain at least one .sql migration file");
+    return;
+  }
+  for (const file of sqlFiles) {
+    readRequiredUtf8(repoRoot, join("apps/api/migrations", file), errors, { requireLf: true });
+  }
+}
+
 function checkSharedNginxArtifacts(repoRoot, errors) {
   const sharedComposeRaw = readRequiredUtf8(repoRoot, "infra/docker-compose.shared-nginx.yml", errors, { requireLf: true });
   if (sharedComposeRaw !== null) {
@@ -769,6 +785,7 @@ export function verifyInfraRepo(repoRoot) {
   const memoryEnvelopeMiB = checkComposeFiles(repoRoot, errors);
   checkSharedNginxArtifacts(repoRoot, errors);
   checkSystemdAndScripts(repoRoot, errors);
+  checkApiMigrations(repoRoot, errors);
 
   if (errors.length > 0) {
     throw new Error(`Infra verification failed (${errors.length} issue(s)):\n- ${errors.join("\n- ")}`);

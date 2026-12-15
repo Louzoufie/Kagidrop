@@ -10,3 +10,4 @@ infra/**/*.yaml text eol=lf
 infra/systemd/* text eol=lf
 infra/nginx/* text eol=lf
 infra/scripts/*.mjs text eol=lf
+apps/api/migrations/*.sql text eol=lf

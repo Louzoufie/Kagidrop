@@ -22,6 +22,7 @@ function cloneRepoSubsetToTemp(t) {
   }
   cpSync(resolve(REPO_ROOT, "infra"), resolve(tempRoot, "infra"), { recursive: true });
   cpSync(resolve(REPO_ROOT, "apps/api/Dockerfile"), resolve(tempRoot, "apps/api/Dockerfile"));
+  cpSync(resolve(REPO_ROOT, "apps/api/migrations"), resolve(tempRoot, "apps/api/migrations"), { recursive: true });
   cpSync(resolve(REPO_ROOT, "apps/web/Dockerfile"), resolve(tempRoot, "apps/web/Dockerfile"));
   return tempRoot;
 }
@@ -39,6 +40,18 @@ test("verifyInfraRepo rejects CRLF line endings in infra scripts, systemd units,
   writeFileSync(shPath, orig.replace(/\n/g, "\r\n"), "utf8");
 
   assert.throws(() => verifyInfraRepo(tempRoot), /provision-vps\.sh must use strict LF/);
+});
+
+test("verifyInfraRepo rejects CRLF line endings in apps/api/migrations/*.sql", (t) => {
+  const tempRoot = cloneRepoSubsetToTemp(t);
+  const migPath = resolve(tempRoot, "apps/api/migrations/0002_create_telemetry_counters.sql");
+  const orig = readFileSync(migPath, "utf8").replace(/\r\n/g, "\n");
+  writeFileSync(migPath, orig.replace(/\n/g, "\r\n"), "utf8");
+
+  assert.throws(
+    () => verifyInfraRepo(tempRoot),
+    /0002_create_telemetry_counters\.sql must use strict LF/,
+  );
 });
 
 test("verifyInfraRepo rejects Caddy Content-Security-Policy overrides and SSE compression", (t) => {

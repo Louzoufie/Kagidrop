@@ -202,10 +202,20 @@ jobs:
           unique_services=($(printf '%s\n' "${services[@]}" | awk '!seen[$0]++'))
           if [ "${#unique_services[@]}" -gt 0 ]; then
             cd /opt/kagidrop
-            docker compose --env-file /opt/kagidrop/.env \
+            if ! docker compose --env-file /opt/kagidrop/.env \
               -f infra/docker-compose.yml \
               -f infra/docker-compose.shared-nginx.yml \
-              up -d --no-build --force-recreate --wait "${unique_services[@]}"
+              up -d --no-build --force-recreate --wait "${unique_services[@]}"; then
+              echo "::error::docker compose up --wait failed; dumping non-secret container diagnostics"
+              docker ps -a --filter name=kagidrop || true
+              for svc in "${unique_services[@]}"; do
+                echo "--- Diagnostics for ${svc} ---"
+                docker inspect --format '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$svc" || true
+                docker inspect --format '{{if .State.Health}}{{range .State.Health.Log}}hc exit={{.ExitCode}} out={{.Output}}{{end}}{{end}}' "$svc" | tail -n 10 || true
+                docker logs --tail 80 "$svc" || true
+              done
+              exit 1
+            fi
           fi
 
           docker image prune -f >/dev/null || true
