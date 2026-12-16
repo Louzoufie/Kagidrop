@@ -2,11 +2,11 @@
 
 **"WeTransfer + Instant Cryptographic Escrow"** built on the **Nervos Fiber Network**.
 
-**Live Hosted Demo:** https://kagidrop.duckdns.org/ · **Live 3-Node LSP Dashboard:** https://kagidrop.duckdns.org/dashboard
+**Live Hosted Demo:** https://kagidrop.duckdns.org/ · **Live 3-Node LSP Dashboard:** https://kagidrop.duckdns.org/dashboard · **Demo Video (1080p):** https://youtu.be/j9bpLmKGljk
 
 Every paid deliverable becomes a self-contained **Atomic Drop**: the seller drops an HD image (`PNG`, `JPEG`, `WebP`) or `ZIP` archive (`<= 250 MB` MVP cap; `50 MB` Cut #3 safety cap), sets a net price in stablecoin **UDT**, and shares a single `/d/[id]#s=...` link. The buyer inspects a verifiable preview without signing up, settles a Fiber **Hold Invoice** (`hash_algorithm = "sha256"`) with an additive `1.5%` (`15,000 ppm`) **LSP** routing fee, and decrypts the file locally in-browser via WebCrypto (`HKDF-SHA256(K, #s)` + `AES-256-GCM` + `SHA-256`).
 
-> **Regulatory & Demo Boundary (`NFR-10`):** KagiDrop MVP runs strictly on **Fiber Forge** devnet (`FIBER_NETWORK_CURRENCY="Fibt"`). It never runs **Mode B (Hosted Hackathon Demo)** on mainnet (`Fibb`), complying with Japan FSA (`PSA`/`FIEA`) devnet-only guardrails and positioning strictly as non-custodial cross-border digital-export software (never a domestic Indonesian retail payment service under OJK `POJK 27/2024` and Bank Indonesia Currency Law).
+> **Regulatory & Demo Boundary (`NFR-10`):** KagiDrop MVP runs strictly on an **isolated private CKB devnet** (`FIBER_NETWORK_CURRENCY="Fibt"` — not public CKB testnet or mainnet `Fibb`). It never runs **Mode B (Hosted Hackathon Demo)** on mainnet (`Fibb`), complying with Japan FSA (`PSA`/`FIEA`) devnet-only guardrails and positioning strictly as non-custodial cross-border digital-export software (never a domestic Indonesian retail payment service under OJK `POJK 27/2024` and Bank Indonesia Currency Law).
 
 ## Monorepo Layout
 
@@ -16,7 +16,7 @@ kagidrop/
     api/          # Rust Hexagonal Monolith (kagidrop-api: domain, application, adapters, workers; binds 0.0.0.0:8080)
     web/          # Next.js 16 App Router + WebCrypto frontend + Playwright/Axe E2E suite (kagidrop-web)
   infra/          # Fiber Forge trio config, systemd units, Day-1 RPC Gate, Caddy & 8 GB VPS Docker Compose
-  docs/           # Product brief (01), Fiber spec (02), mentor prep (03), build plan (04), demo script (05), CKBoost checklist (06)
+  docs/           # Product brief, Fiber architecture spec, verification ledger & CKBoost submission packet
   _bmad-output/   # Canonical SPEC, PRD, UX Design/Experience Spines, Architecture, Epics, QA & Sprint tracking
 ```
 
@@ -32,7 +32,7 @@ kagidrop/
 | --- | --- | --- |
 | Fiber Payment Network (`Buyer -> KagiDrop_LSP -> Seller`) | **Live RPC** | 3 `fnn` nodes (`nervos/fiber:0.11.0-rc2@sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec`), UDT Hold Invoices (`new_invoice` with `final_expiry_delta: "0x36ee800"` [`16h`, safely above `~160 min` release `MIN_TLC_EXPIRY_DELTA`], `get_invoice`, `settle_invoice`, explicit `cancel_invoice`), `list_channels`, `node_info`, and `15,000 ppm` proportional LSP fee (`update_channel` sets `tlc_fee_proportional_millionths: "0x3a98"`, omitting `tlc_fee_flat`) |
 | Attestation & Encryption | **Live Crypto** | Zero-Retention RAM worker (`Zeroizing<Vec<u8>>`), RFC 8785 JCS Ed25519 manifest (`worker_pubkey_ed25519` & `worker_signature` in raw lowercase hex), browser WebCrypto (`HKDF-SHA256` + `AES-256-GCM` + `SHA-256`), `#s` kept strictly in URL fragment |
-| Settlement Chain & Faucet | **Fiber Forge Devnet** | Underlying `ckb-devnet` (`nervos/ckb:v0.201.0`) ledger and test UDT liquidity (`Fibt` currency enforced at startup) |
+| Settlement Chain & Faucet | **Private CKB Devnet** | Isolated private `ckb-devnet` (`nervos/ckb:v0.201.0`, empty bootnodes; not public testnet or mainnet `Fibb`) and test UDT liquidity (`Fibt` currency enforced at startup) |
 | Buyer Payment Trigger | **Demo-Assisted** | 1-click Demo Buyer Wallet invoice payment (`send_payment` with `max_fee_rate: "0x10"` on hosted `Buyer fnn`) alongside raw Hold Invoice QR/string for manual inspection |
 
 ## Quickstart (Epics 1–5)
@@ -118,10 +118,7 @@ docker run --rm --network kagidrop_net --env-file /opt/kagidrop/.env -e BASE_URL
 
 ## Documentation & CKBoost Submission Dossier
 
-- [docs/01-product-brief-gtm.md](docs/01-product-brief-gtm.md) — Executive summary, TAM/SAM/SOM, CAC/LTV, 4-layer moat, no-token real-yield economics, OJK/BI compliance, and acquisition plan
-- [docs/02-fiber-architecture-spec.md](docs/02-fiber-architecture-spec.md) — System architecture, `#s` fragment defense, RFC 8785 JCS manifest schema, `nervos/fiber:0.11.0-rc2` JSON-RPC contracts, threat model, and V2 ZK/CCH roadmap
-- [docs/03-mentor-session-prep.md](docs/03-mentor-session-prep.md) — Mentor Q&A log (`MDI`, `BRI`, `CKB DevRel`, `Fiber`), pitch scripts, and objection rebuttals
-- [docs/04-14-day-build-plan.md](docs/04-14-day-build-plan.md) — 14-day build schedule, emergency scope-cut playbook, and jury readiness baseline
-- [docs/05-demo-video-script-and-shotlist.md](docs/05-demo-video-script-and-shotlist.md) — Timed `2:00–2:45 min` 1080p captioned 5-scene demo video script and shot list
-- [docs/06-ckboost-submission-checklist-and-ai-receipts.md](docs/06-ckboost-submission-checklist-and-ai-receipts.md) — `<= $20` AI tooling receipts register, 8-deliverable & 8-jury matrix, and **Executed Locally on Windows** vs. **Manual Pre-Dec-18 UTC Remaining** ledger
-- [docs/07-ckboost-final-submission-packet.md](docs/07-ckboost-final-submission-packet.md) — Copy-paste-ready CKBoost final submission answers (4 subtasks), live test instructions, and 10-minute user-testing script
+- [docs/01-product-brief-gtm.md](docs/01-product-brief-gtm.md) — Product brief, market sizing (`TAM/SAM/SOM`), unit economics, 4-layer moat, no-token real-yield model, OJK/BI compliance, and acquisition plan
+- [docs/02-fiber-architecture-spec.md](docs/02-fiber-architecture-spec.md) — System architecture, `#s` URL-fragment defense, RFC 8785 JCS Ed25519 manifest schema, `nervos/fiber:0.11.0-rc2` JSON-RPC contracts, threat model, and V2 ZK/CCH roadmap
+- [docs/06-ckboost-submission-checklist-and-ai-receipts.md](docs/06-ckboost-submission-checklist-and-ai-receipts.md) — 8-criterion jury evidence matrix, verified test suites (`118` Rust, `87` web unit, `56` Playwright/Axe, `28` infra), and delivery status
+- [docs/07-ckboost-final-submission-packet.md](docs/07-ckboost-final-submission-packet.md) — Final CKBoost submission packet (pitch, YouTube demo link, `< 45s` judge testing guide, what works now & what comes next)

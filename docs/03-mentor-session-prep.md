@@ -91,12 +91,10 @@
 
 ---
 
-## 4. Post-Session Mentor Action Log (Fill Nov 30 – Dec 3)
+## 4. Recorded Protocol & Community Feedback Log
 
-| Date | Mentor / Org | Key Feedback Received | Spec / GTM Adjustment | Status |
+| Date | Source | Key Feedback Received | Spec / Code Adjustment | Status |
 | :--- | :--- | :--- | :--- | :---: |
-| | BRI Ventures | | | ☐ |
-| | Alvin Evander (MDI Ventures) | | | ☐ |
 | 2026-12-06 | Fiber maintainers & testnet operators (Telegram) | 1) Hosted LSP works with Hold Invoices (`rc1`/`rc2`), points directly to LSP (no private route hints, `v0.11+` payer required, no MPP yet); 2) Expired `payment_hash` cannot be reused (`fnn` keeps expired invoices); 3) Simplest devnet xUDT setup is `tests/deploy/init-dev-chain.sh` + `tests/deploy/deploy.sh` (`docs/dev/README.md`); 4) Expired Hold Invoices do not self-clean (`Received`/`Inflight` stuck 8+ hrs without explicit `cancel_invoice`); 5) Release `MIN_TLC_EXPIRY_DELTA = 2/3` epoch (`~160 min` in release w/ 4h epochs, `2s` in debug; RPC README `16h` min is out of date). | Updated `SPEC.md` (`Q1` resolved `ENABLE_HOLD_INVOICE_REISSUE=false`), `ARCHITECTURE-SPINE.md`, `architecture.md`, `epics.md`, `prd.md`/`addendum.md`, `deferred-work.md`, `sprint-status.yaml`, `README.md`, `infra/README.md`, `01-product-brief-gtm.md`, `02-fiber-architecture-spec.md`, and `03-mentor-session-prep.md`. | ☑ |
 | 2026-12-08 | CKB DevRel (via Lead Dev) | Confirmed Hosted LSP Hold Invoices embed a **trampoline hint to the public LSP node** (LSP handles the private last hop; no private-channel route hint), confirmed a fresh `payment_hash` is required on expiry, and specified the exact `@ckb-ccc/core` `xUDT` mint tx recipe (plain CKB input cell -> owner lock script hash -> minted `xUDT` to Fiber funding wallet + CKB change) plus **OffCKB** devnet/xUDT tooling. | Refined `01-product-brief-gtm.md`, `02-fiber-architecture-spec.md`, `03-mentor-session-prep.md`, `infra/README.md`, and `sprint-status.yaml` (`epic-1-retro-item-5`) ahead of Story 5.4 VPS provisioning. | ☑ |
-| | UX / PMF Clinic | | | ☐ |
+| 2026-12-16 | Fiber / CKB Telegram Community (live demo review) | Flagged ambiguity between the `Live fnn · Devnet` header badge / `Fiber Forge Devnet` footer and `fibt1...` Hold Invoices (emitted by `chain: testnet` on an isolated private `ckb-devnet` with empty bootnodes), making it unclear whether payments ran on public CKB testnet. | Clarified `Private CKB Devnet (fibt)` across all 5 UI surfaces (`LiveDevnetBadge`, `LiveDevnetMatrixModal`, `/` footer, `/dashboard` & `TopologyStrip`, and `InvoiceNetworkNote` on active/closed `HoldInvoiceCard`), aligned `fibt1...` E2E/unit fixtures, and added WCAG 2.2 SC 2.5.3 label-in-name + mobile `<dialog>` overflow checks (commits `27a32c3` & `d911141`). | ☑ |

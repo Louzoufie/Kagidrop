@@ -96,7 +96,7 @@ Run this unguided session with 3–5 real people (freelancers, designers, or dev
 1. **5-Second First Impression (`/`):**  
    *EN:* "Without clicking yet, what do you think this site does, who is it for, and would you trust it with a paid client file?"  
    *FR:* « Sans cliquer encore, qu'est-ce que ce site fait selon toi, pour qui, et lui ferais-tu confiance pour un fichier client payant ? »  
-   *(Watch for: Do they grasp "WeTransfer + instant escrow" and notice `Live fnn · Devnet`?)*
+   *(Watch for: Do they grasp "WeTransfer + instant escrow" and notice `Live fnn · Private Devnet (fibt)`?)*
 2. **Unguided Seller Upload (`/` -> `FeeLedger` -> `#s=` Link):**  
    *EN:* "Try sending a small image or ZIP for `150` UDT. Before copying the link, who pays the `1.5%` fee and what happens if you strip everything after `#s=`?"  
    *FR:* « Essaie d'envoyer une petite image ou un ZIP à `150` UDT. Avant de copier le lien, qui paie les `1.5%` et que se passe-t-il si on enlève `#s=` ? »  

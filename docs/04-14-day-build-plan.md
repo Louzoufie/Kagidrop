@@ -71,21 +71,21 @@ If behind schedule at **Day 8 (Dec 11)** or **Day 10 (Dec 13)**, cut in this exa
 ## 5. CKBoost Submission & Jury Readiness Checklist
 
 ### 8 Mandatory CKBoost Deliverables
-- [ ] **1. Project Summary** (adapted from `docs/01-product-brief-gtm.md`)
-- [ ] **2. Target Audience, Market Research, PMF & User Acquisition Plan** (includes TAM/SAM/SOM, CAC/LTV/retention, 4-layer moat, no-token real-yield tokenomics, solo-founder funding path & Build–Measure–Learn)
-- [ ] **3. Team Information** (Solo builder profile, founder–market fit, initial SEA BD & Protocol hires)
-- [ ] **4. Hosted Product Interface** (Public HTTPS URL tested before submission)
-- [ ] **5. Video Demonstration** (2–3 min max, clear audio + captions)
-- [ ] **6. Technical Breakdown of Fiber Network Usage** (Explicit Live vs. Devnet/Demo table, `nervos/fiber:0.11.0-rc2` `AD-2` Compose baseline)
-- [ ] **7. Future Roadmap & Go-To-Market** (Hosted LSP Mode A alignment on `v0.11.0-rc1+`, CCH, ZK RISC-V/CKB-VM, SEA compliance & Grant → Pre-Seed path)
-- [ ] **8. AI Tooling Allowance Claim** (Receipts/invoices up to $20 from Dec 4–18)
+- [x] **1. Project Summary** (adapted from `docs/01-product-brief-gtm.md`; ready in `docs/07-ckboost-final-submission-packet.md`)
+- [x] **2. Target Audience, Market Research, PMF & User Acquisition Plan** (includes TAM/SAM/SOM, CAC/LTV/retention, 4-layer moat, no-token real-yield tokenomics, solo-founder funding path & Build–Measure–Learn)
+- [x] **3. Team Information** (Solo builder profile, founder–market fit, initial SEA BD & Protocol hires)
+- [x] **4. Hosted Product Interface** (Live at `https://kagidrop.duckdns.org/` and `/dashboard`)
+- [x] **5. Video Demonstration** (2:38 1080p captioned video live on YouTube: `https://youtu.be/j9bpLmKGljk`)
+- [x] **6. Technical Breakdown of Fiber Network Usage** (Explicit Live vs. Private Devnet (`fibt`) / Demo-Assisted matrix, `nervos/fiber:0.11.0-rc2` `AD-2` Compose baseline)
+- [x] **7. Future Roadmap & Go-To-Market** (Hosted LSP Mode A alignment on `v0.11.0-rc1+`, CCH, ZK RISC-V/CKB-VM, SEA compliance & Grant → Pre-Seed path)
+- [x] **8. AI Tooling Allowance Claim** — Not Claimed (`$0.00`, waived by builder)
 
 ### 8 Jury Evaluation Criteria Self-Audit
-- [ ] **Functional completeness**: Upload → preview → Hold Invoice → settle/cancel → client decrypt all work end-to-end.
-- [ ] **User flow & UX**: Judge can complete a full atomic trade in **< 45 seconds** (`SM-1`) with 1-click demo wallet.
-- [ ] **Relevance to Fiber & CKB**: Uses Hold Invoices (`sha256`), UDT channels, multi-hop LSP routing fees, Hosted LSP (`v0.11.0-rc1` track), and CKB-VM ZK roadmap.
-- [ ] **Technical soundness**: `#s` URL-fragment defense, `zeroize` RAM worker, signed manifest, real `fnn` RPCs.
-- [ ] **User friendliness**: Clean WeTransfer-grade interface hiding hex complexity behind a live HTLC progress bar.
-- [ ] **Market viability**: Quantified TAM/SAM/SOM, `< $15` CAC & `> 4x–15x` LTV/CAC, 4-layer moat, no-token real-yield economics, OJK/BI-compliant SEA cross-border exports, and measured Build–Measure–Learn metrics (`SM-1`..`SM-4`).
-- [ ] **Documentation quality**: Architecture diagram, exact RPC payloads, reproducible `fiber-forge` / Compose setup.
-- [ ] **Potential for further development**: Clear path to Mode A Hosted LSP (`v0.11+`), BTC Lightning CCH, client-side RISC-V ZK proofs on CKB-VM, and Grant → Pre-Seed milestones.
+- [x] **Functional completeness**: Upload → preview → Hold Invoice → settle/cancel → client decrypt all work end-to-end.
+- [x] **User flow & UX**: Judge can complete a full atomic trade in **< 45 seconds** (`SM-1`) with 1-click demo wallet.
+- [x] **Relevance to Fiber & CKB**: Uses Hold Invoices (`sha256`), UDT channels, multi-hop LSP routing fees, Hosted LSP (`v0.11.0-rc1` track), and CKB-VM ZK roadmap.
+- [x] **Technical soundness**: `#s` URL-fragment defense, `zeroize` RAM worker, signed manifest, real `fnn` RPCs.
+- [x] **User friendliness**: Clean WeTransfer-grade interface hiding hex complexity behind a live HTLC progress bar.
+- [x] **Market viability**: Quantified TAM/SAM/SOM, `< $15` CAC & `> 4x–15x` LTV/CAC, 4-layer moat, no-token real-yield economics, OJK/BI-compliant SEA cross-border exports, and measured Build–Measure–Learn metrics (`SM-1`..`SM-4`).
+- [x] **Documentation quality**: Architecture diagram, exact RPC payloads, reproducible `fiber-forge` / Compose setup.
+- [x] **Potential for further development**: Clear path to Mode A Hosted LSP (`v0.11+`), BTC Lightning CCH, client-side RISC-V ZK proofs on CKB-VM, and Grant → Pre-Seed milestones.

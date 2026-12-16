@@ -153,13 +153,13 @@ A common trap for Layer-2 startups is assuming mainstream freelancers already ru
 
 ## 8. CKBoost Deliverables Cross-Reference
 
-| CKBoost Deliverable | Covered In | Action Required During Build / Submission |
+| CKBoost Deliverable | Covered In | Status / Reference |
 | :--- | :--- | :--- |
-| **1. Project Summary** | Section 1 (`01-product-brief-gtm.md`) | Polish final copy on CKBoost form Dec 17 |
-| **2. Target Audience, Market, PMF & Acquisition** | Sections 4–7 (`01-product-brief-gtm.md`) | Refine after Nov 30–Dec 4 mentor feedback |
-| **3. Team Information** | Solo Builder Profile (`Louzoufie` — Full-stack Rust/TypeScript/Web3) | Add bio, GitHub, X/Discord handle on CKBoost |
+| **1. Project Summary** | Section 1 (`01-product-brief-gtm.md`) | Ready in `07-ckboost-final-submission-packet.md` (Subtask 1) |
+| **2. Target Audience, Market, PMF & Acquisition** | Sections 4–7 (`01-product-brief-gtm.md`) | Verified against Fiber / CKB DevRel & Telegram community feedback (`03-mentor-session-prep.md` §4) |
+| **3. Team Information** | Solo Builder Profile (`Louzoufie` — Full-stack Rust/TypeScript/Web3) | Solo Builder (`Louzoufie`) — GitHub: https://github.com/Louzoufie/Kagidrop |
 | **4. Hosted Product Interface** | `02-fiber-architecture-spec.md` §5 & `06-ckboost-submission-checklist-and-ai-receipts.md` | Live on ARM64 VPS (`https://kagidrop.duckdns.org/`) with 3 real `nervos/fiber:0.11.0-rc2` nodes |
-| **5. Video Demonstration (2–3 min)** | `05-demo-video-script-and-shotlist.md` & `04-14-day-build-plan.md` §3 | Record 1080p captioned screencast & upload Dec 16–17 |
-| **6. Technical Breakdown (Live vs Simulated)** | `02-fiber-architecture-spec.md` §5 & `README.md` | Include exact Live vs. Devnet vs. Demo-Assisted table in README + CKBoost |
-| **7. Future Roadmap & GTM** | Sections 3.2, 4.4, 6 (`01-product-brief-gtm.md`) & ZK §6 (`02`) | Highlight Mode A Hosted LSP (`v0.11+`), CCH + RISC-V/CKB-VM ZK |
-| **8. AI Tooling Allowance Claim (up to $20)** | `06-ckboost-submission-checklist-and-ai-receipts.md` | Attach Dec 4–18 AI IDE/API invoice/receipts in CKBoost submission |
+| **5. Video Demonstration (2–3 min)** | `05-demo-video-script-and-shotlist.md` & `04-14-day-build-plan.md` §3 | Live 1080p captioned video on YouTube: https://youtu.be/j9bpLmKGljk |
+| **6. Technical Breakdown (Live vs Simulated)** | `02-fiber-architecture-spec.md` §5 & `README.md` | Live vs. Private Devnet (`fibt`) / Demo-Assisted matrix in `README.md`, UI modal & `07-ckboost-final-submission-packet.md` |
+| **7. Future Roadmap & GTM** | Sections 3.2, 4.4, 6 (`01-product-brief-gtm.md`) & ZK §6 (`02`) | Mode A Hosted LSP (`v0.11+`), CCH & RISC-V/CKB-VM ZK roadmap (`07-ckboost-final-submission-packet.md` Subtask 4) |
+| **8. AI Tooling Allowance Claim (up to $20)** | `06-ckboost-submission-checklist-and-ai-receipts.md` | Not Claimed (`$0.00` — waived by builder) |
