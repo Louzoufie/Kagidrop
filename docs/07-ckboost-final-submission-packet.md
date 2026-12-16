@@ -17,8 +17,8 @@
 
 ## Subtask 2 — Demo Video *(Copy-Paste Ready · External Link Only)*
 
-**Demo Video Link:** `[INSERT_UNLISTED_YOUTUBE_OR_LOOM_URL]`  
-*(Host as an unlisted YouTube video or public Loom link — do not upload video files directly to CKBoost. Full shot list & captions script: [05-demo-video-script-and-shotlist.md](./05-demo-video-script-and-shotlist.md).)*
+**Demo Video Link:** https://youtu.be/j9bpLmKGljk  
+*(1080p captioned screencast hosted on YouTube — external link only. Full shot list & captions script: [05-demo-video-script-and-shotlist.md](./05-demo-video-script-and-shotlist.md).)*
 
 **Walkthrough Summary (Uncut `< 45s` Core Trade + `2:30` Full Demo):**
 1. **Seller Upload & Zero-Retention Attestation:** Dropping a studio archive on `https://kagidrop.duckdns.org/` with no login, showing the additive `1.5%` Hosted LSP fee ledger (`FeeLedger`), RAM-only Ed25519 JCS manifest signing + encryption + `zeroize`, and the shareable `/d/<id>#s=...` delivery link where the `#s=` salt stays strictly in the URL fragment.
@@ -28,7 +28,7 @@
 
 **Mocked / Devnet / Demo-Assisted Steps Explicitly Called Out:**
 - **Settlement Chain (`ckb-devnet` / `Fibt`):** Underlying settlement runs on `ckb-devnet` (`nervos/ckb:v0.201.0`) with test xUDT tokens (`FIBER_NETWORK_CURRENCY="Fibt"` enforced fail-closed at startup — never mainnet `Fibb`).
-- **Buyer Payment Trigger (Demo-Assisted):** The 1-click **Pay with Demo Buyer Wallet** button dispatches `send_payment` from our hosted `fnn-buyer` node so judges can complete the trade without installing a Fiber wallet or using a faucet. All 3 Fiber nodes, Hold Invoices, fee routing, preimage reveals, cancellations, and browser WebCrypto decryption are **100% live**. Every route displays the persistent **`Live fnn · Devnet`** disclosure badge & modal.
+- **Buyer Payment Trigger (Demo-Assisted):** The 1-click **Pay with Demo Buyer Wallet** button dispatches `send_payment` from our hosted `fnn-buyer` node so judges can complete the trade without installing a Fiber wallet or using a faucet. All 3 Fiber nodes, Hold Invoices, fee routing, preimage reveals, cancellations, and browser WebCrypto decryption are **100% live**. Every route displays the persistent **`Live fnn · Private Devnet (fibt)`** disclosure badge (shown compactly as **`Devnet`** on narrow mobile screens) & modal.
 
 ---
 
@@ -36,7 +36,7 @@
 
 - **Live Hosted App:** https://kagidrop.duckdns.org/
 - **Live 3-Node Fiber LSP Dashboard:** https://kagidrop.duckdns.org/dashboard
-- **Source & Docs:** `[INSERT_GITHUB_REPO_URL]`
+- **Source & Docs:** https://github.com/Louzoufie/Kagidrop
 
 ### Try It in Under 45 Seconds (4 Steps — Zero Sign-Up, Zero Faucet)
 
@@ -45,7 +45,7 @@
 3. **Settle on Live Fiber & Decrypt Locally:** Click **Pay with Demo Buyer Wallet**. Watch the 4-step HTLC rail progress in real time over SSE (`Created -> HTLC Locked -> Settled (Preimage K) -> Decrypted Locally`), then receive your SHA-256-verified decrypted file straight in the browser. You can also expand the **Manual Offline Decrypt** drawer to verify independent `K + #s` decryption.
 4. **Verify Live 3-Node Liquidity & `100%` Auto-Refund (`https://kagidrop.duckdns.org/dashboard`):** Inspect live `nervos/fiber:0.11.0-rc2` UDT channel balances (`Buyer fnn -> KagiDrop_LSP -> Seller fnn`) and cumulative `1.5%` LSP fees earned. Click **Simulate Seller Timeout / Cancel Refund** on a pending drop to lock a real on-channel TLC, execute Fiber `cancel_invoice`, and verify `100%` UDT returns automatically to `Buyer fnn` (plus `Auto-Refunds Verified` increments).
 
-> **Transparency Note:** Click the **`Live fnn · Devnet`** badge in the top navigation bar at any time to inspect the exact breakdown of **100% Live** vs. **Devnet** vs. **Demo-Assisted** components.
+> **Transparency Note:** Click the **`Live fnn · Private Devnet (fibt)`** badge (compact **`Devnet`** on narrow mobile screens) in the top navigation bar at any time to inspect the exact breakdown of **100% Live** vs. **Devnet** vs. **Demo-Assisted** components.
 
 ---
 
@@ -71,11 +71,10 @@
 - **Explicit `cancel_invoice` Cleanup & Release `MIN_TLC_EXPIRY_DELTA` Alignment:** Because expired Hold Invoices can remain stuck `Received`/`Inflight` for 8+ hours without explicit cancellation, we added active `cancel_invoice` cleanup in `SettlementWatcher` and pre-bind startup recovery, and pinned `final_expiry_delta` safely above the `~160 min` release `MIN_TLC_EXPIRY_DELTA` (avoiding outdated 16h min assumptions).
 - **Live ARM64 Shared-Host Production Deployment & Brand Craft:** Added non-destructive shared-host Nginx + ARM64 Compose overlay (`infra/docker-compose.shared-nginx.yml` + `render-nginx-site.mjs`), deployed all 3 live `fnn` nodes + `ckb-devnet` to `https://kagidrop.duckdns.org/`, tightened non-UTF-8 env fail-closed validation, and replaced generic icons with the bespoke **Machined Kagi Seal** logo and favicon.
 
-**User Testing Findings Since Quest 2:**
-> `[TODO: FILL AFTER 3–5 LIVE USER TESTS ON https://kagidrop.duckdns.org/ — DO NOT SUBMIT WITH PLACEHOLDER TEXT]`
-- **Finding 1 (`[Tester role / task]`):** `[Observation — e.g. where the tester paused or what confused them]` -> **Action taken / next fix:** `[Concrete UX or copy change made or queued]`.
-- **Finding 2 (`[Tester role / task]`):** `[Observation]` -> **Action taken / next fix:** `[Concrete UX or copy change made or queued]`.
-- **Finding 3 (`[Tester role / task]`):** `[Observation]` -> **Action taken / next fix:** `[Concrete UX or copy change made or queued]`.
+**External Community & Protocol Feedback Since Quest 2:**
+- **Live Demo Review (`Fiber / CKB Telegram Community`, Dec 16, 2026):** An external reviewer testing `https://kagidrop.duckdns.org/` noticed that the `Live fnn · Devnet` badge and `Fiber Forge Devnet` footer appeared alongside `fibt1...` Hold Invoices (emitted because `fnn` uses `chain: testnet` on an isolated private `ckb-devnet` with empty bootnodes), creating ambiguity over whether payments ran on public CKB testnet. **Action taken (shipped in `27a32c3` & `d911141`):** Clarified `Private CKB Devnet (fibt)` across all 5 surfaces (`LiveDevnetBadge`, `LiveDevnetMatrixModal`, `/` footer, `/dashboard` & `TopologyStrip`, and a new `InvoiceNetworkNote` on active and closed `HoldInvoiceCard` states stating *"Invoices use `fibt` format on an isolated private CKB devnet (not public testnet or mainnet `Fibb`)"*), aligned E2E/unit fixtures (`fibt1...`), and added WCAG 2.2 SC 2.5.3 label-in-name + mobile `<dialog>` overflow tests.
+- **Fiber Maintainers, Testnet Operators & CKB DevRel Feedback (Telegram, Dec 6 & Dec 8, 2026):** Confirmed `v0.11.0-rc1/rc2` Hosted LSP Hold Invoice trampoline-hint behavior (`v0.11+` payers, no MPP yet), confirmed `fnn` rejects duplicate `payment_hash` reissues after expiry, and warned that expired Hold Invoices do not self-clean (`Received`/`Inflight` stuck 8+ hours). **Action taken:** Disabled expired hash reuse (`ENABLE_HOLD_INVOICE_REISSUE=false`) in favor of clean fresh-drop recreation UX, added active `cancel_invoice` cleanup in `SettlementWatcher` and pre-bind startup recovery, and aligned `final_expiry_delta` safely above the `~160 min` release `MIN_TLC_EXPIRY_DELTA`.
+- **Scope Disclosure on Broader Usability Testing:** External live testing prior to submission was limited to the Fiber/CKB Telegram community reviewer and protocol/DevRel feedback (alongside automated cross-browser Playwright/Axe desktop and `375px` mobile suites). Unguided usability sessions with 25–60 non-crypto creative studios (using the 10-minute script in the Appendix) are queued as our immediate post-hackathon validation step.
 
 ### What Comes Next (Build, Improve, Validate)
 - **Build:**
