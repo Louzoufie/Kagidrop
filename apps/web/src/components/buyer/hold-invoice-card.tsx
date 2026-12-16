@@ -32,10 +32,21 @@ export interface HoldInvoiceCardProps {
 
 export const formatBuyerExpiryLabel = formatExpiryCountdown;
 
+function InvoiceNetworkNote() {
+  return (
+    <p
+      data-testid="invoice-network-note"
+      className="text-[12px] leading-[1.4] text-text-muted"
+    >
+      Invoices use <code className="font-mono text-text-secondary">fibt</code> format on an isolated private CKB devnet (not public testnet or mainnet <code className="font-mono text-text-secondary">Fibb</code>)
+    </p>
+  );
+}
+
 /**
  * Buyer settlement panel displaying the 3-cell UDT breakdown, `80x80px` QR code
  * with `#EDEDED` quiet zone (`--color-text-primary` / `--color-bg-canvas`),
- * copyable `fib1...` Hold Invoice, non-live countdown, and fail-closed Pay CTA.
+ * copyable `fibt1...` Hold Invoice, non-live countdown, and fail-closed Pay CTA.
  */
 export function HoldInvoiceCard({
   netUdtBase,
@@ -154,6 +165,7 @@ export function HoldInvoiceCard({
             Hold Invoice QR and copy action are disabled because this drop is{" "}
             {status === "Cancelled" ? "cancelled" : "expired"}
           </p>
+          <InvoiceNetworkNote />
           <SecondaryButton data-testid="copy-invoice-btn" disabled>
             <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
             <span>Copy Hold Invoice</span>
@@ -200,6 +212,8 @@ export function HoldInvoiceCard({
             >
               {holdInvoice}
             </p>
+
+            <InvoiceNetworkNote />
 
             <SecondaryButton
               data-testid="copy-invoice-btn"

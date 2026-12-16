@@ -17,13 +17,17 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
       fileType: "png",
       filename: "shell-check.png",
     });
+    const buyerHoldInvoice = `fibt1hold_${buyerFixture.dropId.toLowerCase()}`;
 
     await mockBaseSellerRoutes(page);
     await page.route(`**/api/drops/${buyerFixture.dropId}`, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify(buyerFixture.metadata),
+        body: JSON.stringify({
+          ...buyerFixture.metadata,
+          hold_invoice: buyerHoldInvoice,
+        }),
       });
     });
     await page.route(`**/api/drops/${buyerFixture.dropId}/preview`, async (route) => {
@@ -136,6 +140,7 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
       ? [{ width: 375, height: 812 }]
       : [
           { width: 1280, height: 720 },
+          { width: 640, height: 800 },
           { width: 375, height: 812 },
         ];
 
@@ -149,6 +154,53 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
       await expect(page.getByTestId("dropzone")).toBeVisible();
       await expect(page.getByTestId("export-compliance-notice")).toContainText(
         /OJK POJK 27\/2024.*Bank Indonesia/
+      );
+      await expect(page.getByTestId("footer-network-label")).toBeVisible();
+      await expect(page.getByTestId("footer-network-label")).toContainText(
+        "Mode B · Private CKB Devnet (fibt)"
+      );
+      const badgeLabels = await page
+        .getByTestId("live-devnet-badge")
+        .evaluate((btn) => {
+          const isVisible = (el: Element) => {
+            const s = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return (
+              s.display !== "none" &&
+              s.visibility !== "hidden" &&
+              !(s.position === "absolute" && r.width <= 1 && r.height <= 1) &&
+              r.width > 0 &&
+              r.height > 0
+            );
+          };
+          const spans = Array.from(btn.querySelectorAll("span"));
+          const visibleText = spans
+            .filter((el) => el.children.length === 0 && isVisible(el))
+            .map((el) => (el.textContent ?? "").trim())
+            .join(" ")
+            .trim();
+          const accessibleText = spans
+            .filter(
+              (el) =>
+                el.children.length === 0 &&
+                el.getAttribute("aria-hidden") !== "true" &&
+                window.getComputedStyle(el).display !== "none"
+            )
+            .map((el) => (el.textContent ?? "").trim())
+            .join(" ")
+            .trim();
+          return { visibleText, accessibleText };
+        });
+      const expectedVisibleBadge =
+        vp.width >= 768
+          ? "Live fnn · Private Devnet (fibt)"
+          : vp.width >= 640
+            ? "Private Devnet (fibt)"
+            : "Devnet";
+      expect(badgeLabels.visibleText).toBe(expectedVisibleBadge);
+      expect(badgeLabels.accessibleText).toBe("Live fnn · Private Devnet (fibt)");
+      expect(badgeLabels.accessibleText.toLowerCase()).toContain(
+        badgeLabels.visibleText.toLowerCase()
       );
       const studioNav = page
         .getByTestId("top-nav")
@@ -168,6 +220,13 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
       // 2) Buyer Delivery Vault /d/[id]#s=...
       await page.goto(`/d/${buyerFixture.dropId}#s=${buyerFixture.saltB64url}`);
       await expect(page.getByTestId("demo-pay-btn")).toBeVisible();
+      await expect(page.getByTestId("hold-invoice-card")).toContainText(
+        "fibt1hold_"
+      );
+      await expect(page.getByTestId("invoice-network-note")).toBeVisible();
+      await expect(page.getByTestId("invoice-network-note")).toContainText(
+        "Invoices use fibt format on an isolated private CKB devnet (not public testnet or mainnet Fibb)"
+      );
       await assertShellAndBadgeNonOverlap(
         `/d/[id] @ ${vp.width}x${vp.height}`,
         vp.width,
@@ -208,7 +267,34 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
     await expect(modal).toBeVisible();
     await expect(badge).toHaveAttribute("aria-expanded", "true");
     await expect(modal).toContainText("Live vs. Devnet Component Disclosure");
-    await expect(modal).toContainText("Network currency: Fibt (Devnet)");
+    await expect(modal).toContainText("Private CKB Devnet");
+    await expect(modal).toContainText(
+      "Isolated private ckb-devnet (no bootnodes; not public CKB testnet or mainnet Fibb)"
+    );
+    await expect(page.getByTestId("modal-network-currency")).toBeVisible();
+    await expect(page.getByTestId("modal-network-currency")).toContainText(
+      "Network currency: Fibt (fibt... invoices on isolated private ckb-devnet; not public testnet or mainnet Fibb)"
+    );
+    const modalOverflow = await page.evaluate(() => {
+      const dialog = document.querySelector(
+        '[data-testid="live-devnet-modal"]'
+      ) as HTMLElement | null;
+      const currency = document.querySelector(
+        '[data-testid="modal-network-currency"]'
+      ) as HTMLElement | null;
+      if (!dialog || !currency) return null;
+      const dRect = dialog.getBoundingClientRect();
+      const cRect = currency.getBoundingClientRect();
+      return {
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        dialogOverflow: dialog.scrollWidth > dialog.clientWidth,
+        currencyClipped: cRect.right > dRect.right + 1,
+      };
+    });
+    expect(modalOverflow).not.toBeNull();
+    expect(modalOverflow!.docOverflow).toBe(false);
+    expect(modalOverflow!.dialogOverflow).toBe(false);
+    expect(modalOverflow!.currencyClipped).toBe(false);
 
     const assertActiveInsideModal = async () => {
       const inside = await page.evaluate(() => {
@@ -239,6 +325,83 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
     await page.mouse.click(4, 4);
     await expect(modal).toBeHidden();
     await expect(badge).toBeFocused();
+
+    guard.assertZeroErrors();
+  });
+
+  test("Closed HoldInvoiceCard (Cancelled & Expired) keeps fibt private devnet explanation visible and tampered manifest suppresses it", async ({
+    page,
+  }) => {
+    const guard = await attachRuntimeErrorGuard(page);
+    const cancelledFixture = await buildSignedDropFixture({
+      dropId: "kd_01JFKAGIDROP55SHELLCAN1",
+      fileType: "png",
+      filename: "closed-shell-check.png",
+      status: "Cancelled",
+    });
+    const expiredFixture = await buildSignedDropFixture({
+      dropId: "kd_01JFKAGIDROP55SHELLEXP1",
+      fileType: "png",
+      filename: "expired-shell-check.png",
+      status: "Expired",
+      expiresAt: Math.floor(Date.now() / 1000) - 60,
+    });
+    const tamperedFixture = await buildSignedDropFixture({
+      dropId: "kd_01JFKAGIDROP55SHELLTMP1",
+      fileType: "png",
+      filename: "tampered-shell-check.png",
+      status: "Pending",
+      tamperSignature: true,
+    });
+
+    for (const fx of [cancelledFixture, expiredFixture, tamperedFixture]) {
+      await page.route(`**/api/drops/${fx.dropId}`, async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            ...fx.metadata,
+            hold_invoice: `fibt1hold_${fx.dropId.toLowerCase()}`,
+          }),
+        });
+      });
+      await page.route(`**/api/drops/${fx.dropId}/preview`, async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "image/png",
+          body: SAMPLE_PNG_BYTES,
+        });
+      });
+      await page.route(`**/api/drops/${fx.dropId}/events`, async (route) => {
+        await route.fulfill({
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+          body: `event: status\ndata: ${JSON.stringify({ status: fx.metadata.status, preimage_hex: null })}\n\n`,
+        });
+      });
+    }
+
+    for (const fx of [cancelledFixture, expiredFixture]) {
+      await page.goto(`/d/${fx.dropId}#s=${fx.saltB64url}`);
+      await expect(page.getByTestId("invoice-network-note")).toBeVisible();
+      await expect(page.getByTestId("invoice-network-note")).toContainText(
+        "Invoices use fibt format on an isolated private CKB devnet (not public testnet or mainnet Fibb)"
+      );
+      await expect(page.getByTestId("hold-invoice-qr")).toHaveCount(0);
+      await expect(page.getByTestId("copy-invoice-btn")).toBeDisabled();
+      await expect(page.getByTestId("demo-pay-btn")).toBeDisabled();
+    }
+
+    await page.goto(
+      `/d/${tamperedFixture.dropId}#s=${tamperedFixture.saltB64url}`
+    );
+    await expect(page.getByTestId("manifest-drawer-toggle")).toContainText(
+      "Verification failed"
+    );
+    await expect(page.getByTestId("invoice-network-note")).toHaveCount(0);
+    await expect(page.getByTestId("hold-invoice-qr")).toHaveCount(0);
+    await expect(page.getByTestId("copy-invoice-btn")).toBeDisabled();
+    await expect(page.getByTestId("demo-pay-btn")).toBeDisabled();
 
     guard.assertZeroErrors();
   });

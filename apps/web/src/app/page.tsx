@@ -37,8 +37,11 @@ export default async function HomePage() {
         <p data-testid="export-compliance-notice">
           KagiDrop is non-custodial file-delivery software for cross-border digital exports (excluding domestic Indonesian retail payments under OJK POJK 27/2024 and Bank Indonesia Currency Law).
         </p>
-        <span className="shrink-0 font-mono text-text-muted">
-          Mode B · Fiber Forge Devnet
+        <span
+          data-testid="footer-network-label"
+          className="font-mono text-text-muted md:shrink-0"
+        >
+          Mode B · Private CKB Devnet (fibt)
         </span>
       </footer>
     </>

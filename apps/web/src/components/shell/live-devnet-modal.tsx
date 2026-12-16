@@ -29,8 +29,9 @@ const DISCLOSURE_ROWS: readonly MatrixRow[] = [
   },
   {
     component: "Settlement Chain & Faucet",
-    scope: "Underlying CKB devnet ledger and test UDT liquidity",
-    mode: "Fiber Forge Devnet",
+    scope:
+      "Isolated private ckb-devnet (no bootnodes; not public CKB testnet or mainnet Fibb) and test UDT liquidity",
+    mode: "Private CKB Devnet",
     badgeClass:
       "border-status-warning-border bg-accent-brass-subtle text-accent-brass",
   },
@@ -120,13 +121,13 @@ export function LiveDevnetMatrixModal({
             </caption>
             <thead>
               <tr className="border-b border-border-hairline bg-bg-deep text-[12px] font-medium text-text-secondary">
-                <th scope="col" className="px-4 py-3 font-medium">
+                <th scope="col" className="px-3 py-3 font-medium sm:px-4">
                   Component
                 </th>
-                <th scope="col" className="px-4 py-3 font-medium">
+                <th scope="col" className="px-3 py-3 font-medium sm:px-4">
                   Runtime scope
                 </th>
-                <th scope="col" className="px-4 py-3 text-right font-medium">
+                <th scope="col" className="px-3 py-3 text-right font-medium sm:px-4">
                   Mode
                 </th>
               </tr>
@@ -134,13 +135,13 @@ export function LiveDevnetMatrixModal({
             <tbody className="divide-y divide-border-hairline">
               {DISCLOSURE_ROWS.map((row) => (
                 <tr key={row.component}>
-                  <td className="px-4 py-3 align-top font-medium text-text-primary">
+                  <td className="px-3 py-3 align-top font-medium text-text-primary sm:px-4">
                     {row.component}
                   </td>
-                  <td className="px-4 py-3 align-top text-text-secondary">
+                  <td className="px-3 py-3 align-top text-text-secondary sm:px-4">
                     {row.scope}
                   </td>
-                  <td className="px-4 py-3 text-right align-top">
+                  <td className="px-3 py-3 text-right align-top sm:px-4">
                     <span
                       className={`inline-flex whitespace-nowrap rounded-[4px] border px-2 py-0.5 font-mono text-[12px] leading-[1.35] ${row.badgeClass}`}
                     >
@@ -153,11 +154,16 @@ export function LiveDevnetMatrixModal({
           </table>
         </div>
 
-        <div className="mt-5 flex items-center justify-between gap-3 border-t border-border-hairline pt-4">
-          <span className="font-mono text-[12px] text-text-muted">
-            Network currency: Fibt (Devnet)
-          </span>
-          <SecondaryButton onClick={onClose}>Close</SecondaryButton>
+        <div className="mt-5 flex flex-col gap-3 border-t border-border-hairline pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <p
+            data-testid="modal-network-currency"
+            className="font-mono text-[12px] leading-[1.45] text-text-muted"
+          >
+            Network currency: Fibt (fibt... invoices on isolated private ckb-devnet; not public testnet or mainnet Fibb)
+          </p>
+          <SecondaryButton onClick={onClose} className="shrink-0 self-end sm:self-auto">
+            Close
+          </SecondaryButton>
         </div>
       </div>
     </dialog>
