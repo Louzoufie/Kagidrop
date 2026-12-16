@@ -82,7 +82,7 @@ jobs:
           printf '%s\n' "$VPS_SSH_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
 
-      - name: Package strict allowlist artifacts (zero secrets / zero BMAD / zero tests)
+      - name: Package strict allowlist artifacts (zero secrets / zero dev or test files)
         env:
           TARGET_COMPONENT: ${{ inputs.component || 'all' }}
         run: |
@@ -278,7 +278,7 @@ jobs:
           console.log(JSON.stringify({ ok: true, noncesDistinct: true, nodesOnline: 3 }));
           NODE
 
-      - name: Verify VPS hygiene & zero BMAD/test artifacts
+      - name: Verify VPS hygiene & zero dev/test artifacts
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}

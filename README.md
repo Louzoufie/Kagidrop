@@ -17,7 +17,6 @@ kagidrop/
     web/          # Next.js 16 App Router + WebCrypto frontend + Playwright/Axe E2E suite (kagidrop-web)
   infra/          # Fiber Forge trio config, systemd units, Day-1 RPC Gate, Caddy & 8 GB VPS Docker Compose
   docs/           # Product brief, Fiber architecture spec, verification ledger & CKBoost submission packet
-  _bmad-output/   # Canonical SPEC, PRD, UX Design/Experience Spines, Architecture, Epics, QA & Sprint tracking
 ```
 
 ## Pinned Core Stack

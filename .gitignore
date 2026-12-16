@@ -39,3 +39,8 @@ playwright-report/
 test-results/
 apps/web/playwright-report/
 apps/web/test-results/
+
+# Local AI development / planning artifacts (never track in public repo)
+_bmad/
+_bmad-output/
+AGENTS.md

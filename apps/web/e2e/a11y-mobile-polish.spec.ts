@@ -248,7 +248,7 @@ async function auditFullPage(
   }
 }
 
-test.describe("WCAG 2.2 AA, Motion-Reduce & 375px Polish Audit (AGENTS.md)", () => {
+test.describe("WCAG 2.2 AA, Motion-Reduce & 375px Polish Audit", () => {
   test("All primary routes, modals/drawers, and error/terminal states pass WCAG 2.2 AA Axe, 375px geometry, sticky focus, and motion-reduce checks", async ({
     page,
   }, testInfo) => {

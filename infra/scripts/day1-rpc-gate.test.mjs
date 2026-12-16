@@ -1216,10 +1216,11 @@ test("Static infra contracts enforce v0.11.0-rc2 pins, RAM/swap caps, Fibt-only,
   const bootSh = readFileSync(resolve(REPO_ROOT, "infra/scripts/bootstrap-fiber-trio.sh"), "utf8");
   assert.match(bootSh, /exec node "\$\{SCRIPT_DIR\}\/bootstrap-fiber-trio\.mjs"/);
 
-  const deferred = readFileSync(
-    resolve(REPO_ROOT, "_bmad-output/initiative-kagidrop/deferred-work.md"),
-    "utf8",
-  );
-  assert.match(deferred, /day1-rpc-gate\.sh/);
-  assert.match(deferred, /epic-1-retro-item-5.*bootstrap-fiber-trio\.sh.*day1-rpc-gate\.sh.*stress-15-drops\.sh/s);
+  const stressSh = readFileSync(resolve(REPO_ROOT, "infra/scripts/stress-15-drops.sh"), "utf8");
+  assert.match(stressSh, /exec node "\$\{SCRIPT_DIR\}\/stress-15-drops\.mjs"/);
+
+  const infraReadme = readFileSync(resolve(REPO_ROOT, "infra/README.md"), "utf8");
+  assert.match(infraReadme, /bootstrap-fiber-trio\.sh/);
+  assert.match(infraReadme, /day1-rpc-gate\.sh/);
+  assert.match(infraReadme, /stress-15-drops\.sh/);
 });
