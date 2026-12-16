@@ -95,7 +95,7 @@ test("createAtomicDrop posts multipart form data and maps 400/413/422/429/502/50
       return new Response(
         JSON.stringify({
           drop_id: "kd_01JE0ABC1234567890XYZ123",
-          hold_invoice: "fib1example",
+          hold_invoice: "fibt1example",
           seller_token: "token123",
           salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAA",
           expires_at: 1_800_000_000,
@@ -333,7 +333,7 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
       reissueHeader = new Headers(init?.headers).get("X-Seller-Token") ?? "";
       return new Response(
         JSON.stringify({
-          hold_invoice: "fib1reissued",
+          hold_invoice: "fibt1reissued",
           expires_at: 1_800_086_400,
           manifest: validManifest,
         }),
@@ -342,7 +342,7 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
     },
   });
   assert.equal(reissueHeader, "tok_abc");
-  assert.equal(reissueRes.hold_invoice, "fib1reissued");
+  assert.equal(reissueRes.hold_invoice, "fibt1reissued");
 
   for (const [status, code] of [
     [401, "UNAUTHORIZED"],
@@ -385,8 +385,8 @@ test("cancelAtomicDrop and reissueAtomicDrop attach X-Seller-Token header and pr
 
   for (const badPayload of [
     { hold_invoice: "   ", expires_at: 1_800_086_400, manifest: validManifest },
-    { hold_invoice: "fib1ok", expires_at: 0, manifest: { ...validManifest, expiry_unix: 0 } },
-    { hold_invoice: "fib1ok", expires_at: 1_800_086_400, manifest: { ...validManifest, expiry_unix: 1_800_000_000 } },
+    { hold_invoice: "fibt1ok", expires_at: 0, manifest: { ...validManifest, expiry_unix: 0 } },
+    { hold_invoice: "fibt1ok", expires_at: 1_800_086_400, manifest: { ...validManifest, expiry_unix: 1_800_000_000 } },
   ]) {
     await assert.rejects(
       () =>
@@ -418,7 +418,7 @@ test("api-client validates cleanName override, JSON 413 messages, and malformed 
       return new Response(
         JSON.stringify({
           drop_id: "kd_01JE0ABC1234567890XYZ123",
-          hold_invoice: "fib1example",
+          hold_invoice: "fibt1example",
           seller_token: "token123",
           salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAA",
           expires_at: 1_800_000_000,
@@ -468,7 +468,7 @@ test("api-client validates cleanName override, JSON 413 messages, and malformed 
           new Response(
             JSON.stringify({
               drop_id: "kd_01JE0ABC1234567890XYZ123",
-              hold_invoice: "fib1example",
+              hold_invoice: "fibt1example",
               seller_token: "token123",
               salt_b64url: "short-salt",
               expires_at: 1_800_000_000,
@@ -508,7 +508,7 @@ test("api-client validates cleanName override, JSON 413 messages, and malformed 
           new Response(
             JSON.stringify({
               drop_id: "kd_01JE0ABC1234567890XYZ123",
-              hold_invoice: "fib1example",
+              hold_invoice: "fibt1example",
               seller_token: "token123",
               salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAB",
               expires_at: 1_800_000_000,
@@ -539,7 +539,7 @@ test("api-client validates cleanName override, JSON 413 messages, and malformed 
         fetchImpl: async () =>
           new Response(
             JSON.stringify({
-              hold_invoice: "fib1reissued",
+              hold_invoice: "fibt1reissued",
               expires_at: 1_800_086_400,
               manifest: {
                 version: "1.0",
@@ -630,7 +630,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
           drop_id: "kd_01JE0ABC1234567890XYZ123",
           status: "Pending",
           is_demo: true,
-          hold_invoice: "fib1q8x7k2example",
+          hold_invoice: "fibt1q8x7k2example",
           preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
           ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
           net_udt_base: "150000000",
@@ -732,7 +732,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
           drop_id: "kd_01JE0ABC1234567890ZIP999",
           status: "Settled",
           is_demo: false,
-          hold_invoice: "fib1settledinvoice",
+          hold_invoice: "fibt1settledinvoice",
           preview_url: "https://cdn.kagidrop.example/previews/kd_01JE0ABC1234567890ZIP999.png",
           ciphertext_url: "/api/drops/kd_01JE0ABC1234567890ZIP999/ciphertext",
           net_udt_base: "150000000",
@@ -773,7 +773,7 @@ test("fetchPublicDrop requests GET /api/drops/:id with no-store, validates paylo
     drop_id: "kd_01JE0ABC1234567890XYZ123",
     status: "Pending",
     is_demo: true,
-    hold_invoice: "fib1q8x7k2example",
+    hold_invoice: "fibt1q8x7k2example",
     preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
     ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
     net_udt_base: "150000000",

@@ -17,17 +17,13 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
       fileType: "png",
       filename: "shell-check.png",
     });
-    const buyerHoldInvoice = `fibt1hold_${buyerFixture.dropId.toLowerCase()}`;
 
     await mockBaseSellerRoutes(page);
     await page.route(`**/api/drops/${buyerFixture.dropId}`, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({
-          ...buyerFixture.metadata,
-          hold_invoice: buyerHoldInvoice,
-        }),
+        body: JSON.stringify(buyerFixture.metadata),
       });
     });
     await page.route(`**/api/drops/${buyerFixture.dropId}/preview`, async (route) => {
@@ -359,10 +355,7 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
         await route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify({
-            ...fx.metadata,
-            hold_invoice: `fibt1hold_${fx.dropId.toLowerCase()}`,
-          }),
+          body: JSON.stringify(fx.metadata),
         });
       });
       await page.route(`**/api/drops/${fx.dropId}/preview`, async (route) => {

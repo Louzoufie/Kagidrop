@@ -143,6 +143,16 @@ test.describe("LSP Telemetry & Demo Ops Dashboard /dashboard (epic-4-retro-item-
 
     await page.goto("/dashboard");
 
+    await expect(
+      page.getByText(
+        "3-node private CKB devnet (fibt) Fiber topology, cumulative LSP fee accounting, and demo channel controls"
+      )
+    ).toBeVisible();
+    await expect(page.getByTestId("topology-strip")).toHaveAttribute(
+      "aria-label",
+      "3-node private CKB devnet (fibt) Fiber topology"
+    );
+
     // TopologyStrip renders all 3 nodes with progressbars.
     await expect(page.getByTestId("topology-strip")).toBeVisible();
     await expect(page.getByTestId("node-card-buyer")).toContainText("80% outbound");

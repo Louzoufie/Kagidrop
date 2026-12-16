@@ -29,7 +29,7 @@ function createMemoryStorage(): StorageLike {
 
 const SAMPLE_RECORD: SellerDropSessionRecord = {
   drop_id: "kd_01JE0ABC1234567890XYZ123",
-  hold_invoice: "fib1qqqqexampleholdinvoice",
+  hold_invoice: "fibt1qqqqexampleholdinvoice",
   seller_token: "seller-secret-token-32bytes",
   salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAA",
   expires_at: 1_800_000_000,

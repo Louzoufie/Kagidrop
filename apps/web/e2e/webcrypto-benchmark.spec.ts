@@ -103,7 +103,7 @@ async function startBenchmarkProxyServer(params: {
       drop_id: params.dropId,
       status: "Settled",
       is_demo: false,
-      hold_invoice: `fib1hold_${params.dropId.toLowerCase()}`,
+      hold_invoice: `fibt1hold_${params.dropId.toLowerCase()}`,
       preview_url: `/api/drops/${params.dropId}/preview`,
       ciphertext_url: `/api/drops/${params.dropId}/ciphertext`,
       net_udt_base: "100000000",

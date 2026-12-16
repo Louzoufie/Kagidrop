@@ -18,7 +18,7 @@ import type { SellerDropSessionRecord } from "./seller-session.ts";
 
 const BASE_RECORD: SellerDropSessionRecord = {
   drop_id: "kd_01JE0ABC1234567890XYZ123",
-  hold_invoice: "fib1oldholdinvoice",
+  hold_invoice: "fibt1oldholdinvoice",
   seller_token: "seller-secret-token-32bytes",
   salt_b64url: "k9P2mV8xQ4rT7nB1wZ5cAA",
   expires_at: 1_800_000_000,
@@ -174,7 +174,7 @@ test("applyPublicDropToSellerSession and applyReissueToSellerSession preserve #s
     drop_id: BASE_RECORD.drop_id,
     status: "Held",
     is_demo: false,
-    hold_invoice: "fib1synced",
+    hold_invoice: "fibt1synced",
     preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
     ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
     net_udt_base: BASE_RECORD.net_udt_base,
@@ -188,7 +188,7 @@ test("applyPublicDropToSellerSession and applyReissueToSellerSession preserve #s
 
   const synced = applyPublicDropToSellerSession(BASE_RECORD, publicDto);
   assert.equal(synced.status, "Held");
-  assert.equal(synced.hold_invoice, "fib1synced");
+  assert.equal(synced.hold_invoice, "fibt1synced");
   assert.equal(synced.expires_at, 1_800_000_500);
   assert.equal(synced.seller_token, BASE_RECORD.seller_token);
   assert.equal(synced.salt_b64url, BASE_RECORD.salt_b64url);
@@ -196,13 +196,13 @@ test("applyPublicDropToSellerSession and applyReissueToSellerSession preserve #s
   const reissued = applyReissueToSellerSession(
     { ...BASE_RECORD, status: "Expired" },
     {
-      hold_invoice: "fib1reissued",
+      hold_invoice: "fibt1reissued",
       expires_at: 1_800_086_400,
       manifest: { ...BASE_RECORD.manifest, expiry_unix: 1_800_086_400 },
     }
   );
   assert.equal(reissued.status, "Pending");
-  assert.equal(reissued.hold_invoice, "fib1reissued");
+  assert.equal(reissued.hold_invoice, "fibt1reissued");
   assert.equal(reissued.expires_at, 1_800_086_400);
   assert.equal(reissued.manifest.expiry_unix, 1_800_086_400);
   assert.equal(reissued.seller_token, BASE_RECORD.seller_token);
@@ -400,7 +400,7 @@ test("canSellerCancelDrop locks when locally expired, and Seller helpers fail cl
     shouldApplySellerSseUpdate(expiredRec, "Pending", {
       ...baseDto,
       expires_at: BASE_RECORD.expires_at + 86_400,
-      hold_invoice: "fib1reissued",
+      hold_invoice: "fibt1reissued",
     }),
     true
   );

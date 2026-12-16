@@ -452,14 +452,14 @@ test.describe("Seller Studio / & SellerConfirmation (P1-003, P1-014, P1-019, Sto
         ...currentMeta,
         status: "Pending",
         expires_at: nextExpiry,
-        hold_invoice: "fib1hold_reissued_999",
+        hold_invoice: "fibt1hold_reissued_999",
         manifest: reissuedManifest,
       };
       await route.fulfill({
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          hold_invoice: "fib1hold_reissued_999",
+          hold_invoice: "fibt1hold_reissued_999",
           expires_at: nextExpiry,
           manifest: reissuedManifest,
         }),

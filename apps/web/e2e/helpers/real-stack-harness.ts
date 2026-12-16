@@ -157,7 +157,7 @@ function createMockFiberTrioState() {
     if (role === "Seller" && method === "new_invoice") {
       const amountBase = parseHexBigInt(params.amount);
       const ph = normalize0xHash32(params.payment_hash);
-      const invoiceAddress = `fib1hold_${ph.slice(0, 16)}`;
+      const invoiceAddress = `fibt1hold_${ph.slice(0, 16)}`;
       hashByInvoice.set(invoiceAddress, ph);
       invoicesByHash.set(ph, {
         paymentHash: ph,
@@ -310,7 +310,7 @@ function createMockFiberTrioState() {
       const amountBase = parseHexBigInt(params.amount);
       const ph = normalize0xHash32(params.payment_hash);
       const preHex = normalize0xHash32(params.payment_preimage);
-      const addr = `fib1rev_${ph.slice(0, 16)}`;
+      const addr = `fibt1rev_${ph.slice(0, 16)}`;
       buyerHashByInvoice.set(addr, ph);
       buyerPreimageByHash.set(ph, `0x${preHex}`);
       buyerInvoicesByHash.set(ph, {

@@ -28,7 +28,7 @@ function renderConnector(label: "TLC" | "HTLC") {
 }
 
 /**
- * Live 3-node Fiber Forge topology strip (`Buyer fnn -> KagiDrop_LSP fnn -> Seller fnn`)
+ * Live 3-node private CKB devnet (fibt) Fiber topology strip (`Buyer fnn -> KagiDrop_LSP fnn -> Seller fnn`)
  * keyed strictly by `(node_name, channel_id)` with `role="progressbar"` tracks and `25%` Buyer tick.
  */
 export function TopologyStrip({
@@ -38,7 +38,7 @@ export function TopologyStrip({
 }: TopologyStripProps) {
   return (
     <section
-      aria-label="3-node Fiber Forge topology"
+      aria-label="3-node private CKB devnet (fibt) Fiber topology"
       data-testid="topology-strip"
       className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_48px_minmax(0,1.15fr)_48px_minmax(0,1fr)] lg:items-stretch"
     >

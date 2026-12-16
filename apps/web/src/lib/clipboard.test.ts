@@ -18,8 +18,8 @@ test("copyTextToClipboard uses navigator.clipboard.writeText when available and 
         },
       },
     });
-    assert.equal(await copyTextToClipboard("fib1example"), true);
-    assert.equal(copiedValue, "fib1example");
+    assert.equal(await copyTextToClipboard("fibt1example"), true);
+    assert.equal(copiedValue, "fibt1example");
 
     // When async clipboard rejects and no DOM exists, returns false without throwing
     Object.defineProperty(globalThis, "navigator", {
@@ -36,7 +36,7 @@ test("copyTextToClipboard uses navigator.clipboard.writeText when available and 
       configurable: true,
       value: undefined,
     });
-    assert.equal(await copyTextToClipboard("fib1example"), false);
+    assert.equal(await copyTextToClipboard("fibt1example"), false);
 
     // Falls back to textarea + execCommand("copy") inside active dialog[open] and restores focus
     let appendedIntoDialog = false;
@@ -79,8 +79,8 @@ test("copyTextToClipboard uses navigator.clipboard.writeText when available and 
         execCommand: (cmd: string) => cmd === "copy",
       },
     });
-    assert.equal(await copyTextToClipboard("fib1fallback"), true);
-    assert.equal(fakeTextarea.value, "fib1fallback");
+    assert.equal(await copyTextToClipboard("fibt1fallback"), true);
+    assert.equal(fakeTextarea.value, "fibt1fallback");
     assert.equal(fakeTextarea.style.top, "0");
     assert.equal(appendedIntoDialog, true);
     assert.equal(removedFromDialog, true);
@@ -111,7 +111,7 @@ test("copyTextToClipboard uses navigator.clipboard.writeText when available and 
         },
       },
     });
-    assert.equal(await copyTextToClipboard("fib1throws"), false);
+    assert.equal(await copyTextToClipboard("fibt1throws"), false);
     assert.equal(cleanedUpAfterThrow, true);
     assert.equal(restoredAfterThrow, true);
   } finally {

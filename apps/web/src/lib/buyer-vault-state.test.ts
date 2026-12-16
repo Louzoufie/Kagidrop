@@ -15,7 +15,7 @@ function makeBaseDrop(
     drop_id: "kd_01JE0ABC1234567890XYZ123",
     status: "Pending",
     is_demo: true,
-    hold_invoice: "fib1hold_test",
+    hold_invoice: "fibt1hold_test",
     preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
     ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
     net_udt_base: "10000000",
@@ -361,7 +361,7 @@ test("isMonotonicDropRegression preserves Pending -> Held -> Cancelled/Expired a
     isMonotonicDropRegression(
       expired,
       "Pending",
-      makeBaseDrop({ status: "Pending", hold_invoice: "fib1hold_reissued" })
+      makeBaseDrop({ status: "Pending", hold_invoice: "fibt1hold_reissued" })
     ),
     false
   );

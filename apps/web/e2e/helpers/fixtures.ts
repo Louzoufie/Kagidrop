@@ -241,7 +241,7 @@ export async function buildSignedDropFixture(options?: {
     manifest.worker_signature = "00".repeat(64);
   }
 
-  const holdInvoice = `fib1hold_${dropId.toLowerCase()}`;
+  const holdInvoice = `fibt1hold_${dropId.toLowerCase()}`;
   const metadata: PublicDropMetadataDto = {
     drop_id: dropId,
     status,

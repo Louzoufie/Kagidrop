@@ -6,7 +6,7 @@ import { DashboardConsole } from "@/components/dashboard/dashboard-console";
 export const metadata: Metadata = {
   title: "LSP Telemetry & Demo Ops | KagiDrop",
   description:
-    "Live 3-node Fiber Forge topology, cumulative 1.5% LSP fee accounting, recent Atomic Drops, and demo refund controls.",
+    "Live 3-node private CKB devnet (fibt) Fiber topology, cumulative 1.5% LSP fee accounting, recent Atomic Drops, and demo refund controls.",
 };
 
 export default async function DashboardPage() {
@@ -32,7 +32,7 @@ export default async function DashboardPage() {
           LSP Telemetry &amp; Demo Ops
         </h1>
         <p className="max-w-2xl text-[14px] leading-[1.5] text-text-secondary">
-          3-node Fiber Forge topology, cumulative LSP fee accounting, and demo channel controls
+          3-node private CKB devnet (fibt) Fiber topology, cumulative LSP fee accounting, and demo channel controls
         </p>
       </div>
 

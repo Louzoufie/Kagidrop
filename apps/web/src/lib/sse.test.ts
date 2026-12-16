@@ -53,7 +53,7 @@ function makePublicDropDto(
     drop_id: "kd_01JE0ABC1234567890XYZ123",
     status,
     is_demo: true,
-    hold_invoice: "fib1example",
+    hold_invoice: "fibt1example",
     preview_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/preview",
     ciphertext_url: "/api/drops/kd_01JE0ABC1234567890XYZ123/ciphertext",
     net_udt_base: "150000000",
