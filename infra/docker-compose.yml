@@ -13,6 +13,7 @@ services:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     container_name: caddy
     restart: unless-stopped
+    cpus: 0.25
     mem_limit: 256m
     memswap_limit: 384m
     logging: *kagidrop_logging
@@ -45,6 +46,7 @@ services:
         KAGIDROP_ENV: production
     container_name: kagidrop-web
     restart: unless-stopped
+    cpus: 0.50
     mem_limit: 512m
     memswap_limit: 768m
     logging: *kagidrop_logging
@@ -80,6 +82,7 @@ services:
     container_name: kagidrop-api
     restart: unless-stopped
     stop_grace_period: 30s
+    cpus: 1.0
     mem_limit: 2560m
     memswap_limit: 3072m
     logging: *kagidrop_logging
@@ -103,6 +106,7 @@ services:
       start_period: 15s
     networks:
       - kagidrop_net
+      - kagidrop_fiber_internal
 
 volumes:
   caddy_data:
@@ -114,3 +118,6 @@ networks:
   kagidrop_net:
     external: true
     name: kagidrop_net
+  kagidrop_fiber_internal:
+    external: true
+    name: kagidrop_fiber_internal

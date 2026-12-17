@@ -18,9 +18,10 @@ Environment=FIBER_NETWORK_CURRENCY=Fibt
 EnvironmentFile=-/opt/kagidrop/.env
 ExecStartPre=/bin/sh -c 'test "$${FIBER_NETWORK_CURRENCY:-Fibt}" = "Fibt" || { echo "Refusing startup: FIBER_NETWORK_CURRENCY must be Fibt" >&2; exit 1; }'
 ExecStartPre=/bin/sh -c 'docker network inspect kagidrop_net >/dev/null 2>&1 || docker network create --driver bridge kagidrop_net'
+ExecStartPre=/bin/sh -c 'docker network inspect kagidrop_fiber_internal >/dev/null 2>&1 || docker network create --driver bridge --internal kagidrop_fiber_internal'
 ExecStart=/usr/bin/docker compose -f /opt/kagidrop/infra/docker-compose.fiber.yml up -d --wait
-ExecStartPost=/usr/bin/docker update --memory=1200m --memory-swap=1536m ckb-devnet
-ExecStartPost=/usr/bin/docker update --memory=384m --memory-swap=512m fnn-buyer fnn-lsp fnn-seller
+ExecStartPost=/usr/bin/docker update --cpus=0.25 --memory=1200m --memory-swap=1536m ckb-devnet
+ExecStartPost=/usr/bin/docker update --cpus=0.20 --memory=384m --memory-swap=512m fnn-buyer fnn-lsp fnn-seller
 ExecStop=/usr/bin/docker compose -f /opt/kagidrop/infra/docker-compose.fiber.yml down
 TimeoutStartSec=180
 TimeoutStopSec=60

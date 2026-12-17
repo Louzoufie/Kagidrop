@@ -9,6 +9,7 @@ server {
   server_name __KAGIDROP_DOMAIN__;
 
   server_tokens off;
+  more_clear_headers Server;
 
   # Strip duplicate upstream security headers so server-level add_header stays canonical.
   proxy_hide_header X-Powered-By;

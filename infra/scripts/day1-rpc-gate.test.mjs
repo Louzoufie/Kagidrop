@@ -1178,12 +1178,13 @@ test("Static infra contracts enforce v0.11.0-rc2 pins, RAM/swap caps, Fibt-only,
   assert.match(composeNoComments, /memswap_limit:\s*1536m/);
   assert.match(composeNoComments, /mem_limit:\s*384m/);
   assert.match(composeNoComments, /memswap_limit:\s*512m/);
-  assert.match(composeNoComments, /ckb miner -C \/data/);
+  assert.doesNotMatch(composeNoComments, /ckb miner/);
+  assert.match(composeNoComments, /generate_block/);
   assert.match(composeNoComments, /fi\r?\n\s*grep -q 'IntegrationTest'/);
   assert.match(composeNoComments, /driver:\s*json-file/);
   assert.match(composeNoComments, /max-size:\s*"20m"/);
   assert.match(composeNoComments, /max-file:\s*"3"/);
-  assert.match(composeNoComments, /kagidrop_net:\s*\r?\n\s*external:\s*true/);
+  assert.match(composeNoComments, /kagidrop_fiber_internal:\s*\r?\n\s*external:\s*true/);
   assert.doesNotMatch(composeNoComments, /0\.9\.|0\.10\./);
   assert.doesNotMatch(composeNoComments, /Fibb/);
   assert.doesNotMatch(composeNoComments, /^\s*ports:\s*$/m, "fnn RPCs must not bind host ports");
@@ -1197,8 +1198,9 @@ test("Static infra contracts enforce v0.11.0-rc2 pins, RAM/swap caps, Fibt-only,
 
   const systemdUnit = readFileSync(resolve(REPO_ROOT, "infra/systemd/fiber-forge.service"), "utf8");
   assert.match(systemdUnit, /docker network inspect kagidrop_net/);
-  assert.match(systemdUnit, /ExecStartPost=.*docker update --memory=1200m --memory-swap=1536m ckb-devnet/);
-  assert.match(systemdUnit, /ExecStartPost=.*docker update --memory=384m --memory-swap=512m fnn-buyer fnn-lsp fnn-seller/);
+  assert.match(systemdUnit, /docker network inspect kagidrop_fiber_internal/);
+  assert.match(systemdUnit, /ExecStartPost=.*docker update .*--memory=1200m --memory-swap=1536m ckb-devnet/);
+  assert.match(systemdUnit, /ExecStartPost=.*docker update .*--memory=384m --memory-swap=512m fnn-buyer fnn-lsp fnn-seller/);
   assert.match(systemdUnit, /FIBER_NETWORK_CURRENCY.*Fibt/);
 
   const envExample = readFileSync(resolve(REPO_ROOT, ".env.example"), "utf8");

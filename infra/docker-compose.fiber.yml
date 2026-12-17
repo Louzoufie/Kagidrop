@@ -1,7 +1,8 @@
 # KagiDrop AD-2 Fallback: Uniform nervos/fiber:0.11.0-rc2 (v0.11.0) 3-Node Devnet Trio + ckb-devnet
 # Activated because @truthixify/fiber-forge@0.4.1 pins nervos/fiber:0.9.0-rc7.
-# All fnn RPC ports (8227) stay strictly private on external network `kagidrop_net`.
+# All fnn RPC ports (8227) and ckb-devnet (8114) stay strictly on internal network `kagidrop_fiber_internal` (no outbound internet/P2P).
 # FIBER_CHAIN is hard-pinned to `testnet` (Currency::Fibt) and FIBER_BOOTNODE_ADDRS="".
+# ZERO ckb miner process: uses IntegrationTest `generate_block` on demand + low-frequency heartbeat (default 1800s).
 # Before first start, run `infra/scripts/init-fiber-devnet.sh` to seed /fiber/config.yml & /fiber/ckb/key.
 
 x-fnn-logging: &fnn_logging
@@ -13,6 +14,7 @@ x-fnn-logging: &fnn_logging
 x-fnn-common: &fnn_common
   image: ${FIBER_IMAGE:-nervos/fiber:0.11.0-rc2@sha256:825825143a5a36e4fc745ba3f52613e3ca32e44114f8aa175a3f6d20e5db25ec}
   restart: unless-stopped
+  cpus: 0.20
   mem_limit: 384m
   memswap_limit: 512m
   logging: *fnn_logging
@@ -20,7 +22,7 @@ x-fnn-common: &fnn_common
     ckb-devnet:
       condition: service_healthy
   networks:
-    - kagidrop_net
+    - kagidrop_fiber_internal
   expose:
     - "8227"
     - "8228"
@@ -36,16 +38,19 @@ services:
     image: nervos/ckb:v0.201.0@sha256:b995cd8b5f35571283d066f011317ef88b6d8e42f10c8b63c4c9ecf7b5cb647e
     container_name: ckb-devnet
     restart: unless-stopped
+    cpus: 0.25
     mem_limit: 1200m
     memswap_limit: 1536m
     logging: *fnn_logging
     networks:
-      - kagidrop_net
+      - kagidrop_fiber_internal
     expose:
       - "8114"
       - "8115"
     volumes:
       - ckb_devnet_data:/data
+    environment:
+      CKB_HEARTBEAT_INTERVAL_SECS: ${CKB_HEARTBEAT_INTERVAL_SECS:-1800}
     entrypoint:
       - /bin/sh
       - -c
@@ -56,24 +61,36 @@ services:
         fi
         grep -q 'IntegrationTest' /data/ckb.toml || sed -i 's/\("Debug"\)/\1, "IntegrationTest"/' /data/ckb.toml
         sed -i 's|127\.0\.0\.1:8114|0.0.0.0:8114|' /data/ckb.toml
+        sed -i 's/^max_peers[[:space:]]*=.*/max_peers = 0/' /data/ckb.toml
+        sed -i 's/^max_outbound_peers[[:space:]]*=.*/max_outbound_peers = 0/' /data/ckb.toml
+        sed -i 's/^upnp[[:space:]]*=.*/upnp = false/' /data/ckb.toml
+        sed -i 's/^discovery_local_address[[:space:]]*=.*/discovery_local_address = false/' /data/ckb.toml
         ckb run -C /data --indexer &
         CKB_PID=$$!
-        MINER_PID=""
-        trap 'kill -TERM "$$MINER_PID" "$$CKB_PID" 2>/dev/null || true; wait "$$CKB_PID" 2>/dev/null || true' TERM INT
+        HEARTBEAT_PID=""
+        trap 'kill -TERM "$$HEARTBEAT_PID" "$$CKB_PID" 2>/dev/null || true; wait "$$CKB_PID" 2>/dev/null || true' TERM INT
         i=0
-        until /usr/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/8114 && printf '\''POST / HTTP/1.1\r\nHost: 127.0.0.1:8114\r\nContent-Type: application/json\r\nContent-Length: 68\r\nConnection: close\r\n\r\n{"id":1,"jsonrpc":"2.0","method":"get_tip_block_number","params":[]}'\'' >&3 && grep -q '\''"result"'\'' <&3' >/dev/null 2>&1; do
+        until /bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/8114 && printf '\''POST / HTTP/1.1\r\nHost: 127.0.0.1:8114\r\nContent-Type: application/json\r\nContent-Length: 68\r\nConnection: close\r\n\r\n{"id":1,"jsonrpc":"2.0","method":"get_tip_block_number","params":[]}'\'' >&3 && grep -q '\''"result"'\'' <&3' >/dev/null 2>&1; do
           i=$$((i + 1))
           [ "$$i" -lt 60 ] || { kill "$$CKB_PID" 2>/dev/null || true; exit 1; }
           sleep 1
         done
-        ckb miner -C /data >/dev/null 2>&1 &
-        MINER_PID=$$!
+        INTERVAL="$${CKB_HEARTBEAT_INTERVAL_SECS:-1800}"
+        (
+          BODY='{"id":1,"jsonrpc":"2.0","method":"generate_block","params":[]}'
+          while true; do
+            sleep "$$INTERVAL" &
+            wait $$! || exit 0
+            /bin/bash -c "exec 3<>/dev/tcp/127.0.0.1/8114 && printf 'POST / HTTP/1.1\r\nHost: 127.0.0.1:8114\r\nContent-Type: application/json\r\nContent-Length: $${#BODY}\r\nConnection: close\r\n\r\n%s' '$$BODY' >&3 && cat <&3 >/dev/null" >/dev/null 2>&1 || true
+          done
+        ) &
+        HEARTBEAT_PID=$$!
         wait "$$CKB_PID"
     healthcheck:
       test:
         [
           "CMD",
-          "/usr/bin/bash",
+          "/bin/bash",
           "-c",
           'exec 3<>/dev/tcp/127.0.0.1/8114 && printf "POST / HTTP/1.1\r\nHost: 127.0.0.1:8114\r\nContent-Type: application/json\r\nContent-Length: 68\r\nConnection: close\r\n\r\n{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"get_tip_block_number\",\"params\":[]}" >&3 && grep -q "\"result\"" <&3',
         ]
@@ -134,6 +151,6 @@ volumes:
   fnn_seller_data:
 
 networks:
-  kagidrop_net:
+  kagidrop_fiber_internal:
     external: true
-    name: kagidrop_net
+    name: kagidrop_fiber_internal

@@ -82,12 +82,15 @@ jobs:
           printf '%s\n' "$VPS_SSH_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
 
-      - name: Package strict allowlist artifacts (zero secrets / zero dev or test files)
+      - name: Build off-VPS images & package allowlist artifacts (zero VPS compilation)
         env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
           TARGET_COMPONENT: ${{ inputs.component || 'all' }}
         run: |
           set -euo pipefail
-          rm -f /tmp/infra.tar.gz /tmp/api.tar.gz /tmp/web.tar.gz
+          rm -f /tmp/infra.tar.gz /tmp/kagidrop-api.tar.gz /tmp/kagidrop-web.tar.gz
+
           if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "infra" ]; then
             tar -czf /tmp/infra.tar.gz \
               --exclude='*.test.mjs' \
@@ -98,35 +101,38 @@ jobs:
               infra/systemd \
               infra/scripts
           fi
+
           if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "api" ]; then
-            tar -czf /tmp/api.tar.gz \
-              apps/api/Cargo.toml \
-              apps/api/Cargo.lock \
-              apps/api/Dockerfile \
-              apps/api/src \
-              apps/api/migrations
-          fi
-          if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "web" ]; then
-            web_paths=(
-              apps/web/Dockerfile
-              apps/web/package.json
-              apps/web/package-lock.json
-              apps/web/next.config.ts
-              apps/web/postcss.config.mjs
-              apps/web/tsconfig.json
-              apps/web/scripts
-              apps/web/src
-            )
-            if [ -d apps/web/public ]; then
-              web_paths+=(apps/web/public)
-            fi
-            tar -czf /tmp/web.tar.gz \
-              --exclude='*.test.ts' \
-              --exclude='*.test.tsx' \
-              "${web_paths[@]}"
+            docker build -f apps/api/Dockerfile -t kagidrop-api:release .
+            docker save kagidrop-api:release | gzip -1 > /tmp/kagidrop-api.tar.gz
           fi
 
-      - name: Upload allowlist tarballs and roll out on VPS
+          if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "web" ]; then
+            SSH_OPTS=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -i "$HOME/.ssh/deploy_key")
+            PUBKEYS_JSON="$(ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          vals = {}
+          for line in Path("/opt/kagidrop/.env").read_text(encoding="utf-8").splitlines():
+              for k in ("NEXT_PUBLIC_WORKER_PUBKEY_ED25519", "EXPECTED_WORKER_PUBKEY_ED25519"):
+                  if line.startswith(k + "="):
+                      vals[k] = line.split("=", 1)[1].strip()
+          for k in ("NEXT_PUBLIC_WORKER_PUBKEY_ED25519", "EXPECTED_WORKER_PUBKEY_ED25519"):
+              assert k in vals and re.fullmatch(r"[0-9a-f]{64}", vals[k]), f"Invalid {k} in .env"
+          print(json.dumps(vals))
+          PY
+          )"
+            PUBKEY_NEXT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["NEXT_PUBLIC_WORKER_PUBKEY_ED25519"])' "$PUBKEYS_JSON")"
+            PUBKEY_EXPECTED="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["EXPECTED_WORKER_PUBKEY_ED25519"])' "$PUBKEYS_JSON")"
+            docker build -f apps/web/Dockerfile \
+              --build-arg NEXT_PUBLIC_WORKER_PUBKEY_ED25519="$PUBKEY_NEXT" \
+              --build-arg EXPECTED_WORKER_PUBKEY_ED25519="$PUBKEY_EXPECTED" \
+              --build-arg KAGIDROP_ENV=production \
+              -t kagidrop-web:release .
+            docker save kagidrop-web:release | gzip -1 > /tmp/kagidrop-web.tar.gz
+          fi
+
+      - name: Upload pre-built images & infra allowlist and roll out on VPS
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -136,7 +142,7 @@ jobs:
           SSH_OPTS=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -i "$HOME/.ssh/deploy_key")
           REMOTE_DIR="$(ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" 'mktemp -d /tmp/kagidrop-ci-deploy-XXXXXX')"
           upload_files=()
-          for f in /tmp/infra.tar.gz /tmp/api.tar.gz /tmp/web.tar.gz; do
+          for f in /tmp/infra.tar.gz /tmp/kagidrop-api.tar.gz /tmp/kagidrop-web.tar.gz; do
             if [ -f "$f" ]; then
               upload_files+=("$f")
             fi
@@ -157,46 +163,12 @@ jobs:
           fi
 
           if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "api" ]; then
-            mkdir -p "$DEPLOY_DIR/api"
-            tar -xzf "$DEPLOY_DIR/api.tar.gz" -C "$DEPLOY_DIR/api"
-            cd "$DEPLOY_DIR/api"
-            DOCKER_BUILDKIT=0 docker build -f apps/api/Dockerfile -t kagidrop-api:release .
+            gunzip -c "$DEPLOY_DIR/kagidrop-api.tar.gz" | docker load
             services+=(kagidrop-api)
           fi
 
           if [ "$TARGET_COMPONENT" = "all" ] || [ "$TARGET_COMPONENT" = "web" ]; then
-            mkdir -p "$DEPLOY_DIR/web"
-            tar -xzf "$DEPLOY_DIR/web.tar.gz" -C "$DEPLOY_DIR/web"
-            PUBKEY_NEXT="$(python3 - <<'PY'
-          import re
-          from pathlib import Path
-          val = ""
-          for line in Path("/opt/kagidrop/.env").read_text(encoding="utf-8").splitlines():
-              if line.startswith("NEXT_PUBLIC_WORKER_PUBKEY_ED25519="):
-                  val = line.split("=", 1)[1].strip()
-                  break
-          assert re.fullmatch(r"[0-9a-f]{64}", val), "Invalid NEXT_PUBLIC_WORKER_PUBKEY_ED25519 in .env"
-          print(val)
-          PY
-          )"
-            PUBKEY_EXPECTED="$(python3 - <<'PY'
-          import re
-          from pathlib import Path
-          val = ""
-          for line in Path("/opt/kagidrop/.env").read_text(encoding="utf-8").splitlines():
-              if line.startswith("EXPECTED_WORKER_PUBKEY_ED25519="):
-                  val = line.split("=", 1)[1].strip()
-                  break
-          assert re.fullmatch(r"[0-9a-f]{64}", val), "Invalid EXPECTED_WORKER_PUBKEY_ED25519 in .env"
-          print(val)
-          PY
-          )"
-            cd "$DEPLOY_DIR/web"
-            DOCKER_BUILDKIT=0 docker build -f apps/web/Dockerfile \
-              --build-arg NEXT_PUBLIC_WORKER_PUBKEY_ED25519="$PUBKEY_NEXT" \
-              --build-arg EXPECTED_WORKER_PUBKEY_ED25519="$PUBKEY_EXPECTED" \
-              --build-arg KAGIDROP_ENV=production \
-              -t kagidrop-web:release .
+            gunzip -c "$DEPLOY_DIR/kagidrop-web.tar.gz" | docker load
             services+=(kagidrop-web)
           fi
 
@@ -298,4 +270,4 @@ jobs:
       - name: Cleanup runner SSH credentials & build tarballs
         if: always()
         run: |
-          rm -f "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts" /tmp/infra.tar.gz /tmp/api.tar.gz /tmp/web.tar.gz
+          rm -f "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts" /tmp/infra.tar.gz /tmp/kagidrop-api.tar.gz /tmp/kagidrop-web.tar.gz

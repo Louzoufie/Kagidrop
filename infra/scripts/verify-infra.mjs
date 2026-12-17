@@ -479,11 +479,14 @@ function checkComposeFiles(repoRoot, errors) {
     if (/\bcurl\b/.test(clean)) {
       errors.push("infra/docker-compose.fiber.yml must not invoke absent curl binary in ckb-devnet or fnn-*");
     }
-    if (!clean.includes("kagidrop_net") || !/external:\s*true/.test(clean)) {
-      errors.push("infra/docker-compose.fiber.yml must use external kagidrop_net");
+    if (/\bckb\s+miner\b/.test(clean)) {
+      errors.push("infra/docker-compose.fiber.yml MUST NOT run ckb miner (use IntegrationTest generate_block)");
     }
-    if (/(?<!\$)\$(?:CKB_PID|i)\b/.test(clean)) {
-      errors.push("infra/docker-compose.fiber.yml shell variables inside Compose YAML must be escaped as $$CKB_PID / $$i");
+    if (!clean.includes("kagidrop_fiber_internal") || !/external:\s*true/.test(clean)) {
+      errors.push("infra/docker-compose.fiber.yml must use external kagidrop_fiber_internal");
+    }
+    if (/(?<!\$)\$(?:CKB_PID|HEARTBEAT_PID|INTERVAL|BODY|i)\b/.test(clean)) {
+      errors.push("infra/docker-compose.fiber.yml shell variables inside Compose YAML must be escaped as $$CKB_PID / $$HEARTBEAT_PID / $$INTERVAL / $$BODY / $$i");
     }
 
     const services = extractComposeServices(clean);
@@ -492,6 +495,10 @@ function checkComposeFiles(repoRoot, errors) {
       if (!block) {
         errors.push(`infra/docker-compose.fiber.yml missing service '${svc}'`);
         continue;
+      }
+      const hasCpus = /^\s*cpus:\s*/m.test(block) || (/<<:\s*\*fnn_common/.test(block) && fnnCommonMatch && /^\s*cpus:\s*/m.test(fnnCommonMatch[0]));
+      if (!hasCpus) {
+        errors.push(`infra/docker-compose.fiber.yml service '${svc}' must define a cpus limit`);
       }
       const capMiB = resolveServiceMemoryCapMiB(svc, block, { fnnCommon: fnnCommonMatch?.[0] }, errors);
       serviceCaps.set(svc, capMiB);
@@ -503,8 +510,8 @@ function checkComposeFiles(repoRoot, errors) {
     if (!clean.includes(VERIFIED_CADDY_IMAGE)) {
       errors.push(`infra/docker-compose.yml must pin ${VERIFIED_CADDY_IMAGE}`);
     }
-    if (!clean.includes("kagidrop_net") || !/external:\s*true/.test(clean)) {
-      errors.push("infra/docker-compose.yml must join external kagidrop_net");
+    if (!clean.includes("kagidrop_net") || !clean.includes("kagidrop_fiber_internal") || !/external:\s*true/.test(clean)) {
+      errors.push("infra/docker-compose.yml must join external kagidrop_net and kagidrop_fiber_internal");
     }
     if (!clean.includes('max-size: "20m"') || !clean.includes('max-file: "3"')) {
       errors.push("infra/docker-compose.yml must enforce json-file log rotation (20m x 3)");
@@ -601,6 +608,7 @@ function checkSystemdAndScripts(repoRoot, errors) {
       ["443/tcp", "HTTPS port 443 rule"],
       ["99-kagidrop.conf", "journald drop-in install"],
       ["kagidrop_net", "Docker kagidrop_net creation"],
+      ["kagidrop_fiber_internal", "Docker kagidrop_fiber_internal creation"],
     ]) {
       if (!provisionSh.includes(needle)) {
         errors.push(`infra/scripts/provision-vps.sh missing ${desc} (${needle})`);

@@ -105,9 +105,12 @@ chmod 644 "${JOURNALD_DST}"
 systemctl restart systemd-journald
 fi
 
-# 4. External Docker bridge network for Fiber trio + Caddy/Web/API
+# 4. External Docker bridge networks (app + strictly internal Fiber/CKB devnet isolation)
 if ! docker network inspect kagidrop_net >/dev/null 2>&1; then
   docker network create --driver bridge kagidrop_net
+fi
+if ! docker network inspect kagidrop_fiber_internal >/dev/null 2>&1; then
+  docker network create --driver bridge --internal kagidrop_fiber_internal
 fi
 
 # 5. Fail-closed DNS-only A-record check (ensures direct TLS to Caddy without Cloudflare proxy buffering)

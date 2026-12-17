@@ -4,7 +4,7 @@
 > **Hard Submission Deadline:** **Dec 18, 2026 (23:59 UTC)**  
 > **Live Hosted Demo:** https://kagidrop.duckdns.org/  
 > **Live 3-Node LSP Operations Dashboard:** https://kagidrop.duckdns.org/dashboard  
-> **Live Runtime Stack:** 3 real `nervos/fiber:0.11.0-rc2` nodes (`fnn-buyer`, `fnn-lsp`, `fnn-seller`) + `nervos/ckb:v0.201.0` (`ckb-devnet`, `Fibt`) + `kagidrop-api` (Rust/Axum) + `kagidrop-web` (Next.js 16 standalone) on ARM64 Linux VPS behind HTTPS reverse proxy  
+> **Live Runtime Stack:** 3 real `nervos/fiber:0.11.0-rc2` nodes (`fnn-buyer`, `fnn-lsp`, `fnn-seller`) + `nervos/ckb:v0.201.0` (`ckb-devnet`, `Fibt`) + `kagidrop-api` (Rust/Axum) + `kagidrop-web` (Next.js 16 standalone) on Linux VPS behind HTTPS reverse proxy  
 > **Reminder:** **Do NOT attach images or videos directly** in the CKBoost submission form — use external links only.
 
 ---
@@ -51,7 +51,7 @@
 
 ## Subtask 4 — What Works Now and What Comes Next *(Copy-Paste Ready)*
 
-### What Users Can Do Today (100% Live on Production ARM64 VPS)
+### What Users Can Do Today (100% Live on Production Linux VPS)
 - **Live 3-Node Nervos Fiber Network:** Three real `nervos/fiber:0.11.0-rc2` containers (`fnn-buyer`, `fnn-lsp`, `fnn-seller`) + `ckb-devnet` (`nervos/ckb:v0.201.0`) executing real multi-hop UDT Hold Invoices (`new_invoice`, `send_payment`, `settle_invoice`, `cancel_invoice`, `list_channels`, and proportional-only `15,000 ppm` / `1.5%` LSP fees via `update_channel`).
 - **Zero-Retention RAM Worker & Signed Manifests:** Rust/Axum API (`kagidrop-api`) validates uploads against bombs/polyglots, generates watermarked previews or ZIP directory trees, encrypts in RAM, signs canonical RFC 8785 JCS Ed25519 manifests (`worker_pubkey_ed25519` + `worker_signature`), stores ciphertext only, and scrubs sensitive buffers with `zeroize`.
 - **Client-Side WebCrypto & `#s=` Zero-Knowledge Separation:** Browser verifies the Ed25519 manifest client-side, derives the key locally via `HKDF-SHA256(K, #s)`, decrypts `AES-256-GCM`, and checks `SHA-256`—while `#s=` stays strictly in the URL fragment (plus a **Manual Offline Decrypt** drawer).

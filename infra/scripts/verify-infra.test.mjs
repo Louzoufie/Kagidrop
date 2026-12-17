@@ -93,6 +93,13 @@ test("verifyInfraRepo rejects host ports on fnn containers, Fibb leakage, and ex
   writeFileSync(fiberComposePath, origFiber.replace("FIBER_CHAIN: testnet", "FIBER_CHAIN: Fibb"), "utf8");
   assert.throws(() => verifyInfraRepo(tempRoot), /must not contain Fibb/);
 
+  writeFileSync(
+    fiberComposePath,
+    origFiber.replace('wait "$$CKB_PID"', 'ckb miner -C /data &\n        wait "$$CKB_PID"'),
+    "utf8",
+  );
+  assert.throws(() => verifyInfraRepo(tempRoot), /MUST NOT run ckb miner/);
+
   writeFileSync(fiberComposePath, origFiber, "utf8");
   const appComposePath = resolve(tempRoot, "infra/docker-compose.yml");
   const origApp = readFileSync(appComposePath, "utf8");
