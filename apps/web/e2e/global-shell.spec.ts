@@ -223,6 +223,9 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
       await expect(page.getByTestId("invoice-network-note")).toContainText(
         "Invoices use fibt format on an isolated private CKB devnet (not public testnet or mainnet Fibb)"
       );
+      await expect(page.getByTestId("invoice-network-note")).toContainText(
+        "Public external wallets cannot pay this hosted devnet invoice; use Pay with Demo Buyer Wallet below (QR and copy are for inspecting the live Fiber invoice or peering on a self-hosted devnet)."
+      );
       await assertShellAndBadgeNonOverlap(
         `/d/[id] @ ${vp.width}x${vp.height}`,
         vp.width,
@@ -379,6 +382,9 @@ test.describe("Global Shell, TopNav & Compliance Regression (P1-018, NFR-10)", (
       await expect(page.getByTestId("invoice-network-note")).toBeVisible();
       await expect(page.getByTestId("invoice-network-note")).toContainText(
         "Invoices use fibt format on an isolated private CKB devnet (not public testnet or mainnet Fibb)"
+      );
+      await expect(page.getByTestId("invoice-network-note")).toContainText(
+        "Public external wallets cannot pay this hosted devnet invoice; demo payments use Pay with Demo Buyer Wallet while a drop is pending (QR and copy are disabled on closed drops)."
       );
       await expect(page.getByTestId("hold-invoice-qr")).toHaveCount(0);
       await expect(page.getByTestId("copy-invoice-btn")).toBeDisabled();

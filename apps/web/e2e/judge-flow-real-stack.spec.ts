@@ -137,28 +137,41 @@ test.describe("Timed Real-Stack Judge Flow SM-1 (< 45s) (P0-012)", () => {
         "101.50 UDT"
       );
 
-      // 3) 1-click Demo Pay -> SSE Held -> Settled + preimage K -> WebCrypto decrypt + SHA-256 verify.
-      const downloadPromise = page.waitForEvent("download");
-      await page.getByTestId("demo-pay-btn").click();
+      // 3) 1-click Demo Pay -> SSE Held -> Settled + preimage K -> WebCrypto decrypt + SHA-256 verify (no auto-download).
+      const observedDownloads: unknown[] = [];
+      const onDownload = (d: unknown) => {
+        observedDownloads.push(d);
+      };
+      page.on("download", onDownload);
+      try {
+        await page.getByTestId("demo-pay-btn").click();
 
-      await expect(page.getByTestId("download-verified-btn")).toBeVisible({
-        timeout: 20_000,
-      });
-      await expect(page.getByTestId("blender-state-vignette")).toContainText(
-        "Vault Unlocked"
-      );
-      await expect(page.getByTestId("htlc-step-4")).toContainText("Done");
+        await expect(page.getByTestId("download-verified-btn")).toBeVisible({
+          timeout: 20_000,
+        });
+        await expect(page.getByTestId("blender-state-vignette")).toContainText(
+          "Vault Unlocked"
+        );
+        await expect(page.getByTestId("htlc-step-4")).toContainText("Done");
+        await page.waitForTimeout(150);
+        expect(observedDownloads).toHaveLength(0);
 
-      // Verify browser-downloaded plaintext bytes match original ZIP SHA-256 byte-for-byte.
-      const download = await downloadPromise;
-      const downloadedPath = await download.path();
-      expect(downloadedPath).not.toBeNull();
-      const downloadedBytes = fs.readFileSync(downloadedPath!);
-      const actualSha256 = crypto
-        .createHash("sha256")
-        .update(downloadedBytes)
-        .digest("hex");
-      expect(actualSha256).toBe(expectedZipSha256);
+        // Verify explicit click on Download Verified File triggers plaintext download matching original ZIP SHA-256.
+        const downloadPromise = page.waitForEvent("download");
+        await page.getByTestId("download-verified-btn").click();
+        const download = await downloadPromise;
+        const downloadedPath = await download.path();
+        expect(downloadedPath).not.toBeNull();
+        const downloadedBytes = fs.readFileSync(downloadedPath!);
+        const actualSha256 = crypto
+          .createHash("sha256")
+          .update(downloadedBytes)
+          .digest("hex");
+        expect(actualSha256).toBe(expectedZipSha256);
+        expect(observedDownloads).toHaveLength(1);
+      } finally {
+        page.off("download", onDownload);
+      }
 
       // 4) Navigate to /dashboard & confirm real LSP fee + settled drop telemetry increment.
       await page.goto(`${stack.baseUrl}/dashboard`);

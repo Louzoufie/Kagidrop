@@ -110,7 +110,8 @@ export function BuyerStatusBanners({
             title="Vault Unlocked · SHA-256 Verified"
           >
             <p className="text-[13px] leading-[1.45]">
-              Preimage K combined with #s via SubtleCrypto HKDF-SHA256
+              Preimage K combined with #s via SubtleCrypto HKDF-SHA256. Decrypted
+              and verified locally; use Download Verified File below to save.
             </p>
             <div className="mt-2">
               <span

@@ -1,4 +1,5 @@
-import { expect, test } from "@playwright/test";
+import fs from "node:fs";
+import { expect, test, type Download } from "@playwright/test";
 import {
   attachRuntimeErrorGuard,
   buildSignedDropFixture,
@@ -262,6 +263,9 @@ test.describe("Buyer Delivery Vault /d/[id]#s=... (P0-007, P0-008, P1-007, P1-00
       }
     );
 
+    const downloads: Download[] = [];
+    page.on("download", (d) => downloads.push(d));
+
     await page.goto(`/d/${decryptFixture.dropId}#s=${decryptFixture.saltB64url}`);
     await page.getByTestId("demo-pay-btn").click();
     await expect(page.getByTestId("htlc-step-2")).toHaveAttribute(
@@ -284,16 +288,44 @@ test.describe("Buyer Delivery Vault /d/[id]#s=... (P0-007, P0-008, P1-007, P1-00
       "Verification failed"
     );
 
-    // Retry local decrypt succeeds cleanly on 2nd fetch and unlocks vault + Download Verified File.
+    // Retry local decrypt succeeds cleanly on 2nd fetch and unlocks vault WITHOUT firing an automatic download.
     await page.getByRole("button", { name: "Retry local decrypt" }).click();
     await expect(page.getByTestId("download-verified-btn")).toBeVisible();
     await expect(page.getByTestId("blender-state-vignette")).toContainText(
       "Vault Unlocked"
     );
     await expect(page.getByTestId("htlc-step-4")).toContainText("Done");
+    await expect(
+      page.locator('[data-testid="status-banner"][role="status"]').filter({
+        hasText: "Vault Unlocked · SHA-256 Verified",
+      })
+    ).toContainText(
+      "Decrypted and verified locally; use Download Verified File below to save."
+    );
+    await page.waitForTimeout(150);
+    expect(downloads).toHaveLength(0);
 
-    // ManualOfflineDecryptDrawer: wrong K fails, valid K + #s succeeds.
-    await page.getByTestId("manual-decrypt-toggle").click();
+    // Clicking Download Verified File triggers the verified plaintext download.
+    const verifiedClickDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("download-verified-btn").click();
+    const verifiedClickDownload = await verifiedClickDownloadPromise;
+    expect(verifiedClickDownload.suggestedFilename()).toBe("deliverable.zip");
+    const verifiedClickPath = await verifiedClickDownload.path();
+    expect(verifiedClickPath).not.toBeNull();
+    expect(fs.readFileSync(verifiedClickPath!)).toEqual(
+      decryptFixture.plaintext
+    );
+    expect(downloads).toHaveLength(1);
+
+    // ManualOfflineDecryptDrawer: updated private-devnet copy, wrong K fails, valid K + #s succeeds with no auto-download.
+    const manualToggle = page.getByTestId("manual-decrypt-toggle");
+    await expect(manualToggle).toContainText(
+      "Recover or re-verify locally with Preimage (K) + #s (or after settling on a self-hosted deployment)"
+    );
+    await expect(manualToggle).not.toContainText(
+      "Paid from an external Fiber wallet"
+    );
+    await manualToggle.click();
     await page.getByTestId("manual-preimage-input").fill("99".repeat(32));
     await page
       .getByTestId("manual-decrypt-salt-input")
@@ -308,6 +340,20 @@ test.describe("Buyer Delivery Vault /d/[id]#s=... (P0-007, P0-008, P1-007, P1-00
     await expect(page.getByTestId("manual-decrypt-success")).toContainText(
       "Decryption complete · SHA-256 verified"
     );
+    await expect(page.getByTestId("manual-decrypt-success")).toContainText(
+      "File decrypted and SHA-256 verified locally. Click Download Verified File above to save it."
+    );
+    await page.waitForTimeout(150);
+    expect(downloads).toHaveLength(1);
+
+    const manualClickDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("download-verified-btn").click();
+    const manualClickDownload = await manualClickDownloadPromise;
+    expect(manualClickDownload.suggestedFilename()).toBe("deliverable.zip");
+    const manualClickPath = await manualClickDownload.path();
+    expect(manualClickPath).not.toBeNull();
+    expect(fs.readFileSync(manualClickPath!)).toEqual(decryptFixture.plaintext);
+    expect(downloads).toHaveLength(2);
 
     guard.assertZeroErrors();
   });

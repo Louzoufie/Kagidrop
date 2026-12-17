@@ -32,13 +32,47 @@ export interface HoldInvoiceCardProps {
 
 export const formatBuyerExpiryLabel = formatExpiryCountdown;
 
-function InvoiceNetworkNote() {
+function InvoiceNetworkNote({
+  state,
+}: {
+  state: "pending" | "non-pending" | "closed";
+}) {
   return (
     <p
       data-testid="invoice-network-note"
-      className="text-[12px] leading-[1.4] text-text-muted"
+      className="text-[12px] leading-[1.45] text-text-muted"
     >
-      Invoices use <code className="font-mono text-text-secondary">fibt</code> format on an isolated private CKB devnet (not public testnet or mainnet <code className="font-mono text-text-secondary">Fibb</code>)
+      Invoices use <code className="font-mono text-text-secondary">fibt</code>{" "}
+      format on an isolated private CKB devnet (not public testnet or mainnet{" "}
+      <code className="font-mono text-text-secondary">Fibb</code>). Public
+      external wallets cannot pay this hosted devnet invoice;{" "}
+      {state === "closed" ? (
+        <>
+          demo payments use{" "}
+          <span className="font-medium text-text-secondary">
+            Pay with Demo Buyer Wallet
+          </span>{" "}
+          while a drop is pending (QR and copy are disabled on closed drops).
+        </>
+      ) : state === "non-pending" ? (
+        <>
+          demo payments use{" "}
+          <span className="font-medium text-text-secondary">
+            Pay with Demo Buyer Wallet
+          </span>{" "}
+          while pending (QR and copy are for inspecting the live Fiber invoice
+          or peering on a self-hosted devnet).
+        </>
+      ) : (
+        <>
+          use{" "}
+          <span className="font-medium text-text-secondary">
+            Pay with Demo Buyer Wallet
+          </span>{" "}
+          below (QR and copy are for inspecting the live Fiber invoice or
+          peering on a self-hosted devnet).
+        </>
+      )}
     </p>
   );
 }
@@ -165,7 +199,7 @@ export function HoldInvoiceCard({
             Hold Invoice QR and copy action are disabled because this drop is{" "}
             {status === "Cancelled" ? "cancelled" : "expired"}
           </p>
-          <InvoiceNetworkNote />
+          <InvoiceNetworkNote state="closed" />
           <SecondaryButton data-testid="copy-invoice-btn" disabled>
             <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
             <span>Copy Hold Invoice</span>
@@ -213,7 +247,9 @@ export function HoldInvoiceCard({
               {holdInvoice}
             </p>
 
-            <InvoiceNetworkNote />
+            <InvoiceNetworkNote
+              state={status === "Pending" ? "pending" : "non-pending"}
+            />
 
             <SecondaryButton
               data-testid="copy-invoice-btn"

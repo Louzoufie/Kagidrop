@@ -150,12 +150,6 @@ export function useAutoDecrypt({
           return;
         }
 
-        triggerVerifiedDownload({
-          plaintextBytes: result.plaintextBytes,
-          filename,
-          fileType,
-        });
-
         decryptStatusRef.current = "decrypted";
         setDecryptState({
           status: "decrypted",
@@ -311,11 +305,6 @@ export function useAutoDecrypt({
         autoDecryptKeyRef.current = `${targetDropId}:${state.drop.settled_preimage_hex}:${effectiveSaltStr}:${decryptRetryToken}`;
       }
 
-      triggerVerifiedDownload({
-        plaintextBytes: result.plaintextBytes,
-        filename: manifest.filename,
-        fileType: manifest.file_type,
-      });
       setDecryptState({
         status: "decrypted",
         plaintextBytes: result.plaintextBytes,

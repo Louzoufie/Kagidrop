@@ -38,7 +38,8 @@ export interface ManualOfflineDecryptDrawerProps {
 
 /**
  * Collapsible offline recovery drawer (`FR-12`, `AD-11`, `AC #4`) allowing Buyers
- * who settled externally or reopened `/d/[id]` to decrypt locally with `Preimage (K)` + `#s`.
+ * recovering later, re-verifying locally, or settling on a self-hosted deployment
+ * to decrypt with `Preimage (K)` + `#s`.
  */
 export function ManualOfflineDecryptDrawer({
   dropId,
@@ -252,7 +253,7 @@ export function ManualOfflineDecryptDrawer({
             </span>
             <span className="block text-[12px] text-text-secondary">
               {manifestVerified
-                ? "Paid from an external Fiber wallet or recovering later"
+                ? "Recover or re-verify locally with Preimage (K) + #s (or after settling on a self-hosted deployment)"
                 : "Blocked until Attestation Manifest verifies"}
             </span>
           </div>
@@ -423,7 +424,7 @@ export function ManualOfflineDecryptDrawer({
               title="Decryption complete · SHA-256 verified"
             >
               <p className="text-[13px] leading-[1.45]">
-                Verified plaintext download started. Use Download Verified File above to save again.
+                File decrypted and SHA-256 verified locally. Click Download Verified File above to save it.
               </p>
             </StatusBanner>
           ) : null}
